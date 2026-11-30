@@ -32,7 +32,7 @@ A project app that knows how its own services are doing (a WhatsApp session, a l
 
 ```json
 { "checks": [
-  { "group": "Services", "name": "WhatsApp", "ok": true, "detail": "7377097497: WORKING", "link": "http://jarvis:3000/dashboard/" },
+  { "group": "Services", "name": "WhatsApp", "ok": true, "detail": "+91 90000 00000: WORKING", "link": "http://jarvis:3000/dashboard/" },
   { "group": "Storage", "name": "Backup (R2)", "ok": true, "warn": true, "detail": "Last backup 30h ago" }
 ] }
 ```

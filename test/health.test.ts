@@ -8,6 +8,7 @@ import {
   type AgentDeps,
   agentChecks,
   healthSources,
+  internetProbe,
   type JobsDeps,
   jobChecks,
   oversizedSkills,
@@ -155,13 +156,15 @@ describe('HealthMonitor', () => {
     await h.tick();
     expect(h.chat.texts()).toEqual([
       'Run Health Alert',
-      '<@U0OWNER> ❌ *WhatsApp* (Services): session FAILED',
+      '<@U0OWNER> ❌ *WhatsApp* (Services): session FAILED (since 09:10)',
     ]);
     expect(h.chat.posts[1]?.thread).toBe(h.chat.posts[0]?.ts);
 
     h.set('ok', 'WORKING');
     await h.tick();
-    expect(h.chat.texts().at(-1)).toBe('✅ *WhatsApp* (Services) is fine again after 10m: WORKING');
+    expect(h.chat.texts().at(-1)).toBe(
+      '✅ *WhatsApp* (Services) is fine again after 15m (09:10–09:25): WORKING',
+    );
     // One root message for the day, in the channel's `Run <Name>` format; everything else in its thread.
     expect(h.chat.posts.filter((p) => p.thread === '').map((p) => p.text)).toEqual(['Run Health Alert']);
     expect(h.monitor.history().map((e) => e.status)).toEqual(['ok', 'bad']);
@@ -205,7 +208,7 @@ describe('HealthMonitor', () => {
     await again.tick();
     // Same day: the thread opened before the restart is reused.
     expect(again.chat.posts.map((p) => [p.thread, p.text])).toEqual([
-      [h.chat.posts[0]?.ts, '✅ *WhatsApp* (Services) is fine again after 15m: up'],
+      [h.chat.posts[0]?.ts, '✅ *WhatsApp* (Services) is fine again after 20m (09:05–09:25): up'],
     ]);
   });
 
@@ -223,7 +226,7 @@ describe('HealthMonitor', () => {
     h.failWith(undefined);
     h.clear();
     await h.tick();
-    expect(h.chat.texts().at(-1)).toBe('✅ *WhatsApp (Services)* is fine again after 10m');
+    expect(h.chat.texts().at(-1)).toBe('✅ *WhatsApp (Services)* is fine again after 15m (09:05–09:20)');
     expect(h.store.healthStates().has('project:shop:Services:WhatsApp')).toBe(false);
   });
 
@@ -244,6 +247,137 @@ describe('HealthMonitor', () => {
       status: 'bad',
       detail: 'Could not check: no answer in 0s',
     });
+  });
+
+  it('names the day when an outage began on another day', async () => {
+    const h = setup({ t: { now: Date.parse('2026-11-12T23:50:00Z') } });
+    h.set('bad', 'down');
+    await h.tick();
+    await h.tick();
+    expect(h.chat.texts().at(-1)).toBe('<@U0OWNER> ❌ *WhatsApp* (Services): down (since Thu 12 Nov 23:55)');
+    h.set('ok', 'up');
+    await h.tick();
+    expect(h.chat.texts().at(-1)).toBe(
+      '✅ *WhatsApp* (Services) is fine again after 10m (Thu 12 Nov 23:55–00:05): up',
+    );
+  });
+
+  it("posts an alert that couldn't be posted on a later check, with how long it has been red", async () => {
+    const h = setup();
+    const post = h.chat.post.bind(h.chat);
+    h.chat.post = async () => {
+      throw new Error('getaddrinfo EAI_AGAIN slack.com');
+    };
+    h.set('bad', 'backup failed');
+    await h.tick();
+    await h.tick();
+    expect(h.chat.posts).toEqual([]);
+    expect(h.store.healthStates().get('project:shop:Services:WhatsApp')?.alerted).toBe(false);
+
+    h.chat.post = post;
+    await h.tick();
+    await h.tick();
+    expect(h.chat.texts()).toEqual([
+      'Run Health Alert',
+      '<@U0OWNER> ❌ *WhatsApp* (Services): backup failed (red since 09:05, 10m)',
+    ]);
+    h.set('ok', 'fine');
+    await h.tick();
+    expect(h.chat.texts().at(-1)).toBe(
+      '✅ *WhatsApp* (Services) is fine again after 20m (09:05–09:25): fine',
+    );
+  });
+
+  it('while offline posts only the internet check; what is still red once back follows', async () => {
+    const t = { now: Date.parse('2026-11-13T09:00:00Z') };
+    const chat = new FakeChat();
+    const status: Record<string, Check['status']> = { internet: 'ok', cert: 'ok', waha: 'ok' };
+    const monitor = new HealthMonitor({
+      sources: () => [
+        {
+          id: 'tara',
+          title: 'tara',
+          run: async () =>
+            Object.entries(status).map(([name, s]) => ({
+              key: `tara:${name}`,
+              group: 'tara',
+              name,
+              status: s,
+              detail: s === 'ok' ? 'fine' : 'down',
+            })),
+        },
+      ],
+      store: new Store(':memory:', () => t.now),
+      chat,
+      target: () => ({ name: 'shop', title: 'Shop', channel: 'C0SHOP' }),
+      alerts: true,
+      timeZone: 'UTC',
+      log: quiet,
+      intervalMs: 60_000,
+      now: () => t.now,
+      offlineKey: 'tara:internet',
+    });
+    const tick = async () => {
+      t.now += 300_000;
+      await monitor.check();
+    };
+    await tick();
+    Object.assign(status, { internet: 'bad', cert: 'bad', waha: 'bad' });
+    await tick();
+    await tick();
+    expect(chat.texts()).toEqual(['Run Health Alert', '❌ *internet* (tara): down (since 09:10)']);
+
+    // Back online: the cert check recovers with it, WhatsApp stays down. One check's grace, then WhatsApp.
+    Object.assign(status, { internet: 'ok', cert: 'ok' });
+    await tick();
+    expect(chat.texts().slice(2)).toEqual([
+      '✅ *internet* (tara) is fine again after 10m (09:10–09:20): fine',
+    ]);
+    await tick();
+    expect(chat.texts().slice(3)).toEqual(['❌ *waha* (tara): down (red since 09:10, 15m)']);
+  });
+
+  it("says the internet is back even when its red alert couldn't be posted", async () => {
+    const h = setup();
+    const post = h.chat.post.bind(h.chat);
+    let online = false;
+    h.chat.post = (...a) => (online ? post(...a) : Promise.reject(new Error('EAI_AGAIN')));
+    const monitor = new HealthMonitor({
+      sources: () => [
+        {
+          id: 'tara',
+          title: 'tara',
+          run: async () => [
+            {
+              key: 'tara:internet',
+              group: 'tara',
+              name: 'Internet',
+              status: online ? 'ok' : 'bad',
+              detail: '',
+            },
+          ],
+        },
+      ],
+      store: h.store,
+      chat: h.chat,
+      target: () => ({ name: 'shop', title: 'Shop', channel: 'C0SHOP' }),
+      alerts: true,
+      timeZone: 'UTC',
+      log: quiet,
+      intervalMs: 60_000,
+      now: () => h.t.now,
+      offlineKey: 'tara:internet',
+    });
+    await monitor.check();
+    h.t.now += 300_000;
+    await monitor.check();
+    h.t.now += 1_800_000;
+    online = true;
+    await monitor.check();
+    expect(h.chat.texts()).toEqual([
+      'Run Health Alert',
+      '✅ *Internet* (tara) is fine again after 35m (09:00–09:35)',
+    ]);
   });
 });
 
@@ -662,6 +796,28 @@ describe('agentChecks', () => {
       deps({ probeBrowser: async (b) => ({ lock: b.lock, cdpUrl: b.cdpUrl, up: false }) }),
     );
     expect(checks.at(-1)).toMatchObject({ key: 'tara:browser:chrome', group: 'Browsers', status: 'bad' });
+  });
+});
+
+describe('internetProbe', () => {
+  const dnsDown = Object.assign(new TypeError('fetch failed'), { cause: { code: 'EAI_AGAIN' } });
+
+  it('is online when either host answers, with any status', async () => {
+    const urls: string[] = [];
+    const fetcher = (async (url: string) => {
+      urls.push(url);
+      if (url.includes('slack')) throw dnsDown;
+      return new Response(null, { status: 404 });
+    }) as unknown as typeof fetch;
+    expect(await internetProbe(fetcher)).toBeUndefined();
+    expect(urls).toEqual(['https://slack.com', 'https://api.anthropic.com']);
+  });
+
+  it('says why when neither answers', async () => {
+    const fetcher = (async () => {
+      throw dnsDown;
+    }) as unknown as typeof fetch;
+    expect(await internetProbe(fetcher)).toBe('slack.com: EAI_AGAIN · api.anthropic.com: EAI_AGAIN');
   });
 });
 

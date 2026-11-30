@@ -8,7 +8,15 @@ import { codeReaders } from './code/repo.js';
 import { DEFAULT_HOST_CONFIG, expandHome, loadHostConfig, loadProjects } from './config/load.js';
 import { CiJobs } from './github/actions.js';
 import { PullRequests } from './github/pull-requests.js';
-import { agentChecks, healthSources, jobChecks, machine, oversizedSkills } from './health/checks.js';
+import {
+  agentChecks,
+  healthSources,
+  INTERNET_KEY,
+  internetProbe,
+  jobChecks,
+  machine,
+  oversizedSkills,
+} from './health/checks.js';
 import { claudeLoginReader } from './health/claude-login.js';
 import { LoginReminder } from './health/login-reminder.js';
 import { HealthMonitor } from './health/monitor.js';
@@ -355,6 +363,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
                 agentName: host.agentName,
                 host,
                 slack: () => slack.link(),
+                internet: () => internetProbe(),
                 tasks: () => activity.tasks(),
                 usage: () => activity.usage(),
                 runsSince: (since) => store.runStats(since),
@@ -414,6 +423,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         timeZone: host.timezone,
         log,
         intervalMs: host.health.intervalMinutes * 60_000,
+        offlineKey: INTERNET_KEY,
       })
     : undefined;
   const observe = host.health.enabled

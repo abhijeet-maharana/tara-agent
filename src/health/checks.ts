@@ -71,6 +71,8 @@ export interface AgentDeps {
   pinDrift?: () => Array<{ project: string; keys: string[] }>;
   /** The daily database copy (store/backup.ts): the local day of the latest good one, or the last error. */
   backup?: () => { day?: string; error?: string };
+  /** Whether this machine reaches the internet (`internetProbe`): undefined = it does, else why not. */
+  internet?: () => Promise<string | undefined>;
   /** The off-site backup's status file (src/health/offsite.ts), read now; undefined = not set up. */
   offsite?: () => { status: OffsiteStatus | { error: string }; options: OffsiteOptions } | undefined;
   timeZone: string;
@@ -123,12 +125,46 @@ export function machine(stateDir: string | undefined, dbFile?: string) {
 }
 
 /** tara-agent itself: Slack, Claude runs, usage, stuck runs, the machine, browsers. */
+/** The internet check's key: the monitor's `offlineKey`, so one outage is one alert, not one per check. */
+export const INTERNET_KEY = 'tara:internet';
+/** What tara-agent can't work without: Slack and the Claude API. Any HTTP answer means online. */
+const INTERNET_URLS = ['https://slack.com', 'https://api.anthropic.com'];
+
+/** Undefined when one of `INTERNET_URLS` answers (any status); else why none did, e.g. `EAI_AGAIN`. */
+export async function internetProbe(
+  fetcher: typeof fetch = fetch,
+  timeoutMs = 5000,
+): Promise<string | undefined> {
+  const errors = await Promise.all(
+    INTERNET_URLS.map(async (url) => {
+      try {
+        await fetcher(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+        return undefined;
+      } catch (err) {
+        const e = err as Error & { cause?: { code?: string; message?: string } };
+        return `${new URL(url).host}: ${e.cause?.code ?? e.cause?.message ?? e.message}`;
+      }
+    }),
+  );
+  return errors.includes(undefined) ? undefined : errors.join(' · ');
+}
+
 export async function agentChecks(d: AgentDeps): Promise<Check[]> {
   const at = d.now();
   const group = d.agentName;
   const out: Check[] = [];
   const add = (id: string, name: string, status: HealthStatus, detail: string, extra: Partial<Check> = {}) =>
     out.push({ key: `tara:${id}`, group, name, status, detail, ...extra });
+
+  if (d.internet) {
+    const error = await d.internet();
+    add(
+      'internet',
+      'Internet',
+      error ? 'bad' : 'ok',
+      error ? `Can't reach Slack or the Claude API: ${error}` : 'Slack and the Claude API answer',
+    );
+  }
 
   if (d.slack) {
     const s = d.slack();

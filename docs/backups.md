@@ -16,7 +16,7 @@ Each night `tara-backup run`:
 1. **Copies each database** with `VACUUM INTO` from a read-only connection. The copy is consistent, includes the WAL, and is taken while the owner keeps writing. Each copy gets `integrity_check` and row counts per table.
 2. **Packs each file or folder** into its own tar.gz, with its own excludes (e.g. browser caches).
 3. **Encrypts everything with [age](https://age-encryption.org)** to your public key. The private key is never on the host, so a stolen disk or a leaked bucket can't open the backups.
-4. **Uploads** with the AWS CLI and checks the upload (size and sha256). Old copies are pruned, always keeping the newest few.
+4. **Uploads** with the AWS CLI and checks the upload (size and sha256). It uploads one part at a time (over a home uplink parallel parts only compete; one stream is faster), each part is tried up to 10 times (a flaky link breaks a few parts of every large upload), and a failed upload (a dropped connection, a DNS blip) is tried 3 times in all, a minute apart. Old copies are pruned, always keeping the newest few.
 5. **Writes a status file** (no secrets). With `backup.offsite.statusFile` set in the host config, the Health page shows **Off-site backup** and **Restore test** checks.
 
 A failing item doesn't stop the others: the run uploads what it has and shows red. Large databases that change slowly can go in weekly (`"every": "week"`).

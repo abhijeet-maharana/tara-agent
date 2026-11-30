@@ -17,5 +17,8 @@ Environment=HOME=/root
 ExecStart=/usr/bin/node --no-warnings /usr/local/sbin/tara-backup run
 TimeoutStartSec=1h
 Nice=10
-IOSchedulingClass=idle
+# Lowest best-effort, not `idle`: idle stops its reads whenever anything else uses the disk, which
+# stalls a long upload mid-part.
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 PrivateTmp=true

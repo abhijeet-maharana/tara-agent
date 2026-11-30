@@ -10,9 +10,13 @@ const TOOL = fileURLToPath(new URL('../deploy/backup/tara-backup.mjs', import.me
 const hasAge = spawnSync('age', ['--version']).status === 0;
 
 function tool(config: string, ...args: string[]) {
+  return toolWith({}, config, ...args);
+}
+
+function toolWith(env: Record<string, string>, config: string, ...args: string[]) {
   return spawnSync(process.execPath, ['--no-warnings', TOOL, ...args], {
     encoding: 'utf8',
-    env: { PATH: process.env.PATH, TARA_BACKUP_CONFIG: config },
+    env: { PATH: process.env.PATH, TARA_BACKUP_CONFIG: config, ...env },
   });
 }
 
@@ -120,6 +124,45 @@ describe.skipIf(!hasAge)('tara-backup', () => {
     expect(bad.status).toBe(1);
     expect(JSON.parse(bad.stdout).items[0].problems).toEqual(['sha256 differs', 'row counts differ']);
     live.close();
+  });
+
+  it('tries a broken upload again, and the second try counts', () => {
+    const { root, config } = setup();
+    // A stand-in for the AWS CLI: the first `s3 cp` fails like a dropped connection, the next one works.
+    const bin = path.join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, 'aws'),
+      `#!/bin/sh
+d="$(dirname "$0")"
+case "$1 $2" in
+  "s3 cp")
+    n=$(($(cat "$d/n" 2>/dev/null || echo 0) + 1)); echo $n > "$d/n"
+    if [ $n -eq 1 ]; then echo "upload failed: AWS_IO_TLS_ERROR_READ_FAILURE" >&2; exit 1; fi
+    sha=$(echo "$*" | sed 's/.*sha256=\\([0-9a-f]*\\).*/\\1/')
+    echo "{\\"ContentLength\\": $(wc -c < "$3" | tr -d ' '), \\"Metadata\\": {\\"sha256\\": \\"$sha\\"}}" > "$d/head" ;;
+  "s3api head-object") cat "$d/head" ;;
+  *) echo '{}' ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(path.join(root, 'r2.env'), '');
+    const cfg = JSON.parse(readFileSync(config, 'utf8'));
+    cfg.remote = { bucket: 'b', endpoint: 'https://r2.example', envFile: path.join(root, 'r2.env') };
+    writeFileSync(config, JSON.stringify(cfg));
+
+    const res = toolWith(
+      { PATH: `${bin}:${process.env.PATH}`, TARA_BACKUP_RETRY_SECS: '0.01' },
+      config,
+      'run',
+    );
+    expect(res.stderr).toContain('Upload attempt 1 failed, trying again in 0.01s');
+    expect(res.status).toBe(0);
+    expect(readFileSync(path.join(bin, 'n'), 'utf8').trim()).toBe('2');
+    const status = JSON.parse(readFileSync(path.join(root, 'status', 'status.json'), 'utf8'));
+    expect(status.lastRun.ok).toBe(true);
+    expect(status.lastGood.archive.key).toMatch(/\.tar\.gz\.age$/);
   });
 
   it('takes weekly items once a week, and a missing item fails the run but still writes the archive', () => {

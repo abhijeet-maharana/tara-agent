@@ -41,6 +41,7 @@ import {
   createReadStream,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -48,6 +49,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -55,6 +57,9 @@ const DAY = 86_400_000;
 // Under sudo the config is always this one; only a caller that isn't root (the tests) may point elsewhere.
 const CONFIG_FILE =
   (process.getuid?.() !== 0 && process.env.TARA_BACKUP_CONFIG) || '/etc/tara-agent/backup.json';
+/** A failed upload is tried this many times in all, this far apart (tests, never root, may shorten it). */
+const UPLOAD_ATTEMPTS = 3;
+const UPLOAD_RETRY_SECS = (process.getuid?.() !== 0 && Number(process.env.TARA_BACKUP_RETRY_SECS)) || 60;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
 
 function fail(message, code = 2) {
@@ -149,6 +154,26 @@ function envFile(file) {
   return env;
 }
 
+/**
+ * The CLI's settings for `aws s3`: one part at a time. Over a home uplink the default 10 parallel parts
+ * only compete with each other; one stream was 3x faster (50 MB to R2: 31 s vs 94 s). Each part is tried up
+ * to 10 times: on a flaky link a 350 MB upload had 7 parts break (`SSLV3_ALERT_BAD_RECORD_MAC`), one of them
+ * 3 times, so the CLI's default 3 tries failed the whole upload every time (2026-11-28).
+ */
+let cliConfig;
+function awsConfigFile() {
+  if (!cliConfig) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tara-backup-aws-'));
+    process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+    cliConfig = path.join(dir, 'config');
+    writeFileSync(
+      cliConfig,
+      '[default]\nretry_mode = standard\nmax_attempts = 10\ns3 =\n  max_concurrent_requests = 1\n  preferred_transfer_client = classic\n',
+    );
+  }
+  return cliConfig;
+}
+
 /** The AWS CLI pointed at the configured store. Newer CLIs send checksums some S3-compatible stores reject. */
 function aws(remote, args) {
   const env = {
@@ -157,6 +182,7 @@ function aws(remote, args) {
     AWS_DEFAULT_REGION: 'auto',
     AWS_REQUEST_CHECKSUM_CALCULATION: 'when_required',
     AWS_RESPONSE_CHECKSUM_VALIDATION: 'when_required',
+    AWS_CONFIG_FILE: awsConfigFile(),
     ...envFile(remote.envFile),
   };
   const res = run('aws', [...args, '--endpoint-url', remote.endpoint, '--output', 'json'], { env });
@@ -334,7 +360,17 @@ async function runBackup() {
     let remote;
     if (cfg.remote) {
       const key = `${cfg.remote.prefix}${fileName}`;
-      aws(cfg.remote, ['s3', 'cp', out, `s3://${cfg.remote.bucket}/${key}`, '--only-show-errors', '--metadata', `sha256=${archive.sha256}`]);
+      // A long upload over a home connection can break once (a TLS read or DNS failure): try 3 times.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          aws(cfg.remote, ['s3', 'cp', out, `s3://${cfg.remote.bucket}/${key}`, '--only-show-errors', '--metadata', `sha256=${archive.sha256}`]);
+          break;
+        } catch (err) {
+          if (attempt >= UPLOAD_ATTEMPTS) throw err;
+          console.error(`Upload attempt ${attempt} failed, trying again in ${UPLOAD_RETRY_SECS}s: ${err.message}`);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, UPLOAD_RETRY_SECS * 1000);
+        }
+      }
       const head = aws(cfg.remote, ['s3api', 'head-object', '--bucket', cfg.remote.bucket, '--key', key]);
       if (Number(head.ContentLength) !== archive.bytes || head.Metadata?.sha256 !== archive.sha256)
         throw new Error(`the uploaded copy doesn't match (size ${head.ContentLength} vs ${archive.bytes})`);

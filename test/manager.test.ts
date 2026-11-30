@@ -328,6 +328,15 @@ describe('SessionManager', () => {
     expect(chat.texts().at(-1)).toMatch(/Blocked by permission mode `default`: Bash, WebFetch/);
   });
 
+  it('posts no allowedTools advice in bypassPermissions, where only hooks refuse tools', async () => {
+    const { chat, manager } = setup({
+      project: project({ permissionMode: 'bypassPermissions' }),
+      outcomes: [ok({ permissionDenials: ['mcp__chrome__navigate_page'] })],
+    });
+    await manager.handle(msg('open the site'));
+    expect(chat.texts().join('\n')).not.toMatch(/Blocked by permission mode/);
+  });
+
   it('reports limits and failures without posting an answer', async () => {
     const { chat, manager } = setup({
       outcomes: [

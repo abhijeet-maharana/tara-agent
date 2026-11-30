@@ -387,6 +387,7 @@ Approved drafts are sent through queues declared in `<repo>/.tara/queues.json`:
 - `fills`: instead of windows or slots, the queue runs only in the slots of the named queue that it leaves empty (nothing of its own due), e.g. `"channel": { "executor": { "skill": "publisher" }, "fills": "content" }` posts only on `content` slots with no approved item waiting. The filled queue must have `slots`.
 - `caps` (per day, per rolling week) and `gapMinutes` limit how fast items go out.
 - "Approve & run now" skips windows and slots.
+- With `reorder`, the page order is the plan, but an item's `runAfter` still holds it back wherever it sits: move items instead of dating them.
 
 **Executors**
 
@@ -435,7 +436,7 @@ Open the HTTP address in a browser. Every page also answers JSON to tools.
 
   `sites` are hosts; `*.example.com` covers example.com and its subdomains. `public` lists hosts the runs open that need no login.
 
-- **Health** (`/health`): is everything working? Every `health.intervalMinutes` tara-agent checks itself (Slack connection, Claude runs ending in errors, the usage limit, runs stuck past `stuckMinutes`, disk, memory and load, each Chrome), each project's jobs (a jobs file that didn't load, a failing streak, a scheduled slot that never started or never finished), and each project's own `healthUrl` (or whether its dashboard answers). **Needs you** lists what is red or amber; below it every source with its checks, then every change of state over the last 7 days. The sidebar badge and Home count red checks; `GET /attention` lists them as `health` items.
+- **Health** (`/health`): is everything working? Every `health.intervalMinutes` tara-agent checks itself (the internet: whether Slack or the Claude API answers; Slack connection, Claude runs ending in errors, the usage limit, runs stuck past `stuckMinutes`, disk, memory and load, each Chrome), each project's jobs (a jobs file that didn't load, a failing streak, a scheduled slot that never started or never finished), and each project's own `healthUrl` (or whether its dashboard answers). **Needs you** lists what is red or amber; below it every source with its checks, then every change of state over the last 7 days. The sidebar badge and Home count red checks; `GET /attention` lists them as `health` items.
 
   **Trends** (`/health/trends?days=7|14|30`): against the same number of days before, runs and failure rate, typical job length, API-equivalent cost and how many checks were up; runs per day by result and cost per day by project; the Claude usage window per hour; a jobs table (runs, failures, typical and slowest-5% length, whether the last 3 days ran longer, cost; failing or slowing jobs first); uptime strips of every check that had trouble; the machine's load, memory and disk (sampled every 5 minutes); and, when tara-agent runs in a VM whose host reports (`POST /vmhost/metrics`), the host's CPU temperature, the VM's share of its CPU and its memory. Every bar and line has a hover tip and a **Table** view.
 
@@ -443,7 +444,7 @@ Open the HTTP address in a browser. Every page also answers JSON to tools.
 
   **Claude login** (the runs' login on this machine, which ends about 30 days after `claude auth login`) is never a health alert. From 3 days before it ends, and every day after it ended or while logged out, a top-level message in `health.alertProject`'s channel (from 09:00, once a day) mentions the `owner` with the `ssh -t <host> sudo -u <run user> -i claude auth login` steps. It stops once the login is renewed. The Health page shows it amber in those 3 days and red once it ended.
 
-  A check counts as red only after two red checks in a row. Then it is posted once in the day's `Run Health Alert` thread of its project's channel (one a day, opened by its first alert) (tara-agent's own checks: `health.alertProject`), mentioning the `owner`, and once more when it is fine again. A job's single failure isn't posted (its thread already has the ❌ reply), nor is a jobs file that didn't load (it is in the logs and on the dashboard). The state is kept in the database, so a restart repeats no alert.
+  A check counts as red only after two red checks in a row. Then it is posted once in the day's `Run Health Alert` thread of its project's channel (one a day, opened by its first alert) (tara-agent's own checks: `health.alertProject`), mentioning the `owner`, with since when (`(since 01:53)`, the time of its first red check), and once more when it is fine again, with how long and from when to when (`fine again after 47m (01:53–02:40)`; the day is named when it began on another day). A job's single failure isn't posted (its thread already has the ❌ reply), nor is a jobs file that didn't load (it is in the logs and on the dashboard). The state is kept in the database, so a restart repeats no alert. An alert that couldn't be posted (Slack or the internet down) is tried again on each check while it stays red, and then says since when and for how long (`(red since 01:58, 6h 37m)`). While the **Internet** check is red, and for one check after it is back, it is the only alert posted: every other check that turned red meanwhile is held back, and posted only if it is still red after that (a network outage is one alert, not one per check that needs the network). The Internet check's recovery is always posted ("fine again after 40m": how long the machine was offline), even when its red alert never got out.
 
 Project dashboards can share the look: see [dashboard-look.md](dashboard-look.md).
 
@@ -465,13 +466,13 @@ For scripts and dashboards on the same host (`127.0.0.1:4100` by default).
 | `POST /vmhost/metrics` | The VM host's own figures, when tara-agent runs in a VM: `{name?, cpuTemp?, thermal?, cpu?, memUsed?, swapBytes?, pressure?, vmCpu?, vmMemBytes?, powerW?, idleSec?}` (shares 0–1, `thermal` nominal / fair / serious / critical, `pressure` normal / warn / critical, `idleSec` seconds since the host's keyboard or mouse was used). Sent every 5 min by [`examples/macos-desk-widget`](../examples/macos-desk-widget) `install.sh --metrics`; shown on the Health page (a **VM host** group: reports, heat, memory; and Trends charts). Kept `retentionDays` |
 | `GET /vmhost/metrics?hours=1` | Its reports over the last hours (up to 366 days) |
 | `GET /host/metrics?hours=1` | This machine's own samples (every 5 min: `load`, `memUsed`, `diskUsed`, `swapUsed` incl. zram), kept `retentionDays`, e.g. for capacity reports |
-| `GET /jobs?project=<name>` | Jobs with next run, last status and error; `&upcoming=7` adds start times for the next 7 days |
+| `GET /jobs?project=<name>` | Jobs with next run, last status and error; `&upcoming=7` adds start times for the next 7 days. `running` is also true while a job only waits (for a slot, a lock or its thread; `waitingFor` says which) |
 | `POST /jobs/<project>/<id>/run` `{"by": "who"}` | Run a job now |
 | `POST /jobs/<project>/<id>/pause` | Set `"enabled": false` in `jobs.json` and reload |
 | `POST /jobs/<project>/<id>/resume` | Remove the `enabled` key and reload |
 | `POST /jobs/<project>/<id>/duration` `{"minutes": 20}` | Set `durationMinutes` |
 | `GET /jobs/<project>/<id>/runs?limit=15` | Run history |
-| `GET /runs?limit=30` | Latest runs of every project |
+| `GET /runs?limit=30` | Latest finished job runs of every project (a run is recorded when it ends, so this can't tell you one is running) |
 | `GET /runs/<id>` | One run, with reply and script output |
 | `POST /reload` | Re-read every `jobs.json` now |
 | `GET /reminders?project=<name>` | Reminders still to come, soonest first |

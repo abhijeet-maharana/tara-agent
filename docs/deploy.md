@@ -37,6 +37,8 @@ tara-release list                  # releases per service, * = live
 tara-release rollback <service>    # back to the last healthy release before the live one
 ```
 
+A rollback only moves `current`: a unit file the newer release changed stays installed. The old one is kept in `/var/backups/<unit>.<release id>`; put it back by hand for a unit or user change.
+
 ## Set up
 
 On the host:

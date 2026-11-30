@@ -686,8 +686,10 @@ export class SessionManager {
       }
     }
 
+    // In bypassPermissions only hooks (e.g. own-tabs) and deny rules refuse a tool, and `allowedTools`
+    // overrides neither: the run already saw the hook's reason, so the advice would only mislead.
     const notes =
-      o.permissionDenials.length > 0
+      o.permissionDenials.length > 0 && project.config.permissionMode !== 'bypassPermissions'
         ? [
             `⚠️ Blocked by permission mode \`${project.config.permissionMode}\`: ${o.permissionDenials.join(', ')}. ` +
               'Allow them with `allowedTools` in `.tara/config.json`.',
