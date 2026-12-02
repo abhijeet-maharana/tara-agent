@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statfsSync, statSync } from 'node:fs';
 import { cpus, freemem, loadavg, totalmem } from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,8 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 /** Days before the Claude login ends that it shows amber (the Slack reminder starts then too). */
 const LOGIN_WARN_DAYS = 3;
+/** The same for a year-long `claude setup-token` token. */
+const TOKEN_WARN_DAYS = 30;
 /** A slot this recent may still be starting (trigger posted, waiting for a job slot or a lock). */
 const SLOT_GRACE_MS = 15 * 60_000;
 
@@ -78,7 +81,7 @@ export interface AgentDeps {
   timeZone: string;
   now: () => number;
   /** Tests: stand-ins for the machine's figures. */
-  machine?: () => { diskUsed?: number; memFree: number; load: number; cpus: number; dbBytes?: number };
+  machine?: () => MachineNow;
 }
 
 const clock = (ms: number, timeZone: string) =>
@@ -92,8 +95,40 @@ function dayClock(ms: number, now: number, timeZone: string): string {
   return `${new Intl.DateTimeFormat('en-GB', { timeZone, weekday: 'short' }).format(ms)} ${time}`;
 }
 
+export type MemoryPressure = 'normal' | 'warn' | 'critical';
+
+/** Shares are 0–1. `pressure`: macOS only. */
+export interface MachineNow {
+  diskUsed?: number;
+  swapUsed?: number;
+  memFree: number;
+  pressure?: MemoryPressure;
+  load: number;
+  cpus: number;
+  dbBytes?: number;
+}
+
+/**
+ * macOS memory. Free RAM always looks low there (the kernel keeps it full of cache), so what counts is
+ * the kernel's own memory pressure (`kern.memorystatus_vm_pressure_level`: 1, 2 or 4, the colour of
+ * Activity Monitor's graph) and how much memory it counts as available (`kern.memorystatus_level`, %).
+ */
+function darwinMemory(): { memFree: number; pressure: MemoryPressure; swapUsed?: number } {
+  const sysctl = (name: string) =>
+    execFileSync('/usr/sbin/sysctl', ['-n', name], { encoding: 'utf8', timeout: 5000 }).trim();
+  const level = Number(sysctl('kern.memorystatus_vm_pressure_level'));
+  // "total = 3072.00M  used = 2240.88M  free = 831.12M  (encrypted)"
+  const swap = /total = ([\d.]+)M\s+used = ([\d.]+)M/.exec(sysctl('vm.swapusage'));
+  const total = Number(swap?.[1]);
+  return {
+    memFree: Number(sysctl('kern.memorystatus_level')) / 100,
+    pressure: level >= 4 ? 'critical' : level >= 2 ? 'warn' : 'normal',
+    ...(total > 0 && { swapUsed: Number(swap?.[2]) / total }),
+  };
+}
+
 /** This machine now: disk use of the state folder's disk, free memory, swap, load, CPUs, database size. */
-export function machine(stateDir: string | undefined, dbFile?: string) {
+export function machine(stateDir: string | undefined, dbFile?: string): MachineNow {
   let diskUsed: number | undefined;
   try {
     const fs = statfsSync(stateDir ?? '/');
@@ -105,7 +140,9 @@ export function machine(stateDir: string | undefined, dbFile?: string) {
       try {
         dbBytes = (dbBytes ?? 0) + statSync(f).size;
       } catch {}
-  // Swap in use, 0–1 (Linux only; includes zram, which is compressed RAM rather than disk).
+  if (process.platform === 'darwin')
+    return { diskUsed, ...darwinMemory(), load: loadavg()[0] ?? 0, cpus: cpus().length || 1, dbBytes };
+  // Swap in use, 0–1 (includes zram, which is compressed RAM rather than disk).
   let swapUsed: number | undefined;
   try {
     const info = readFileSync('/proc/meminfo', 'utf8');
@@ -267,7 +304,10 @@ export async function agentChecks(d: AgentDeps): Promise<Check[]> {
   // Shown here only (`quiet`): Slack hears about it from the daily reminder (health/login-reminder.ts).
   const login = await d.claudeLogin?.();
   if (login) {
-    const fix = `log in again as ${login.user ?? 'the run user'}: claude auth login`;
+    const user = login.user ?? 'the run user';
+    const fix = login.token
+      ? `make a new one as ${user} (claude setup-token) and write it to the token file (TARA_CLAUDE_OAUTH_TOKEN_FILE)`
+      : `log in again as ${user}: claude auth login`;
     const add = (status: HealthStatus, detail: string) =>
       out.push({ key: 'tara:login', group, name: 'Claude login', status, detail, quiet: true });
     if (login.error) add('warn', `Can't read the login file: ${login.error}`);
@@ -284,8 +324,9 @@ export async function agentChecks(d: AgentDeps): Promise<Check[]> {
         minute: '2-digit',
       }).format(login.endsAt);
       if (left <= 0) add('bad', `Ended ${ago(-left)} ago (${when}) · ${fix}`);
-      else if (left <= LOGIN_WARN_DAYS * DAY) add('warn', `Ends in ${ago(left)} (${when}) · ${fix}`);
-      else add('ok', `Logged in · ends in ${ago(left)} (${when})`);
+      else if (left <= (login.token ? TOKEN_WARN_DAYS : LOGIN_WARN_DAYS) * DAY)
+        add('warn', `${login.token ? 'Token ends' : 'Ends'} in ${ago(left)} (${when}) · ${fix}`);
+      else add('ok', `${login.token ? 'Token' : 'Logged in'} · ends in ${ago(left)} (${when})`);
     }
   }
 
@@ -316,11 +357,18 @@ export async function agentChecks(d: AgentDeps): Promise<Check[]> {
       `${Math.round(used)}% used${m.dbBytes !== undefined ? ` · database ${size(m.dbBytes)}` : ''}`,
     );
   }
+  const memory: HealthStatus = m.pressure
+    ? ({ normal: 'ok', warn: 'warn', critical: 'bad' } as const)[m.pressure]
+    : m.memFree < 0.05
+      ? 'bad'
+      : m.memFree < 0.1
+        ? 'warn'
+        : 'ok';
   add(
     'machine',
     'Memory and load',
-    worst(m.memFree < 0.05 ? 'bad' : m.memFree < 0.1 ? 'warn' : 'ok', m.load > m.cpus * 2 ? 'warn' : 'ok'),
-    `${pct(m.memFree)} memory free · load ${m.load.toFixed(1)} on ${m.cpus} CPUs`,
+    worst(memory, m.load > m.cpus * 2 ? 'warn' : 'ok'),
+    `${pct(m.memFree)} memory ${m.pressure ? `available · ${m.pressure} pressure` : 'free'} · load ${m.load.toFixed(1)} on ${m.cpus} CPUs`,
   );
 
   if (d.probeBrowser)

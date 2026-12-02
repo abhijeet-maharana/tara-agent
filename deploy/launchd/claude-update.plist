@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Nightly Claude Code update for the run user (macOS twin of deploy/systemd/claude-update.{service,timer}).
+  Headless runs (claude -p) never update the CLI themselves. Safe during a run: each version is its own
+  file and only the ~/.local/bin/claude link moves. A timed job: no KeepAlive, a failure waits for the
+  next night. Adjust the user and paths when the run user isn't tara, then:
+    sudo install -o tara -g _tara-agent -m 640 /dev/null /Library/Logs/tara-agent/claude-update.log
+    sudo install -o root -g wheel -m 644 deploy/launchd/claude-update.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/claude-update.plist
+  Run now: sudo launchctl kickstart system/claude-update
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>claude-update</string>
+  <key>UserName</key>
+  <string>tara</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/tara/.local/bin/claude</string>
+    <string>update</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/tara/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/tara</string>
+    <key>CLAUDE_CONFIG_DIR</key>
+    <string>/Users/tara/.claude</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/tara-agent/claude-update.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/tara-agent/claude-update.log</string>
+</dict>
+</plist>

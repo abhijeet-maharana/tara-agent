@@ -12,7 +12,8 @@
  * `new` and `activate` read the project's part of the deploy on stdin (JSON, from the repo's
  * .tara/deploy.json, sent by tara-deploy.mjs): {install: [dirs], check: [npm scripts], build: [npm
  * scripts], unitFile: "path in the release"}. The host's part is /etc/tara-agent/services.json (see
- * examples/services.json): where the releases live, the systemd unit, the health URL, links to data
+ * examples/services.json): where the releases live, the unit (Linux: the systemd unit; macOS: the launchd
+ * label, its plist in /Library/LaunchDaemons/<label>.plist), the health URL, links to data
  * folders, `waitFor` (wait until a URL stops showing a text, e.g. a running job that calls this service),
  * and for tara-agent itself a drain (wait until no run is going before the restart).
  *
@@ -24,10 +25,10 @@
  * Release folders are readable by everyone and writable only by the deploying user (go-w,a+rX), so a
  * service's own user and the Claude run user can read them but never change the code that runs next.
  *
- * Runs as the deploying user (it uses `sudo -n` for systemctl, installing unit files and reading a drain
- * token). Install a copy outside any checkout other users can write:
+ * Runs as the deploying user (it uses `sudo -n` for systemctl or launchctl, installing unit files and
+ * reading a drain token). Install a copy outside any checkout other users can write:
  *   sudo install -o root -g root -m 755 deploy/release/tara-release.mjs /usr/local/bin/tara-release
- * No dependencies: Node 22, cp, npm, sudo, systemctl.
+ * (macOS: `-g wheel`). No dependencies: Node 22, cp, npm, sudo, systemctl or launchctl.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -43,8 +44,11 @@ import {
   symlinkSync,
 } from 'node:fs';
 import path from 'node:path';
+import { userInfo } from 'node:os';
 
 const CONFIG = process.env.TARA_RELEASE_CONFIG || '/etc/tara-agent/services.json';
+// macOS runs services with launchd: `unit` is the job's label and the unit file a plist.
+const DARWIN = process.platform === 'darwin';
 const ID = /^\d{8}-\d{6}$/;
 const SAFE_REL = /^[A-Za-z0-9._@-]+(\/[A-Za-z0-9._@-]+)*$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -82,7 +86,9 @@ function service(name) {
     name,
     keep: 5,
     healthSeconds: 90,
-    restart: ['sudo', '-n', 'systemctl', 'restart', s.unit],
+    restart: DARWIN
+      ? ['sudo', '-n', 'launchctl', 'kickstart', '-k', `system/${s.unit}`]
+      : ['sudo', '-n', 'systemctl', 'restart', s.unit],
     ...s,
   };
 }
@@ -100,6 +106,9 @@ function readSpec() {
   for (const r of rels) if (!SAFE_REL.test(r) || r.split('/').includes('..')) fail(`Unsafe path in spec: ${r}`, 2);
   for (const s of [...(spec.check ?? []), ...(spec.build ?? [])])
     if (!/^[A-Za-z0-9:._-]+$/.test(s)) fail(`Not an npm script name: ${s}`, 2);
+  // A plist on Linux or a systemd unit on macOS would be installed under the wrong name and break the restart.
+  if (spec.unitFile && DARWIN !== spec.unitFile.endsWith('.plist'))
+    fail(`unitFile ${spec.unitFile} doesn't fit this host (${DARWIN ? 'macOS needs a .plist' : 'Linux needs a systemd unit'})`, 2);
   const install = spec.install ?? [];
   return { install, check: spec.check ?? [], build: spec.build ?? [], unitFile: spec.unitFile, app: spec.app ?? install[0] ?? '.' };
 }
@@ -158,6 +167,10 @@ const removeRelease = (s, id) => rmSync(path.join(releasesDir(s), id), { recursi
 function cmdNew(name) {
   const s = service(name);
   const spec = readSpec();
+  // The first release: /opt is root's, so make the base once, owned by the deploying user (passwordless
+  // sudo, as for the unit install).
+  if (!existsSync(s.base) && sh('sudo', ['-n', 'install', '-d', '-o', userInfo().username, '-m', '755', s.base]) !== 0)
+    fail(`Could not create ${s.base}: run sudo install -d -o $(id -un) -m 755 ${s.base}`);
   mkdirSync(releasesDir(s), { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
   const id = stamp;
@@ -212,7 +225,14 @@ async function drain(s) {
       headers: { 'x-tara-admin': token, 'content-type': 'application/json' },
       body: JSON.stringify({ on }),
     });
-  const res = await post(true);
+  let res;
+  try {
+    res = await post(true);
+  } catch {
+    // Not answering at all (stopped, or a first install): no run can be going, so nothing to wait for.
+    log('  not running: nothing to drain');
+    return async () => {};
+  }
   if (!res.ok) throw new Error(`drain: HTTP ${res.status} ${(await res.text()).slice(0, 150)}`);
   const undo = () => post(false).catch(() => {});
   const until = Date.now() + (d.waitSeconds ?? 1800) * 1000;
@@ -274,9 +294,37 @@ function npmScripts(dir, names, what) {
   }
 }
 
-async function restartAndCheck(s) {
-  if (sh(s.restart[0], s.restart.slice(1)) !== 0) return { ok: false, last: 'restart command failed' };
+/**
+ * macOS: launchd reads a plist only when the job is loaded, so a changed one is loaded again (which
+ * stops the job) instead of a plain restart. Bootstrap can fail for a moment while the old job is still
+ * going away: tried a few times. `kickstart` without -k then starts it unless RunAtLoad already did.
+ */
+async function reload(s) {
+  const plist = `/Library/LaunchDaemons/${s.unit}.plist`;
+  sh('sudo', ['-n', 'launchctl', 'bootout', `system/${s.unit}`], { stdio: 'ignore' }); // not loaded: fine
+  for (let i = 0; i < 5; i++) {
+    if (sh('sudo', ['-n', 'launchctl', 'bootstrap', 'system', plist]) === 0)
+      return sh('sudo', ['-n', 'launchctl', 'kickstart', `system/${s.unit}`]);
+    await sleep(2000);
+  }
+  return 1;
+}
+
+async function restartAndCheck(s, reloadUnit = false) {
+  // macOS: `kickstart` fails for a job that isn't loaded (a first install, or one booted out): load it.
+  const load = reloadUnit || (DARWIN && s.unit && unitState(s.unit) === 'not loaded');
+  const code = load ? await reload(s) : sh(s.restart[0], s.restart.slice(1));
+  if (code !== 0) return { ok: false, last: 'restart command failed' };
   return healthy(s, s.healthSeconds);
+}
+
+/** "active", "running", "not loaded", …: the unit's state as systemd or launchd reports it. */
+function unitState(unit) {
+  if (!DARWIN) return spawnSync('systemctl', ['is-active', unit], { encoding: 'utf8' }).stdout.trim() || 'unknown';
+  // Only root may print a system job (anyone else gets "Could not find service").
+  const res = spawnSync('sudo', ['-n', 'launchctl', 'print', `system/${unit}`], { encoding: 'utf8' });
+  if (res.status !== 0) return 'not loaded';
+  return /^\s*state = (.+)$/m.exec(res.stdout)?.[1] ?? 'unknown';
 }
 
 async function cmdActivate(name, id) {
@@ -308,14 +356,18 @@ async function cmdActivate(name, id) {
     npmScripts(app, spec.check, 'check');
     sh('chmod', ['-R', 'go-w,a+rX', dir]);
 
+    let reloadUnit = false;
     if (spec.unitFile && s.unit) {
-      const unitPath = `/etc/systemd/system/${s.unit}`;
+      const unitPath = DARWIN ? `/Library/LaunchDaemons/${s.unit}.plist` : `/etc/systemd/system/${s.unit}`;
       if (sh('cmp', ['-s', path.join(dir, spec.unitFile), unitPath]) !== 0) {
         log(`  installing the updated ${s.unit} (old one kept in /var/backups)`);
-        sh('sudo', ['-n', 'cp', unitPath, `/var/backups/${s.unit}.${id}`]);
-        if (sh('sudo', ['-n', 'install', '-o', 'root', '-g', 'root', '-m', '644', path.join(dir, spec.unitFile), unitPath]) !== 0)
+        sh('sudo', ['-n', 'cp', unitPath, `/var/backups/${path.basename(unitPath)}.${id}`]);
+        const group = DARWIN ? 'wheel' : 'root';
+        if (sh('sudo', ['-n', 'install', '-o', 'root', '-g', group, '-m', '644', path.join(dir, spec.unitFile), unitPath]) !== 0)
           throw new Error('could not install the unit file');
-        sh('sudo', ['-n', 'systemctl', 'daemon-reload']);
+        // launchd loads the new plist at the restart below (loading it stops the running job).
+        if (DARWIN) reloadUnit = true;
+        else sh('sudo', ['-n', 'systemctl', 'daemon-reload']);
       }
     }
 
@@ -324,7 +376,7 @@ async function cmdActivate(name, id) {
     if (s.drain) undoDrain = await drain(s);
     point(s, id);
     log(`  switched ${name} to ${id}${before ? ` (was ${before})` : ''}; restarting`);
-    const h = await restartAndCheck(s);
+    const h = await restartAndCheck(s, reloadUnit);
     undoDrain = undefined; // a restart clears the drain
     if (h.ok) {
       history(s, `${id} ok`);
@@ -394,7 +446,7 @@ function cmdList(name) {
   for (const n of names) {
     const s = service(n);
     const live = liveId(s);
-    log(`${n}${s.unit ? ` (${s.unit})` : ''}`);
+    log(`${n}${s.unit ? ` (${s.unit}: ${unitState(s.unit)})` : ''}`);
     const all = releases(s);
     if (!all.length) log('  no releases yet');
     for (const id of all) log(`  ${id === live ? '*' : ' '} ${id}`);

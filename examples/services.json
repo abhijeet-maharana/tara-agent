@@ -26,6 +26,12 @@
         "absent": "\"running\":true",
         "seconds": 1800
       }
+    },
+    "notes-app": {
+      "base": "/opt/notes-app",
+      "unit": "notes-app",
+      "health": "http://127.0.0.1:4020/health",
+      "links": { "data": "/var/lib/notes-app" }
     }
   }
 }

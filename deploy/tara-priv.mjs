@@ -8,8 +8,8 @@
  *
  * Allowlist: /etc/tara-agent/privileged.json (root-owned, see examples/privileged.json). Install a
  * root-owned copy and allow only that path in sudoers, never a path another user can write:
- *   sudo install -o root -g root -m 755 deploy/tara-priv.mjs /usr/local/sbin/tara-priv
- *   tara-agent ALL=(root) NOPASSWD: /usr/local/sbin/tara-priv
+ *   sudo install -o root -g root -m 755 deploy/tara-priv.mjs /usr/local/sbin/tara-priv   (macOS: -g wheel)
+ *   tara-agent ALL=(root) NOPASSWD: /usr/local/sbin/tara-priv                         (macOS: _tara-agent)
  * See docs/security.md "Privileged actions". No dependencies: it runs outside the checkout.
  */
 import { spawnSync } from 'node:child_process';
@@ -115,7 +115,11 @@ if (first === '--list') {
   const run = spawnSync(p.argv[0], p.argv.slice(1), {
     stdio: 'inherit',
     timeout: p.timeoutSeconds * 1000,
-    env: { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8' },
+    // macOS: Homebrew's tools (node, docker, tailscale) are in /opt/homebrew/bin.
+    env: {
+      PATH: `${process.platform === 'darwin' ? '/opt/homebrew/bin:' : ''}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+      LANG: 'C.UTF-8',
+    },
   });
   if (run.error?.code === 'ETIMEDOUT') {
     process.stderr.write(`Timed out after ${p.timeoutSeconds}s\n`);

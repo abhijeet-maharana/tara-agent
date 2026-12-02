@@ -92,6 +92,9 @@ export const githubRepoSchema = z.object({
 });
 export type GithubRepo = z.input<typeof githubRepoSchema>;
 
+/** Disk use that turns the Health page amber by default: earlier on macOS, whose Macs often have small disks. */
+const DISK_WARN_PERCENT = process.platform === 'darwin' ? 80 : 85;
+
 /** `~/.config/tara-agent/config.yaml`: host-level settings. Never committed; secrets come from env. */
 export const hostConfigSchema = z.object({
   /**
@@ -394,14 +397,16 @@ export const hostConfigSchema = z.object({
       /** A job failing this many times in a row is red (once is amber). */
       failingAfter: z.number().int().min(1).default(3),
       /** Disk use (state folder's disk) that turns amber and red, in percent. */
-      diskWarnPercent: z.number().min(1).max(100).default(85),
+      diskWarnPercent: z.number().min(1).max(100).default(DISK_WARN_PERCENT),
       diskBadPercent: z.number().min(1).max(100).default(95),
       /**
-       * systemd units whose warnings and errors the Logs view shows next to tara-agent's own (e.g. the
-       * projects' dashboard services). Needs the journal readable by tara-agent's user (group
-       * `systemd-journal`).
+       * Services whose warnings and errors the Logs view shows next to tara-agent's own (e.g. the
+       * projects' dashboard services). Linux: systemd units, from the journal (tara-agent's user needs
+       * group `systemd-journal`). macOS: launchd labels, read from `<logDir>/<label>.log`.
        */
       logUnits: z.array(z.string().min(1)).default([]),
+      /** macOS only: the folder of the services' log files (their plists' StandardOutPath). */
+      logDir: z.string().min(1).default('/Library/Logs/tara-agent'),
     })
     .default({
       enabled: true,
@@ -409,9 +414,10 @@ export const hostConfigSchema = z.object({
       alerts: true,
       stuckMinutes: 180,
       failingAfter: 3,
-      diskWarnPercent: 85,
+      diskWarnPercent: DISK_WARN_PERCENT,
       diskBadPercent: 95,
       logUnits: [],
+      logDir: '/Library/Logs/tara-agent',
     }),
 });
 

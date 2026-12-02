@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Monthly renewal of tara-agent's HTTPS certificate from Tailscale (http.tls), as root, on the 1st at
+  03:20. tara-agent re-reads the certificate when its file changes, so no restart. Replace
+  desk.example.ts.net with this machine's Tailscale name (tailscale status), then:
+    sudo install -o root -g _tara-agent -m 640 /dev/null /Library/Logs/tara-agent/tara-agent-cert.log
+    sudo install -o root -g wheel -m 644 deploy/launchd/tara-agent-cert.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/tara-agent-cert.plist
+    sudo launchctl kickstart system/tara-agent-cert      # the first certificate, now
+  Linux: the same command from a monthly systemd timer.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tara-agent-cert</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>tailscale cert --cert-file /etc/tara-agent/tls.crt --key-file /etc/tara-agent/tls.key desk.example.ts.net &amp;&amp; chgrp _tara-agent /etc/tara-agent/tls.crt /etc/tara-agent/tls.key &amp;&amp; chmod 640 /etc/tara-agent/tls.crt /etc/tara-agent/tls.key</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Day</key>
+    <integer>1</integer>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>20</integer>
+  </dict>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/tara-agent/tara-agent-cert.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/tara-agent/tara-agent-cert.log</string>
+</dict>
+</plist>

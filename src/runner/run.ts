@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, chownSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -147,15 +147,31 @@ export function spawnCli(
     let stderr = '';
     let stopReason: CliExit['stopReason'];
     let spawnError: Error | undefined;
+    // The Claude token file (env.ts): opened here and given to the CLI as fd 3, never as a value.
+    const { TARA_CLAUDE_OAUTH_TOKEN_FILE: tokenFile, ...env } = options.env;
+    let tokenFd: number | undefined;
+    if (tokenFile && (options.harness ?? 'claude') === 'claude') {
+      try {
+        tokenFd = openSync(tokenFile, 'r');
+        env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = '3';
+      } catch (err) {
+        stderr = `Can't open the Claude token file ${tokenFile}: ${(err as Error).message}\n`;
+      }
+    }
     const cmd = options.runAs
-      ? asUser(options.bin, args, options.env, options.runAs)
-      : { bin: options.bin, args, env: options.env };
-    const child = spawn(cmd.bin, cmd.args, {
-      cwd: options.cwd,
-      env: cmd.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      detached: true,
-    });
+      ? asUser(options.bin, args, env, options.runAs, tokenFd !== undefined)
+      : { bin: options.bin, args, env };
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(cmd.bin, cmd.args, {
+        cwd: options.cwd,
+        env: cmd.env,
+        stdio: tokenFd === undefined ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', tokenFd],
+        detached: true,
+      }) as ChildProcessWithoutNullStreams;
+    } finally {
+      if (tokenFd !== undefined) closeSync(tokenFd); // the child has its own copy
+    }
 
     // The whole group, even once the CLI itself has exited: what it started may still be running.
     let closed = false;

@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  tara-agent on macOS: runs as the role account _tara-agent, with Claude and pre-run scripts as the run
+  user tara through sudo (docs/security.md "Split users"). The macOS twin of
+  deploy/systemd/tara-agent-split-users.service; set up by deploy/split-users.sh, which fills in
+  WorkingDirectory, installs it as /Library/LaunchDaemons/tara-agent.plist and loads it.
+  No secrets here (every user can read this file): tara-env-exec loads them from /etc/tara-agent.env
+  (root:_tara-agent 640) and then starts node, found on PATH.
+  Restart: sudo launchctl kickstart -k system/tara-agent
+  Stop:    sudo launchctl bootout system/tara-agent
+  Logs:    /Library/Logs/tara-agent/tara-agent.log
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tara-agent</string>
+  <key>UserName</key>
+  <string>_tara-agent</string>
+  <key>GroupName</key>
+  <string>_tara-agent</string>
+  <!-- Also the run user's group (repos, transcripts, scratch). -->
+  <key>InitGroups</key>
+  <true/>
+  <!-- 0002: group-writable files, so the repo owner and the run user can edit what the other creates. -->
+  <key>Umask</key>
+  <integer>2</integer>
+  <key>WorkingDirectory</key>
+  <string>/opt/tara-agent/current</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/sbin/tara-env-exec</string>
+    <string>/etc/tara-agent.env</string>
+    <string>node</string>
+    <string>--disable-warning=ExperimentalWarning</string>
+    <string>dist/index.js</string>
+    <string>--config</string>
+    <string>/etc/tara-agent/config.yaml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd's own PATH has no /opt/homebrew/bin; the run user's claude is in its ~/.local/bin. -->
+    <key>PATH</key>
+    <string>/Users/tara/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/var/lib/tara-agent</string>
+    <!-- Transcripts are read from the run user's Claude folder (the dashboard's session pages). -->
+    <key>CLAUDE_CONFIG_DIR</key>
+    <string>/Users/tara/.claude</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart=on-failure: again after a crash, 10 s apart; a clean exit stays stopped. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <!-- Running turns post "Stopped" before the process is killed. -->
+  <key>ExitTimeOut</key>
+  <integer>20</integer>
+  <!-- The default is 256 open files: Node with many sockets and browsers runs out (EMFILE). -->
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/tara-agent/tara-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/tara-agent/tara-agent.log</string>
+</dict>
+</plist>

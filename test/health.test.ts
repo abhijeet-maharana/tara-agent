@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,12 @@ import {
   oversizedSkills,
   projectChecks,
 } from '../src/health/checks.js';
-import { type ClaudeLogin, claudeLoginReader, parseCredentials } from '../src/health/claude-login.js';
+import {
+  type ClaudeLogin,
+  claudeLoginReader,
+  parseCredentials,
+  TOKEN_LIFE_MS,
+} from '../src/health/claude-login.js';
 import {
   type Check,
   HealthMonitor,
@@ -661,6 +666,14 @@ describe('agentChecks', () => {
     expect(c['Running now']).toEqual(['bad', 'Payments Sync (4h) still running']);
     expect(c.Disk?.[0]).toBe('bad');
     expect(c['Memory and load']?.[0]).toBe('bad');
+    // macOS: the kernel's memory pressure decides, not how little memory looks free.
+    const mac = (pressure: 'normal' | 'warn' | 'critical') =>
+      agentChecks(deps({ machine: () => ({ memFree: 0.04, pressure, load: 1, cpus: 4 }) })).then(
+        (rows) => byName(rows)['Memory and load'],
+      );
+    expect(await mac('normal')).toEqual(['ok', '4% memory available · normal pressure · load 1.0 on 4 CPUs']);
+    expect((await mac('warn'))?.[0]).toBe('warn');
+    expect((await mac('critical'))?.[0]).toBe('bad');
   });
 
   it('shows the Claude login amber three days before it ends, red once it ended, never alerting', async () => {
@@ -700,6 +713,14 @@ describe('agentChecks', () => {
       'warn',
       "Can't read the login file: sudo: a password is required",
     ]);
+    // A setup-token token: amber from 30 days before its end.
+    expect(await check({ token: true, endsAt: now + 40 * DAY })).toEqual([
+      'ok',
+      'Token · ends in 40d (Wed 23 Dec, 09:00)',
+    ]);
+    expect((await check({ token: true, endsAt: now + 20 * DAY }))?.[1]).toMatch(
+      /^Token ends in 20d .*claude setup-token/,
+    );
     // No file to read (keychain, API key): no row at all.
     expect(
       byName(await agentChecks(deps({ claudeLogin: async () => undefined })))['Claude login'],
@@ -972,5 +993,25 @@ describe('Claude login file', () => {
     writeFileSync(path.join(dir, '.credentials.json'), 'not json');
     at = 2000;
     expect((await read())?.error).toBeTruthy();
+  });
+
+  it('with a setup-token token file, ends a year after the file was written', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'login-'));
+    writeFileSync(path.join(dir, '.credentials.json'), 'not json');
+    const file = path.join(dir, 'token');
+    writeFileSync(file, 'sk-ant-oat');
+    const made = Date.parse('2026-12-01T00:00:00Z');
+    utimesSync(file, made / 1000, made / 1000);
+    expect(await claudeLoginReader({ configDir: dir, readAs: 'tara', token: { file } })()).toEqual({
+      loggedIn: true,
+      token: true,
+      user: 'tara',
+      endsAt: made + TOKEN_LIFE_MS,
+    });
+    expect(await claudeLoginReader({ configDir: dir, token: { file: path.join(dir, 'missing') } })()).toMatchObject({
+      loggedIn: false,
+      token: true,
+      error: expect.stringMatching(/^token file: /),
+    });
   });
 });

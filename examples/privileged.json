@@ -10,6 +10,10 @@
     "restart-shop-server": {
       "description": "Restart the shop's own server (systemd) after a code change",
       "command": ["/usr/bin/systemctl", "restart", "shop-server.service"]
+    },
+    "restart-notes-app": {
+      "description": "Restart the notes app (macOS, launchd label notes-app) after a code change",
+      "command": ["/bin/launchctl", "kickstart", "-k", "system/notes-app"]
     }
   }
 }

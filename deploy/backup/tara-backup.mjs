@@ -31,7 +31,7 @@
  * Config: /etc/tara-agent/backup.json (see examples/backup.json); the store's keys come from its
  * `remote.envFile` (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY). Install a root-owned copy, never run the
  * checkout's file as root (other users may be able to write the checkout):
- *   sudo install -o root -g root -m 755 deploy/backup/tara-backup.mjs /usr/local/sbin/tara-backup
+ *   sudo install -o root -g root -m 755 deploy/backup/tara-backup.mjs /usr/local/sbin/tara-backup   (macOS: -g wheel)
  * No dependencies: Node 22.13+ (node:sqlite), tar, age, aws.
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -49,7 +49,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -139,6 +139,9 @@ function sha256File(file) {
   });
 }
 
+/** macOS's tar would add an AppleDouble `._name` file for each file's extended attributes: not wanted. */
+const TAR_ENV = { ...process.env, COPYFILE_DISABLE: '1' };
+
 function run(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 << 20, ...opts });
   if (res.error) throw new Error(`${cmd}: ${res.error.message}`);
@@ -178,7 +181,7 @@ function awsConfigFile() {
 function aws(remote, args) {
   const env = {
     PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-    HOME: process.env.HOME ?? '/root',
+    HOME: process.env.HOME ?? homedir(),
     AWS_DEFAULT_REGION: 'auto',
     AWS_REQUEST_CHECKSUM_CALCULATION: 'when_required',
     AWS_RESPONSE_CHECKSUM_VALIDATION: 'when_required',
@@ -232,8 +235,9 @@ function packPath(item, dest) {
   mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
   const rel = path.relative('/', item.path);
   const excludes = (item.exclude ?? []).map((p) => `--exclude=${p}`);
-  const res = run('tar', ['-czf', dest, ...excludes, '-C', '/', rel]);
+  const res = run('tar', ['-czf', dest, ...excludes, '-C', '/', rel], { env: TAR_ENV });
   // GNU tar: 1 = a file changed while it was read (live folders, e.g. a browser profile): kept, noted.
+  // macOS's bsdtar exits 1 for any file it couldn't read: also kept, with its message as the warning.
   if (res.status === 1) return { warning: res.stderr.trim().split('\n').slice(-1)[0]?.slice(0, 200) };
   if (res.status !== 0) throw new Error(`tar: ${res.stderr.trim().slice(0, 300)}`);
   return {};
@@ -242,7 +246,7 @@ function packPath(item, dest) {
 /** tar the staging folder and encrypt it with age, as one stream (no unencrypted archive on disk). */
 function packAndEncrypt(staging, out, recipients) {
   return new Promise((resolve, reject) => {
-    const tar = spawn('tar', ['-czf', '-', '-C', staging, '.'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const tar = spawn('tar', ['-czf', '-', '-C', staging, '.'], { stdio: ['ignore', 'pipe', 'pipe'], env: TAR_ENV });
     const age = spawn('age', [...recipients.flatMap((r) => ['-r', r]), '-o', out], {
       stdio: ['pipe', 'ignore', 'pipe'],
     });

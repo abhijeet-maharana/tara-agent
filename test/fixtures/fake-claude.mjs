@@ -24,6 +24,11 @@ process.stdin.on('end', () => {
           prompt,
           args: process.argv.slice(2),
           oauth: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null,
+          // What the real CLI does with CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: reads the token from that fd.
+          tokenFromFd: process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
+            ? readFileSync(Number(process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR), 'utf8')
+            : null,
+          tokenFileEnv: process.env.TARA_CLAUDE_OAUTH_TOKEN_FILE ?? null,
         }),
         session_id: sid,
         permission_denials: [],

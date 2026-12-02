@@ -18,6 +18,7 @@ import {
   oversizedSkills,
 } from './health/checks.js';
 import { claudeLoginReader } from './health/claude-login.js';
+import { readLogFiles } from './health/journal.js';
 import { LoginReminder } from './health/login-reminder.js';
 import { HealthMonitor } from './health/monitor.js';
 import { Observability } from './health/observability.js';
@@ -348,10 +349,12 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     });
   // The Health page: tara-agent, each project's jobs, each project's own checks (src/health/).
   const dbFile = path.join(host.stateDir as string, 'tara.db');
-  // The runs' Claude login, to warn days before it ends (runs inherit this process's CLAUDE_CONFIG_DIR).
+  // The runs' Claude login, to warn days before it ends (runs inherit this process's CLAUDE_CONFIG_DIR),
+  // or their `claude setup-token` token file, which ends a year after the file was written.
   const claudeLogin = claudeLoginReader({
     configDir: env.CLAUDE_CONFIG_DIR ?? path.join(runAs?.home ?? homedir(), '.claude'),
     readAs: runAs?.user,
+    ...(env.TARA_CLAUDE_OAUTH_TOKEN_FILE && { token: { file: env.TARA_CLAUDE_OAUTH_TOKEN_FILE } }),
   });
   const health = host.health.enabled
     ? new HealthMonitor({
@@ -437,6 +440,10 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         agentName: host.agentName,
         timeZone: host.timezone,
         logUnits: host.health.logUnits,
+        // No journal on macOS: launchd services log to files.
+        ...(process.platform === 'darwin' && {
+          journal: (units: string[], since: number) => readLogFiles(units, since, host.health.logDir),
+        }),
         started: Date.now(),
       })
     : undefined;

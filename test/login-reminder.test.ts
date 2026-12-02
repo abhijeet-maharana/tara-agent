@@ -16,7 +16,7 @@ function setup(login: () => ClaudeLogin, start: string) {
     store,
     chat,
     target: () => ({ channel: 'C1', owner: 'U1' }),
-    host: 'jarvis',
+    host: 'desk',
     timeZone: 'Asia/Kolkata',
     log: { info() {}, warn() {}, error() {} },
     now: () => now,
@@ -38,7 +38,7 @@ describe('Claude login reminder', () => {
     expect(s.chat.posts[0]?.thread).toBe(''); // top level, so it notifies
     expect(text).toContain('<@U1>');
     expect(text).toContain('ends in 2d');
-    expect(text).toContain('`ssh -t jarvis sudo -u tara -i claude auth login`');
+    expect(text).toContain('`ssh -t desk sudo -u tara -i claude auth login`');
     // Fri 04:00 IST: not in the night.
     s.advance(14 * HOUR);
     expect(await s.reminder.tick()).toBe(false);
@@ -66,5 +66,17 @@ describe('Claude login reminder', () => {
     login = { loggedIn: false, error: 'sudo: a password is required' };
     s.advance(DAY);
     expect(await s.reminder.tick()).toBe(false);
+  });
+
+  it('warns 30 days before a setup-token token ends, with the token steps', async () => {
+    const endsAt = Date.parse('2026-12-31T06:30:00Z');
+    const s = setup(() => ({ loggedIn: true, token: true, user: 'tara', endsAt }), '2026-11-30T06:30:00Z');
+    expect(await s.reminder.tick()).toBe(false); // 31 days left
+    s.advance(DAY);
+    expect(await s.reminder.tick()).toBe(true);
+    const text = s.chat.posts[0]?.text ?? '';
+    expect(text).toContain('Claude token on desk ends in 30d');
+    expect(text).toContain('`ssh -t desk sudo -u tara -i claude setup-token`');
+    expect(text).toContain('TARA_CLAUDE_OAUTH_TOKEN_FILE');
   });
 });

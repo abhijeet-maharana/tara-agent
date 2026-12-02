@@ -2,11 +2,17 @@ import type { ProjectConfig } from '../config/schema.js';
 
 /**
  * Variables never passed to the CLI. Credentials: the CLI must use its own login (or the API key when a
- * project opts into API billing), never a token handed over by tara-agent. CLAUDECODE: set when tara-agent
- * itself runs inside a Claude Code session, which would make the child think it is nested.
+ * project opts into API billing), never a token tara-agent happens to have. The one exception is opt-in:
+ * `TARA_CLAUDE_OAUTH_TOKEN_FILE`, a file holding a `claude setup-token` token (for a run user that can't
+ * keep a login file, e.g. on macOS, where logins live in a keychain services can't open). Only its path
+ * passes here; spawnCli (runner/run.ts) opens it and hands it to the CLI on fd 3, so the token is never in
+ * a command line, sudo's log or the run's environment (where any shell command could print it).
+ * CLAUDECODE: set when tara-agent itself runs inside a Claude Code session, which would make the child
+ * think it is nested.
  */
 const STRIPPED = [
   'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_API_KEY',
   'SLACK_BOT_TOKEN',
@@ -34,6 +40,7 @@ export function buildChildEnv(
   if (billing === 'api') {
     if (!parent.ANTHROPIC_API_KEY) throw new Error('billing is "api" but ANTHROPIC_API_KEY is not set');
     env.ANTHROPIC_API_KEY = parent.ANTHROPIC_API_KEY;
+    delete env.TARA_CLAUDE_OAUTH_TOKEN_FILE;
   }
   return env;
 }

@@ -1,7 +1,10 @@
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { projectConfigSchema } from '../src/config/schema.js';
-import { readJournal } from '../src/health/journal.js';
+import { readJournal, readLogFiles } from '../src/health/journal.js';
 import { HealthMonitor } from '../src/health/monitor.js';
 import { Observability } from '../src/health/observability.js';
 import { prometheusText } from '../src/health/prometheus.js';
@@ -222,6 +225,34 @@ describe('readJournal', () => {
     });
     expect(missing.error).toBe('spawn journalctl ENOENT');
     expect(await readJournal([], 0)).toEqual({ lines: [] });
+  });
+});
+
+describe('readLogFiles', () => {
+  it("reads each unit's log and its rotated copy, timing lines by their ISO time or the file", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tara-logs-'));
+    writeFileSync(
+      path.join(dir, 'shop.log.0'),
+      '2026-01-01T10:00:00Z Upload failed: token=sk-ant-api03-SECRETSECRETSECRET\n',
+    );
+    writeFileSync(
+      path.join(dir, 'shop.log'),
+      [
+        '2026-01-01T11:00:00.000Z ready',
+        'Error: boom',
+        '2026-01-01T12:00:00Z slow answer: 5000ms timed out',
+        '',
+      ].join('\n'),
+    );
+    const logs = await readLogFiles(['shop.service', 'board'], Date.parse('2026-01-01T10:30:00Z'), dir);
+    expect(logs.lines.map((l) => [l.unit, l.level, new Date(l.at).toISOString()])).toEqual([
+      ['shop', 'error', '2026-01-01T11:00:00.000Z'],
+      ['shop', 'warn', '2026-01-01T12:00:00.000Z'],
+    ]);
+    expect(logs.error).toMatch(/No log file .* for board/);
+    const all = await readLogFiles(['shop'], 0, dir);
+    expect(all.lines[0]?.message).not.toContain('SECRETSECRET');
+    expect(all.error).toBeUndefined();
   });
 });
 

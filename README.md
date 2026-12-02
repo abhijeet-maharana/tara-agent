@@ -88,7 +88,7 @@ Type `run daily report` in the channel to try it right away.
 
 ## Run it as a service
 
-On Linux, use the systemd units in [`deploy/systemd/`](deploy/systemd/):
+On Linux, use the systemd units in [`deploy/systemd/`](deploy/systemd/) (macOS: [below](#on-macos-launchd)):
 
 ```sh
 cp deploy/systemd/tara-agent.service ~/.config/systemd/user/
@@ -101,6 +101,37 @@ journalctl --user -u tara-agent -f
 - If a project uses MCP servers from its `.mcp.json`, approve them for headless runs: add `"enableAllProjectMcpServers": true` to that repo's `.claude/settings.local.json`, then check with `claude mcp list`.
 - On an always-on machine, **run it as its own user** with access only to the project repos. Setup steps are in [`docs/security.md`](docs/security.md#run-as-a-dedicated-user).
 - Only one bot can use a Slack app's tokens at a time. Stop any old bot on the same app first.
+
+### On macOS (launchd)
+
+The plists in [`deploy/launchd/`](deploy/launchd/) are the macOS twins of the systemd units: tara-agent with split users, plus the host jobs. Node comes from Homebrew (`/opt/homebrew/bin/node`, 22.13+).
+
+```sh
+sudo $EDITOR /etc/tara-agent/config.yaml /etc/tara-agent.env   # config (examples/config.yaml) and Slack tokens
+sudo deploy/split-users.sh        # users _tara-agent and tara, sudoers, ACLs, installs system/tara-agent
+node deploy/release/tara-deploy.mjs tara-agent --config deploy/release/tara-agent.json --host <mac>   # first release, loads it
+tail -f /Library/Logs/tara-agent/tara-agent.log
+sudo launchctl kickstart -k system/tara-agent                   # restart
+```
+
+| Label | Runs | As | Twin of |
+|---|---|---|---|
+| `tara-agent` | always (KeepAlive on failure) | `_tara-agent` | `tara-agent-split-users.service` |
+| `claude-update` | daily 04:30 | `tara` | `claude-update.timer` |
+| `tara-backup` | daily 01:40 | root | `tara-backup.timer` |
+| `tara-cleanup` | Saturday 23:30 | root | `tara-cleanup.timer` |
+| `tara-heartbeat` | every 5 min | root | `tara-heartbeat.timer` |
+| `tara-agent-cert` | 1st of the month | root | monthly `tailscale cert` |
+
+Each goes to `/Library/LaunchDaemons/<label>.plist` (root:wheel 644) and logs to `/Library/Logs/tara-agent/<label>.log`, rotated by [`newsyslog-tara-agent.conf`](deploy/launchd/newsyslog-tara-agent.conf). Install steps are in each file's header.
+
+- **No secrets in a plist** (every user can read them). A service starts through `tara-env-exec`, which loads its env file and then runs it.
+- **PATH** in each plist includes `/opt/homebrew/bin`: launchd's own doesn't.
+- **Claude login:** on macOS it lives in the user's keychain, which a service user can't open. Make a year-long token as the run user (`sudo -u tara -i claude setup-token`), write it to a file only the agent user reads (`sudo install -o root -g _tara-agent -m 640 /dev/stdin /etc/tara-agent/claude-oauth-token`, paste, Ctrl-D) and set `TARA_CLAUDE_OAUTH_TOKEN_FILE=/etc/tara-agent/claude-oauth-token` in `/etc/tara-agent.env`. Each run gets the file on fd 3, never the value; the file's date is the token's start, and the Health page and a daily Slack reminder warn from 30 days before it ends. Check it with a real run (a chat or a job's Run now), the path that must work.
+- **First install:** `split-users.sh` installs the plist pointing at `/opt/tara-agent/current` (`RELEASE`), then the first `tara-deploy tara-agent` makes that release and loads the job ([docs/deploy.md](docs/deploy.md)).
+- **Project services:** `sudo deploy/add-service-user.sh <user> <home> [<log label>...]` makes each service's hidden role account, its private `TMPDIR` (`<home>/tmp`) and its rotated log files.
+- **Logs view:** `health.logUnits` are launchd labels on macOS, read from `health.logDir` (default `/Library/Logs/tara-agent`).
+- **Privacy prompts:** keep repos and data out of `~/Documents`, `~/Desktop` and `~/Downloads`; a background service can't answer a macOS permission dialog.
 
 ## In Slack
 

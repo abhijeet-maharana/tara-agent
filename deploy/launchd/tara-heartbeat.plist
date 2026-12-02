@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The host's own service check (deploy/host/tara-heartbeat.mjs) every 5 minutes, as root, outside
+  tara-agent. The macOS twin of deploy/systemd/tara-heartbeat.{service,timer}; a timed job, so no
+  KeepAlive. Install:
+    sudo install -o root -g wheel -m 755 deploy/host/tara-heartbeat.mjs /usr/local/sbin/tara-heartbeat
+    sudo install -o root -g _tara-agent -m 640 /dev/null /Library/Logs/tara-agent/tara-heartbeat.log
+    sudo install -o root -g wheel -m 644 deploy/launchd/tara-heartbeat.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/tara-heartbeat.plist
+  Config: /etc/tara-agent/heartbeat.json. Try it with a dry run (docs/host.md).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tara-heartbeat</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>node</string>
+    <string>--no-warnings</string>
+    <string>/usr/local/sbin/tara-heartbeat</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/tara-agent/tara-heartbeat.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/tara-agent/tara-heartbeat.log</string>
+</dict>
+</plist>

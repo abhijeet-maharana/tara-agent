@@ -15,7 +15,7 @@
  *   dockerDanglingImages  true = also `docker image prune -f` (untagged images only)
  *   statusFile            where the last summary goes (default /var/lib/tara-cleanup/status.json)
  *
- * Run as root from a root-owned copy by tara-cleanup.timer:
+ * Run as root from a root-owned copy by tara-cleanup.timer (macOS: the tara-cleanup LaunchDaemon):
  *   sudo install -o root -g root -m 755 deploy/host/tara-cleanup.mjs /usr/local/sbin/tara-cleanup
  */
 import { spawnSync } from 'node:child_process';

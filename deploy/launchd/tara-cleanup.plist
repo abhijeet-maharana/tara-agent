@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Weekly housekeeping (deploy/host/tara-cleanup.mjs), Saturday 23:30, as root from its root-owned copy:
+  deletes only what /etc/tara-agent/cleanup.json names. The macOS twin of
+  deploy/systemd/tara-cleanup.{service,timer}; a timed job, so no KeepAlive. Install:
+    sudo install -o root -g wheel -m 755 deploy/host/tara-cleanup.mjs /usr/local/sbin/tara-cleanup
+    sudo install -o root -g _tara-agent -m 640 /dev/null /Library/Logs/tara-agent/tara-cleanup.log
+    sudo install -o root -g wheel -m 644 deploy/launchd/tara-cleanup.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/tara-cleanup.plist
+  Try a rule change first with a dry run (docs/host.md). Last result: /var/lib/tara-cleanup/status.json.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tara-cleanup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>node</string>
+    <string>--no-warnings</string>
+    <string>/usr/local/sbin/tara-cleanup</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Weekday</key>
+    <integer>6</integer>
+    <key>Hour</key>
+    <integer>23</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/tara-agent/tara-cleanup.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/tara-agent/tara-cleanup.log</string>
+</dict>
+</plist>

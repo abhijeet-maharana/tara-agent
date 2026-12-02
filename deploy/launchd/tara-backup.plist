@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Nightly off-site backup (deploy/backup/tara-backup.mjs) as root, from its root-owned copy. The macOS
+  twin of deploy/systemd/tara-backup.{service,timer}. A timed job: no KeepAlive (a failed upload must
+  not start again every 10 seconds); the Health page shows a failed night. Install:
+    sudo install -o root -g wheel -m 755 deploy/backup/tara-backup.mjs /usr/local/sbin/tara-backup
+    sudo install -o root -g _tara-agent -m 640 /dev/null /Library/Logs/tara-agent/tara-backup.log
+    sudo install -o root -g wheel -m 644 deploy/launchd/tara-backup.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/tara-backup.plist
+  Config: /etc/tara-agent/backup.json. Run now: sudo launchctl kickstart system/tara-backup;
+  result: sudo tara-backup status.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tara-backup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>node</string>
+    <string>--no-warnings</string>
+    <string>/usr/local/sbin/tara-backup</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/var/root</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>1</integer>
+    <key>Minute</key>
+    <integer>40</integer>
+  </dict>
+  <!-- Lower CPU priority only: throttled disk reads stall a long upload mid-part. -->
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/tara-agent/tara-backup.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/tara-agent/tara-backup.log</string>
+</dict>
+</plist>

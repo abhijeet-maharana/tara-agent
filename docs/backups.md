@@ -56,6 +56,8 @@ sudo systemctl start tara-backup && sudo tara-backup status
 
 Install the root-owned copy and run that, never the checkout's file: other users (the run user) may be able to write the checkout.
 
+On macOS: `brew install age awscli`, install the copy with `-g wheel`, and load `deploy/launchd/tara-backup.plist` instead of the timer ([host.md](host.md#install)); run it now with `sudo launchctl kickstart system/tara-backup`. Item paths use `/Users/<user>`. There is no GNOME keyring file to back up: Chrome's cookie key lives in the user's login Keychain, so after a restore on a new Mac log in to the sites again.
+
 Then add to the host config:
 
 ```yaml

@@ -15,7 +15,8 @@
  *         "build": ["build"],               npm scripts run in the app folder before the switch
  *         "check": ["typecheck"],           same, after the build; a failure stops the deploy
  *         "app": "shop/api",                the app folder (default: the first install folder)
- *         "unitFile": "shop/api/shop-api.service"   installed when it changed (optional) } } }
+ *         "unitFile": "shop/api/shop-api.service"   installed when it changed (optional; on a macOS
+ *                                                     host a launchd .plist) } } }
  *
  * Then, on the host (tara-release, see deploy/release/tara-release.mjs): makes a release folder, copies
  * the files into it with rsync, installs, builds, checks, switches, restarts and checks health, and
@@ -64,8 +65,9 @@ const spec = JSON.stringify({
   unitFile: svc.unitFile,
 });
 
+// A command over ssh gets a bare PATH; on macOS that misses Homebrew's node and npm, and /usr/local/bin.
 const ssh = (remote, input, inherit = false) =>
-  spawnSync('ssh', ['-o', 'BatchMode=yes', host, remote], {
+  spawnSync('ssh', ['-o', 'BatchMode=yes', host, `PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" ${remote}`], {
     input,
     encoding: 'utf8',
     stdio: ['pipe', inherit ? 'inherit' : 'pipe', 'inherit'],

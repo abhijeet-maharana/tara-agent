@@ -1,7 +1,10 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildClaudeArgs } from '../src/runner/args.js';
+import { asUser, resolveRunAs } from '../src/runner/as-user.js';
 import { buildChildEnv } from '../src/runner/env.js';
 import { type RunOptions, runClaude } from '../src/runner/run.js';
 import { describeTool, parseStreamLine, type StreamEvent } from '../src/runner/stream.js';
@@ -188,6 +191,14 @@ describe('buildClaudeArgs', () => {
   });
 });
 
+describe('resolveRunAs', () => {
+  it("finds a user's home and primary group (getent on Linux, dscl on macOS)", () => {
+    const me = userInfo();
+    expect(resolveRunAs(me.username)).toEqual({ user: me.username, home: me.homedir, gid: me.gid });
+    expect(() => resolveRunAs('no-such-user-tara-test')).toThrow();
+  });
+});
+
 describe('buildChildEnv', () => {
   const parent = {
     PATH: '/bin',
@@ -205,6 +216,12 @@ describe('buildChildEnv', () => {
 
   it('passes only the API key on api billing', () => {
     expect(buildChildEnv(parent, 'api')).toEqual({ PATH: '/bin', ANTHROPIC_API_KEY: 'key' });
+  });
+
+  it('passes only the path of a setup-token token file, on subscription billing', () => {
+    const withToken = { ...parent, TARA_CLAUDE_OAUTH_TOKEN_FILE: '/etc/token' };
+    expect(buildChildEnv(withToken, 'subscription')).toEqual({ PATH: '/bin', TARA_CLAUDE_OAUTH_TOKEN_FILE: '/etc/token' });
+    expect(buildChildEnv(withToken, 'api')).toEqual({ PATH: '/bin', ANTHROPIC_API_KEY: 'key' });
   });
 
   it('fails clearly when api billing has no key', () => {
@@ -249,6 +266,21 @@ describe('runClaude', () => {
       'context',
       'result',
     ]);
+  });
+
+  it('hands the token file to the CLI on fd 3, never as a value in its environment', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'token-'));
+    const file = path.join(dir, 'token');
+    writeFileSync(file, 'sk-ant-oat-secret');
+    const o = await run('echo', { env: { ...process.env, FAKE_CLAUDE_MODE: 'echo', TARA_CLAUDE_OAUTH_TOKEN_FILE: file } })
+      .outcome;
+    expect(JSON.parse(o.text)).toMatchObject({ tokenFromFd: 'sk-ant-oat-secret', oauth: null, tokenFileEnv: null });
+  });
+
+  it('keeps fd 3 open through sudo only when a token is passed', () => {
+    const runAs = { user: 'tara', home: '/Users/tara', gid: 20 };
+    expect(asUser('claude', ['-p'], {}, runAs).args.slice(0, 3)).toEqual(['-n', '-u', 'tara']);
+    expect(asUser('claude', ['-p'], {}, runAs, true).args.slice(0, 5)).toEqual(['-n', '-C', '4', '-u', 'tara']);
   });
 
   it('sends the prompt on stdin', async () => {

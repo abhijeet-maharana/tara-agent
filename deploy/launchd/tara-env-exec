@@ -1,0 +1,22 @@
+#!/bin/bash
+# tara-env-exec <env file> <command> [args...]: loads the env file, then execs the command in its place.
+# launchd has no EnvironmentFile, and a plist in /Library/LaunchDaemons is readable by every user, so
+# secrets stay in the env file and each service plist starts through this wrapper.
+# Lines are KEY=value as systemd reads them: no shell expansion, one pair of surrounding quotes removed,
+# blank lines and # comments skipped. Install a root-owned copy:
+#   sudo install -o root -g wheel -m 755 deploy/launchd/tara-env-exec /usr/local/sbin/tara-env-exec
+set -euo pipefail
+[[ $# -ge 2 ]] || { echo "usage: tara-env-exec <env file> <command> [args...]" >&2; exit 2; }
+file=$1
+shift
+pair='^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+dquoted='^"(.*)"$'
+squoted="^'(.*)'$"
+while IFS= read -r line || [[ -n $line ]]; do
+  [[ $line =~ $pair ]] || continue
+  key=${BASH_REMATCH[2]}
+  value=${BASH_REMATCH[3]}
+  if [[ $value =~ $dquoted || $value =~ $squoted ]]; then value=${BASH_REMATCH[1]}; fi
+  export "$key=$value"
+done <"$file"
+exec "$@"
