@@ -1,6 +1,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, chownSync, closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { Writable } from 'node:stream';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -147,30 +148,31 @@ export function spawnCli(
     let stderr = '';
     let stopReason: CliExit['stopReason'];
     let spawnError: Error | undefined;
-    // The Claude token file (env.ts): opened here and given to the CLI as fd 3, never as a value.
+    // The Claude token file (env.ts): read here and written to the CLI's fd 3, never passed as a value.
+    // A pipe, not the open file: the CLI (2.1.334, macOS) reads no token from a file descriptor.
     const { TARA_CLAUDE_OAUTH_TOKEN_FILE: tokenFile, ...env } = options.env;
-    let tokenFd: number | undefined;
+    let token: string | undefined;
     if (tokenFile && (options.harness ?? 'claude') === 'claude') {
       try {
-        tokenFd = openSync(tokenFile, 'r');
+        token = readFileSync(tokenFile, 'utf8').trim();
         env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = '3';
       } catch (err) {
-        stderr = `Can't open the Claude token file ${tokenFile}: ${(err as Error).message}\n`;
+        stderr = `Can't read the Claude token file ${tokenFile}: ${(err as Error).message}\n`;
       }
     }
     const cmd = options.runAs
-      ? asUser(options.bin, args, env, options.runAs, tokenFd !== undefined)
+      ? asUser(options.bin, args, env, options.runAs, token !== undefined)
       : { bin: options.bin, args, env };
-    let child: ChildProcessWithoutNullStreams;
-    try {
-      child = spawn(cmd.bin, cmd.args, {
-        cwd: options.cwd,
-        env: cmd.env,
-        stdio: tokenFd === undefined ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', tokenFd],
-        detached: true,
-      }) as ChildProcessWithoutNullStreams;
-    } finally {
-      if (tokenFd !== undefined) closeSync(tokenFd); // the child has its own copy
+    const child = spawn(cmd.bin, cmd.args, {
+      cwd: options.cwd,
+      env: cmd.env,
+      stdio: token === undefined ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', 'pipe'],
+      detached: true,
+    }) as ChildProcessWithoutNullStreams;
+    if (token !== undefined) {
+      const tokenPipe = child.stdio[3] as Writable | null;
+      tokenPipe?.on('error', () => {}); // CLI exiting early closes it; the exit handler reports it.
+      tokenPipe?.end(token);
     }
 
     // The whole group, even once the CLI itself has exited: what it started may still be running.

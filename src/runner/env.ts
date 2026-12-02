@@ -5,7 +5,7 @@ import type { ProjectConfig } from '../config/schema.js';
  * project opts into API billing), never a token tara-agent happens to have. The one exception is opt-in:
  * `TARA_CLAUDE_OAUTH_TOKEN_FILE`, a file holding a `claude setup-token` token (for a run user that can't
  * keep a login file, e.g. on macOS, where logins live in a keychain services can't open). Only its path
- * passes here; spawnCli (runner/run.ts) opens it and hands it to the CLI on fd 3, so the token is never in
+ * passes here; spawnCli (runner/run.ts) reads it and writes it to the CLI's fd 3 through a pipe, so the token is never in
  * a command line, sudo's log or the run's environment (where any shell command could print it).
  * CLAUDECODE: set when tara-agent itself runs inside a Claude Code session, which would make the child
  * think it is nested.
