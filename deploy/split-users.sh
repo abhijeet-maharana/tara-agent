@@ -74,6 +74,9 @@ if $DARWIN; then
   dscl . -create "/Users/$RUN_USER" IsHidden 1
   "$CHECKOUT/deploy/add-service-user.sh" "$AGENT_USER" /var/lib/tara-agent
   dseditgroup -o edit -a "$AGENT_USER" -t user "$RUN_USER"
+  # The agent's TMPDIR (tara-agent.plist): each run's prompt, MCP config and work folders go there, and
+  # the run user must read them. The twin of systemd's PrivateTmp: shared with the run user's group only.
+  install -d -o "$AGENT_USER" -g "$RUN_USER" -m 1770 /var/tmp/tara-agent
 else
   id "$AGENT_USER" &>/dev/null || useradd --system --home /var/lib/tara-agent --create-home --shell /usr/sbin/nologin "$AGENT_USER"
   usermod -aG "$RUN_USER" "$AGENT_USER"

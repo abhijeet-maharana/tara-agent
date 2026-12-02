@@ -47,6 +47,10 @@
     <!-- Transcripts are read from the run user's Claude folder (the dashboard's session pages). -->
     <key>CLAUDE_CONFIG_DIR</key>
     <string>/Users/tara/.claude</string>
+    <!-- Run files (prompt, MCP config) must be readable by the run user; the default per-user
+         /var/folders temp is not. split-users.sh makes this folder (group of the run user, 1770). -->
+    <key>TMPDIR</key>
+    <string>/var/tmp/tara-agent</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
