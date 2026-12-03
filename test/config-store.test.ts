@@ -341,7 +341,7 @@ describe('Store', () => {
     // sample tables undoes the capacity columns, and the phone tables are gone already)
     db.exec(
       `DROP TABLE vmhost_samples; DROP TABLE thread_aliases; DROP TABLE web_mirrors; DROP TABLE web_messages; ALTER TABLE items DROP COLUMN handoff; DROP TABLE reminders; ALTER TABLE items DROP COLUMN priority; DROP TABLE log_events; DROP TABLE host_samples; DROP TABLE health_events;
-       DROP TABLE health_state; DROP TABLE day_threads; ALTER TABLE runs DROP COLUMN session_cost_usd; DROP TABLE IF EXISTS item_chat; DROP TRIGGER items_decided_key; DROP TABLE decided_keys; ALTER TABLE items DROP COLUMN run_started_at; DROP TABLE heartbeat; ALTER TABLE runs DROP COLUMN context_tokens; ALTER TABLE items DROP COLUMN session_mode; DROP TABLE inbox; DROP TABLE vault_logins; DROP TABLE vault_uses; DROP TABLE vault_meta; PRAGMA user_version = ${v - 21};`,
+       DROP TABLE health_state; DROP TABLE day_threads; ALTER TABLE runs DROP COLUMN session_cost_usd; DROP TABLE IF EXISTS item_chat; DROP TRIGGER items_decided_key; DROP TABLE decided_keys; ALTER TABLE items DROP COLUMN run_started_at; DROP TABLE heartbeat; ALTER TABLE runs DROP COLUMN context_tokens; ALTER TABLE items DROP COLUMN session_mode; DROP TABLE inbox; DROP TABLE vault_logins; DROP TABLE vault_uses; DROP TABLE vault_meta; PRAGMA user_version = ${v - 23};`,
     );
     const add = db.prepare(
       `INSERT INTO runs (kind, project, session_id, started_at, ended_at, status, cost_usd) VALUES ('chat', 'p', ?, ?, ?, 'ok', ?)`,

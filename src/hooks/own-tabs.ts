@@ -8,6 +8,9 @@
  * gets its tabs back by address: `list_pages`, then `select_page` or any page tool with the `pageId` of a
  * page at an address it had.
  *
+ * The vault's sign-in tab becomes the run's too when `vault_sign_in` hands it over at a code step (its
+ * result names the address after HANDED_OVER).
+ *
  * State: one file per session in the temp folder; `TARA_RUN_NONCE` (one per CLI process) tells this
  * process's page numbers from an earlier one's.
  */
@@ -50,6 +53,9 @@ const PAGE_TOOLS = new Set([
   'screencast_stop',
 ]);
 const PICK_TOOLS = new Set(['select_page', 'close_page']);
+
+/** How `vault_sign_in`'s result names a tab it leaves open for the run, followed by its address. */
+export const HANDED_OVER = 'Sign-in tab left open for you: ';
 
 export interface OwnTabsState {
   /** The CLI process the page numbers below belong to. */
@@ -154,6 +160,12 @@ export function record(state: OwnTabsState, input: HookInput): OwnTabsState {
     const id = pageOf(input.tool_input);
     next.own = next.own.filter((n) => n !== id);
   }
+  if (tool === 'vault_sign_in')
+    for (const text of texts(input.tool_response)) {
+      const at = text.indexOf(HANDED_OVER);
+      const url = at < 0 ? '' : (text.slice(at + HANDED_OVER.length).split(/\s/)[0] ?? '');
+      if (url && !next.ownUrls.includes(urlKey(url))) next.ownUrls.push(urlKey(url));
+    }
   // Where the session's own tabs are now, for a later turn.
   for (const p of pages)
     if (next.own.includes(p.id) && !p.url.startsWith('chrome://')) {

@@ -255,6 +255,18 @@ export const hostConfigSchema = z.object({
    * run with nothing to report). `thread`: a `Run <name>` thread in Slack, as before. Projects and jobs
    * can override it (`delivery`).
    */
+  /** Saved website logins (src/vault/). */
+  vault: z
+    .object({
+      /**
+       * After a failed sign-in, how long a login waits for a person before runs may try it again (a
+       * second wrong password can lock the account). 0 turns the wait off, e.g. while testing a site.
+       */
+      retryAfterFailureMinutes: z.number().min(0).max(1440).default(30),
+      /** Sign-ins one login may make in an hour; more means something keeps signing it out. */
+      maxSignInsPerHour: z.number().int().min(1).max(100).default(4),
+    })
+    .default({ retryAfterFailureMinutes: 30, maxSignInsPerHour: 4 }),
   delivery: z.enum(['summary', 'thread']).default('summary'),
   /**
    * The dashboard's address as the owner opens it, for the "Open the run" links in Slack summaries.

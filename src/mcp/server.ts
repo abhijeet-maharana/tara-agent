@@ -20,6 +20,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { HANDED_OVER } from '../hooks/own-tabs.js';
 
 const API = process.env.TARA_API ?? 'http://127.0.0.1:4100';
 const TOKEN = process.env.TARA_RUN_TOKEN ?? '';
@@ -785,9 +786,10 @@ if (VAULT_TOOLS) {
         '`vault_logins` has a login for it, call this BEFORE raising a login card. tara-agent opens its own tab, ' +
         'types the account, password and authenticator code there, submits, closes that tab, and tells you how it ' +
         'went; the session then holds in the shared Chrome. Afterwards reload your own tab (navigate_page to the ' +
-        'page you wanted). Statuses: signed-in / already-signed-in (go on), captcha / needs-code / failed / ' +
-        'wrong-site (raise a login card for a person with what it said). Never call it twice for the same login ' +
-        'after a failure: a second wrong try can lock the account.',
+        'page you wanted). Statuses: signed-in / already-signed-in (go on); needs-code with a tab left open for ' +
+        'you (the site sent a one-time code by email or SMS: finish in that tab as the result says); captcha / ' +
+        'needs-code / failed / wrong-site otherwise (raise a login card for a person with what it said). Never call ' +
+        'it twice for the same login after a failure: a second wrong try can lock the account.',
       inputSchema: {
         login: z.string().min(1).max(100).describe('The login id or service name from vault_logins'),
         url: z
@@ -799,11 +801,29 @@ if (VAULT_TOOLS) {
     },
     async (args) => {
       try {
-        const r = await api<{ status: string; message: string; url?: string; title?: string }>(
+        const r = await api<{
+          status: string;
+          message: string;
+          url?: string;
+          title?: string;
+          handOver?: boolean;
+        }>(
           '/internal/vault-sign-in',
           args,
+          // Longer than the vault's own limit (100 s).
           130_000,
         );
+        if (r.handOver && r.url)
+          return text(
+            `${r.status}: ${r.message}\n${HANDED_OVER}${r.url}\n` +
+              'Finish it there: list_pages, then select_page (or use the pageId of) the page at that address; get the ' +
+              "code (your skill or the login's note says where; only one sent after you called vault_sign_in, or one " +
+              'still valid if the site sends none while the last is valid); type it into the code box(es) and submit; ' +
+              'check the page shows you signed in; then close that tab and reload your own. A wrong or missing code: ' +
+              'close the tab and raise a login card for a person (request_approval, no handoff); never call ' +
+              'vault_sign_in again for it.',
+            false,
+          );
         const ok = r.status === 'signed-in' || r.status === 'already-signed-in';
         return text(
           `${r.status}: ${r.message}${r.url ? `\nThe tab ended at ${r.url}${r.title ? ` ("${r.title}")` : ''}.` : ''}` +

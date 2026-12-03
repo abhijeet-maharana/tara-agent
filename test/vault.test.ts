@@ -64,10 +64,13 @@ interface Step {
   code?: boolean;
   codeBoxes?: number;
   captcha?: boolean;
+  loginButton?: boolean;
   error?: string;
   url?: string;
   /** Submitting stays on this step (the site said no). */
   stay?: boolean;
+  /** The page moves on by itself after this many reads (a step still loading). */
+  movesAfterReads?: number;
 }
 
 class FakePage implements VaultPage {
@@ -75,6 +78,7 @@ class FakePage implements VaultPage {
   focused = '';
   typed: Array<[string, string]> = [];
   clicks = 0;
+  reads = 0;
   closed = false;
   cleared = false;
   constructor(
@@ -94,6 +98,7 @@ class FakePage implements VaultPage {
       expression.includes('captcha')
     ) {
       const s = this.step;
+      if (s.movesAfterReads !== undefined && ++this.reads > s.movesAfterReads) this.at++;
       return {
         user: Boolean(s.user),
         userValue: s.userValue ?? '',
@@ -102,6 +107,7 @@ class FakePage implements VaultPage {
         codeBoxes: s.codeBoxes ?? 0,
         captcha: Boolean(s.captcha),
         frames: false,
+        loginButton: Boolean(s.loginButton),
         title: 'Shop',
         error: s.error,
       } as T;
@@ -111,6 +117,7 @@ class FakePage implements VaultPage {
       return true as T;
     }
     if (expression.includes("closest('form')")) return { x: 10, y: 20 } as T;
+    if (expression.includes('const want')) return (this.step.loginButton ? { x: 5, y: 5 } : undefined) as T;
     if (expression.includes("el.value = ''")) {
       this.cleared = true;
       return true as T;
@@ -118,6 +125,9 @@ class FakePage implements VaultPage {
     throw new Error(`unexpected script ${expression.slice(0, 40)}`);
   }
   async navigate() {}
+  async typeKeys(text: string) {
+    for (const ch of text) this.typed.push([this.focused, ch]);
+  }
   async insertText(text: string) {
     this.typed.push([this.focused, text]);
   }
@@ -204,6 +214,72 @@ describe('signIn', () => {
     ).toBe('wrong-site');
     expect((await signIn(new FakePage([{}]), opts())).status).toBe('already-signed-in');
   });
+
+  it('opens a sign-in dialog with its button, then signs in', async () => {
+    const page = new FakePage([{ loginButton: true }, { user: true, pass: true }, {}]);
+    const r = await signIn(page, opts({ openWith: 'Login' }));
+    expect(r.status).toBe('signed-in');
+    expect(page.typed.map(([m]) => m)).toEqual(['user', 'pass']);
+    expect(page.clicks).toBe(2);
+  });
+
+  it('hands an emailed code step to the run once the password is sent', async () => {
+    const page = new FakePage([{ user: true, pass: true }, { codeBoxes: 6 }]);
+    const r = await signIn(page, opts());
+    expect(r).toMatchObject({ status: 'needs-code', handOver: true });
+    expect(page.typed.filter(([m]) => m.startsWith('code-'))).toHaveLength(0);
+    // A code asked before the password: nothing to hand over.
+    const early = await signIn(new FakePage([{ user: true }, { code: true }]), opts());
+    expect(early.status).toBe('needs-code');
+    expect(early.handOver).toBeUndefined();
+  });
+
+  it('fills a code page that still shows the account box, without typing the account again', async () => {
+    const page = new FakePage([
+      { user: true },
+      { user: true, pass: true, userValue: '' },
+      { user: true, userValue: 'me@shop.com', codeBoxes: 6 },
+      {},
+    ]);
+    const totp = parseTotp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    const r = await signIn(page, opts({ secrets: { account: 'me@shop.com', password: 'hunter2', totp } }));
+    expect(r.status).toBe('signed-in');
+    expect(page.typed.filter(([m]) => m.startsWith('code-'))).toHaveLength(6);
+    expect(page.typed.filter(([m]) => m === 'user')).toHaveLength(2);
+  });
+
+  it('waits while the next step is still loading after the account box', async () => {
+    const page = new FakePage([
+      { user: true },
+      { user: true, pass: true, userValue: '' },
+      { user: true, userValue: 'me@shop.com', movesAfterReads: 3 },
+      { user: true, userValue: 'me@shop.com', codeBoxes: 6 },
+      {},
+    ]);
+    const r = await signIn(page, opts());
+    expect(r).toMatchObject({ status: 'needs-code', handOver: true });
+  });
+
+  it('never calls it signed in while the page still offers Log in', async () => {
+    const page = new FakePage([{ user: true, pass: true }, { loginButton: true }]);
+    const r = await signIn(page, opts());
+    expect(r.status).toBe('failed');
+    expect(r.message).toContain('still shows a Log in button');
+  });
+
+  it('waits for the dashboard after the last step', async () => {
+    const page = new FakePage([{ user: true, pass: true }, { loginButton: true, movesAfterReads: 3 }, {}]);
+    expect((await signIn(page, opts())).status).toBe('signed-in');
+  });
+
+  it('types nothing on a page whose sign-in form sits behind a Log in button', async () => {
+    const page = new FakePage([{ loginButton: true }]);
+    const r = await signIn(page, opts());
+    expect(r.status).toBe('failed');
+    expect(r.message).toContain('Log in button');
+    expect(page.typed).toEqual([]);
+    expect(page.clicks).toBe(0);
+  });
 });
 
 describe('Vault', () => {
@@ -244,6 +320,30 @@ describe('Vault', () => {
     expect(v.uses().map((u) => u.action)).toEqual(['reveal', 'saved', 'saved']);
     expect(() => v.save({ ...input, loginUrl: 'http://shop.example.com/' }, 'x')).toThrow(/https/);
     expect(() => v.save({ ...input, id: 'Bad Id' }, 'x')).toThrow(/Id/);
+  });
+
+  it('leaves the tab open, wiped, when it hands a code step to the run', async () => {
+    const pages: FakePage[] = [];
+    let clock = 10_000_000;
+    const v = new Vault({
+      store: new Store(':memory:'),
+      key: KEY,
+      log: silent,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      openPage: async () => {
+        const p = new FakePage([{ user: true, pass: true }, { codeBoxes: 6 }]);
+        pages.push(p);
+        return p;
+      },
+    });
+    v.save(input, 'dashboard');
+    const r = await v.signIn({ project: 'shop', by: 'shop/x', login: 'shop', cdpUrl: 'http://c' });
+    expect(r).toMatchObject({ status: 'needs-code', handOver: true, url: 'https://shop.example.com/login' });
+    expect(pages[0]?.closed).toBe(false);
+    expect(pages[0]?.cleared).toBe(true);
   });
 
   it('signs in through a fresh tab it closes, and holds the login after a failure', async () => {

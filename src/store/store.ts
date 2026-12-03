@@ -511,6 +511,11 @@ const MIGRATIONS = [
    );
    CREATE INDEX vault_uses_login ON vault_uses(login_id, at);
    CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+  // A vault login's sign-in helpers: the button that opens a sign-in dialog, and (dropped in 36) a code address.
+  `ALTER TABLE vault_logins ADD COLUMN open_with TEXT;
+   ALTER TABLE vault_logins ADD COLUMN code_url TEXT;`,
+  // The code address went: the run reads an emailed code itself, in the tab the vault hands it.
+  `ALTER TABLE vault_logins DROP COLUMN code_url;`,
 ];
 
 /** A saved login as stored (`secret` is sealed; see vault/crypto.ts). */
@@ -527,6 +532,8 @@ export interface VaultRow {
   loginUrl: string;
   secret: string;
   hasTotp: boolean;
+  /** The button that opens the sign-in form when the page shows only that, e.g. "Login". */
+  openWith?: string;
   note?: string;
   createdAt: number;
   updatedAt: number;
@@ -2208,12 +2215,12 @@ export class Store {
   saveVaultLogin(r: VaultRow): void {
     this.db
       .prepare(
-        `INSERT INTO vault_logins (id, projects, service, account, sites, login_url, secret, has_totp, note, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO vault_logins (id, projects, service, account, sites, login_url, secret, has_totp, open_with, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET projects = excluded.projects, service = excluded.service,
            account = excluded.account, sites = excluded.sites, login_url = excluded.login_url,
-           secret = excluded.secret, has_totp = excluded.has_totp, note = excluded.note,
-           updated_at = excluded.updated_at`,
+           secret = excluded.secret, has_totp = excluded.has_totp, open_with = excluded.open_with,
+           note = excluded.note, updated_at = excluded.updated_at`,
       )
       .run(
         r.id,
@@ -2224,6 +2231,7 @@ export class Store {
         r.loginUrl,
         r.secret,
         r.hasTotp ? 1 : 0,
+        r.openWith ?? null,
         r.note ?? null,
         r.createdAt,
         r.updatedAt,
@@ -2287,6 +2295,7 @@ function vaultRow(r: Record<string, unknown>): VaultRow {
     loginUrl: r.login_url as string,
     secret: r.secret as string,
     hasTotp: r.has_totp === 1,
+    openWith: (r.open_with as string | null) ?? undefined,
     note: (r.note as string | null) ?? undefined,
     createdAt: r.created_at as number,
     updatedAt: r.updated_at as number,

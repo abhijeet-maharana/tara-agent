@@ -1,9 +1,11 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { siteMatches } from '../http/browser-usage.js';
 import type { Logger } from '../sessions/manager.js';
 import type { Store, VaultRow, VaultUse } from '../store/store.js';
 import { CdpPage } from './cdp.js';
 import { keyCheck, open, parseVaultKey, seal, VaultKeyError } from './crypto.js';
-import { cleanUp, type SignInResult, signIn, type VaultPage } from './sign-in.js';
+import { CLEAR, cleanUp, DEEP_FIELDS, type SignInResult, signIn, type VaultPage } from './sign-in.js';
 import { parseTotp, totpCode } from './totp.js';
 
 /**
@@ -32,6 +34,7 @@ export interface VaultLogin {
   sites: string[];
   loginUrl: string;
   hasTotp: boolean;
+  openWith?: string;
   note?: string;
   createdAt: number;
   updatedAt: number;
@@ -53,6 +56,8 @@ export interface LoginInput {
   totp?: string;
   /** Drop the saved authenticator key. */
   clearTotp?: boolean;
+  /** The button that opens the sign-in form, e.g. "Login"; empty = none. */
+  openWith?: string;
   note?: string;
 }
 
@@ -71,11 +76,17 @@ export interface VaultDeps {
   openPage?: (cdpUrl: string) => Promise<VaultPage>;
   /** Tests: no waiting between polls. */
   sleep?: (ms: number) => Promise<void>;
+  /** After a failed sign-in, how long the login waits for a person; default 30 minutes. */
+  afterFailureMs?: number;
+  /** Sign-ins one login may make in an hour; default 4. */
+  maxPerHour?: number;
+  /** Where a failed sign-in leaves a screenshot and the page's fields (owner-only files, last 20 kept). */
+  debugDir?: string;
 }
 
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const CHECK_KEY = 'key-check';
-/** After a failed sign-in, the login waits this long for a person (a second wrong try can lock it). */
+/** After a failed sign-in, the login waits this long for a person (a second wrong try can lock it); host config `vault.retryAfterFailureMinutes`. */
 const AFTER_FAILURE_MS = 30 * 60_000;
 const MAX_PER_HOUR = 4;
 /** Longest a sign-in may take in all. */
@@ -96,6 +107,7 @@ function cleanSite(site: string): string {
 const LOOPBACK = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/;
 
 /** Whether a page address is one a login may be typed into: https (or http on this machine), a listed host. */
+
 export function allowedUrl(sites: string[], url: string): boolean {
   let u: URL;
   try {
@@ -209,6 +221,9 @@ export class Vault {
         400,
         `The sign-in page must be https and on one of the sites (${sites.join(', ')})`,
       );
+    const openWith = input.openWith?.trim() || undefined;
+    if (openWith && openWith.length > 40)
+      throw new VaultError(400, 'Open with: the button\'s text, e.g. "Login"');
     const projects = [...new Set(input.projects.map((p) => p.trim()).filter(Boolean))];
     if (!projects.length) throw new VaultError(400, 'Pick at least one project that may use it');
     const old = this.deps.store.vaultLogin(id);
@@ -245,6 +260,7 @@ export class Vault {
       loginUrl: loginUrl.href,
       secret: seal(key, `login:${id}`, JSON.stringify(secret)),
       hasTotp: Boolean(totp),
+      openWith,
       note: input.note?.trim() || undefined,
       createdAt: old?.createdAt ?? at,
       updatedAt: at,
@@ -254,12 +270,33 @@ export class Vault {
       password && old && 'new password',
       input.totp?.trim() && 'authenticator key',
       input.clearTotp && 'authenticator key removed',
+      (old?.openWith ?? '') !== (openWith ?? '') &&
+        (openWith ? `open with "${openWith}"` : 'open with removed'),
     ]
       .filter(Boolean)
       .join(', ');
     this.logUse({ loginId: id, action: 'saved', status: 'ok', detail: changed, by });
     this.deps.log.info(`vault: ${id} ${changed} by ${by}`);
     return this.view(this.deps.store.vaultLogin(id) as VaultRow);
+  }
+
+  /** A failed sign-in's screenshot and fields, for a person to see what the page showed; never throws. */
+  private async saveDebug(id: string, page: VaultPage, result: SignInResult): Promise<void> {
+    const dir = this.deps.debugDir;
+    if (!dir) return;
+    try {
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      const base = path.join(dir, `${id}-${new Date(this.now()).toISOString().replace(/[:.]/g, '-')}`);
+      const fields = await page.evaluate(DEEP_FIELDS).catch((err: Error) => ({ error: err.message }));
+      await fs.writeFile(`${base}.json`, JSON.stringify({ result, fields }, null, 1), { mode: 0o600 });
+      if (page.screenshot) await fs.writeFile(`${base}.png`, await page.screenshot(), { mode: 0o600 });
+      const files = (await fs.readdir(dir)).sort();
+      for (const old of files.slice(0, Math.max(0, files.length - 40)))
+        await fs.rm(path.join(dir, old), { force: true });
+      this.deps.log.info(`vault: ${id} debug saved to ${base}.{png,json}`);
+    } catch (err) {
+      this.deps.log.warn(`vault: ${id} debug not saved: ${(err as Error).message}`);
+    }
   }
 
   delete(id: string, by: string): void {
@@ -334,13 +371,13 @@ export class Vault {
       .find((u) => u.action === 'saved');
     if (
       lastFailed &&
-      this.now() - lastFailed.at < AFTER_FAILURE_MS &&
+      this.now() - lastFailed.at < (this.deps.afterFailureMs ?? AFTER_FAILURE_MS) &&
       !(lastSaved && lastSaved.at > lastFailed.at)
     )
       refuse(
-        'The last sign-in with this login failed less than 30 minutes ago. It is not retried (a second wrong try can lock the account): raise a login card for a person.',
+        `The last sign-in with this login failed less than ${Math.round((this.deps.afterFailureMs ?? AFTER_FAILURE_MS) / 60_000)} minutes ago. It is not retried (a second wrong try can lock the account): raise a login card for a person.`,
       );
-    if (recent.length >= MAX_PER_HOUR)
+    if (recent.length >= (this.deps.maxPerHour ?? MAX_PER_HOUR))
       refuse(
         `${recent.length} sign-ins with this login in the last hour: something keeps signing it out. Raise a card for a person.`,
       );
@@ -363,6 +400,7 @@ export class Vault {
           password: secret.password,
           totp: secret.totp ? parseTotp(secret.totp) : undefined,
         },
+        openWith: row.openWith,
         now: this.now,
         sleep: this.deps.sleep,
       });
@@ -389,6 +427,12 @@ export class Vault {
         by: o.by,
       });
       this.deps.log.info(`vault: ${row.id} sign-in for ${o.by}: ${result.status}`);
+      if (result.handOver) {
+        // The run finishes in this tab: wipe what was typed, keep it open.
+        await opened.evaluate(CLEAR).catch(() => undefined);
+        page = undefined;
+      } else if (result.status !== 'signed-in' && result.status !== 'already-signed-in')
+        await this.saveDebug(row.id, opened, result);
       return result;
     } catch (err) {
       const message = `The sign-in stopped: ${(err as Error).message}`;

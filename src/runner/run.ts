@@ -248,8 +248,10 @@ export function ownTabsSettings(cwd: string): string | undefined {
   const names = servers.map((s) => s.replace(/[^\w-]/g, '')).join('|');
   const hook = [{ type: 'command', command: `"${process.execPath}" "${OWN_TABS_HOOK}"`, timeout: 10 }];
   const matcher = `mcp__(${names})__.*`;
+  // The vault's sign-in tab, when vault_sign_in hands it over at a code step, becomes the run's too.
+  const handOver = { matcher: 'mcp__tara__vault_sign_in', hooks: hook };
   return JSON.stringify({
-    hooks: { PreToolUse: [{ matcher, hooks: hook }], PostToolUse: [{ matcher, hooks: hook }] },
+    hooks: { PreToolUse: [{ matcher, hooks: hook }], PostToolUse: [{ matcher, hooks: hook }, handOver] },
   });
 }
 

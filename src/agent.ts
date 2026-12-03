@@ -209,7 +209,14 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   });
   if (!env.APPROVAL_SEAL_KEY) log.warn('APPROVAL_SEAL_KEY is not set: approved items are not sealed');
   // Saved website logins: runs sign in through tara-agent and never see a secret.
-  const vault = new Vault({ store, key: env.TARA_VAULT_KEY || undefined, log });
+  const vault = new Vault({
+    store,
+    key: env.TARA_VAULT_KEY || undefined,
+    log,
+    afterFailureMs: host.vault.retryAfterFailureMinutes * 60_000,
+    maxPerHour: host.vault.maxSignInsPerHour,
+    debugDir: path.join(host.stateDir as string, 'vault-debug'),
+  });
   if (vault.on) log.info(`Vault: ${vault.list().length} saved logins`);
   else if (env.TARA_VAULT_KEY) log.error(`Vault: ${vault.problem}`);
   // Pull requests: the token stays here, runs only get the tools.

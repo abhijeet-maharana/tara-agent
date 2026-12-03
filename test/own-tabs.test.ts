@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { emptyState, type HookInput, pagesIn, record, refusal } from '../src/hooks/own-tabs.js';
+import { emptyState, HANDED_OVER, type HookInput, pagesIn, record, refusal } from '../src/hooks/own-tabs.js';
 import { OWN_TABS_HOOK, ownTabsSettings } from '../src/runner/run.js';
 
 const pages = (selected: number, list: Record<number, string>) => [
@@ -58,6 +58,22 @@ describe('own-tabs hook', () => {
     );
     expect(state.own).toEqual([]);
     expect(refusal(state, call('click', { uid: '1_2' }))).toMatch(/new_page first/); // the selected tab is someone else's now
+  });
+
+  it('adopts the sign-in tab vault_sign_in hands over, and no other', () => {
+    let state = record(emptyState('n1'), {
+      tool_name: 'mcp__tara__vault_sign_in',
+      tool_input: { login: 'shop' },
+      tool_response: [
+        { type: 'text', text: `needs-code: a code.\n${HANDED_OVER}https://shop.example/\nFinish it there.` },
+      ],
+    });
+    state = record(
+      state,
+      call('list_pages', {}, pages(1, { 1: 'https://other.example/', 2: 'https://shop.example/' })),
+    );
+    expect(refusal(state, call('select_page', { pageId: 2 }))).toBeUndefined();
+    expect(refusal(state, call('select_page', { pageId: 1 }))).toMatch(/not a tab this session opened/);
   });
 
   it("lets a later turn pick its tab up again by address, never another run's", () => {
@@ -135,6 +151,7 @@ describe('own-tabs hook', () => {
     const settings = JSON.parse(ownTabsSettings(dir) as string);
     expect(settings.hooks.PreToolUse[0].matcher).toBe('mcp__(chrome)__.*');
     expect(settings.hooks.PostToolUse[0].hooks[0].command).toContain(OWN_TABS_HOOK);
+    expect(settings.hooks.PostToolUse[1].matcher).toBe('mcp__tara__vault_sign_in');
     expect(OWN_TABS_HOOK).toMatch(/hooks[/\\]own-tabs\.js$/);
   });
 });

@@ -95,6 +95,7 @@ form?.addEventListener('submit', async (e) => {
   const body = {
     id: f.id.value, service: f.service.value, account: f.account.value, loginUrl: f.loginUrl.value,
     sites: f.sites.value.split(/[\\s,]+/).filter(Boolean), note: f.note.value,
+    openWith: f.openWith.value,
     projects: [...form.querySelectorAll('input[name=projects]:checked')].map((b) => b.value),
     password: f.password.value, totp: f.totp.value, clearTotp: f.clearTotp.checked,
   };
@@ -132,6 +133,7 @@ function loginRow(
     loginUrl: l.loginUrl,
     sites: l.sites.join(', '),
     note: l.note ?? '',
+    openWith: l.openWith ?? '',
     projects: l.projects,
     hasTotp: l.hasTotp,
   };
@@ -174,8 +176,9 @@ function formHtml(ctx: DashboardContext): string {
 </div>
 <label class="field">Sites it may be typed into (comma separated; default: the sign-in page's host; <code>*.example.com</code> covers subdomains)<input class="input" name="sites" placeholder="supplier.meesho.com"></label>
 <div class="field">Projects whose runs may use it<div class="checks">${projects}</div></div>
+<label class="field">Open with button (when the page shows only a button, e.g. <code>Login</code>)<input class="input" name="openWith" placeholder="Login"></label>
 <label class="field">Note (for runs and you, no secrets)<input class="input" name="note" placeholder="e.g. OTP goes to the business phone"></label>
-<p class="hint">The authenticator key is what a site shows next to its QR code when you turn on two-step sign-in (often behind "Can't scan it?"). With it, runs enter the 6-digit code too. SMS and email codes still need you.</p>
+<p class="hint">The authenticator key is what a site shows next to its QR code when you turn on two-step sign-in (often behind "Can't scan it?"). With it, runs enter the 6-digit code too. For a code sent by email or SMS, tara-agent sends the password, then hands its tab to the run, which reads the code and types it.</p>
 <div><button type="submit" class="btn">Save</button></div>
 </form></details>`;
 }

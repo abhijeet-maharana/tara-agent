@@ -65,6 +65,24 @@ export class CdpPage implements VaultPage {
     await page.send('Runtime.enable');
     // The tab stays in the background (nobody's view jumps to it) but behaves as if focused.
     await page.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => undefined);
+    // An empty virtual passkey device for this tab only: a site that asks for a passkey (Amazon does on its
+    // password page) gets "no passkey" at once, instead of Chrome's "Use a saved passkey" dialog, which
+    // waits for a person and leaves the submit doing nothing.
+    await page
+      .send('WebAuthn.enable', { enableUI: false })
+      .then(() =>
+        page.send('WebAuthn.addVirtualAuthenticator', {
+          options: {
+            protocol: 'ctap2',
+            transport: 'internal',
+            hasResidentKey: true,
+            hasUserVerification: true,
+            isUserVerified: true,
+            automaticPresenceSimulation: true,
+          },
+        }),
+      )
+      .catch(() => undefined);
     return page;
   }
 
@@ -124,6 +142,23 @@ export class CdpPage implements VaultPage {
     await this.send('Input.insertText', { text });
   }
 
+  async typeKeys(text: string, delayMs: number): Promise<void> {
+    for (const ch of text) {
+      const digit = /^\d$/.test(ch);
+      const key = {
+        key: ch,
+        ...(digit && {
+          code: `Digit${ch}`,
+          windowsVirtualKeyCode: ch.charCodeAt(0),
+          nativeVirtualKeyCode: ch.charCodeAt(0),
+        }),
+      };
+      await this.send('Input.dispatchKeyEvent', { type: 'keyDown', text: ch, unmodifiedText: ch, ...key });
+      await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+
   async click(x: number, y: number): Promise<void> {
     await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
     await this.send('Input.dispatchMouseEvent', {
@@ -140,6 +175,11 @@ export class CdpPage implements VaultPage {
       button: 'left',
       clickCount: 1,
     });
+  }
+
+  async screenshot(): Promise<Buffer> {
+    const { data } = await this.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+    return Buffer.from(data, 'base64');
   }
 
   async pressEnter(): Promise<void> {

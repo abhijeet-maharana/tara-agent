@@ -5,7 +5,7 @@ import { type Route, route } from '../router.js';
 
 /**
  *   GET  /vault                  {on, problem?, logins, uses}: never a secret
- *   POST /vault                  {id, service, account?, loginUrl, sites?, projects, password?, totp?, clearTotp?, note?}
+ *   POST /vault                  {id, service, account?, loginUrl, sites?, projects, password?, totp?, clearTotp?, openWith?, note?}
  *   POST /vault/<id>/delete
  *   POST /vault/<id>/reveal      → {account?, password, code?} (logged)
  * Every POST needs a person: an unlocked browser on another device (`c.human`), like decisions.
@@ -33,6 +33,7 @@ export function vaultRoutes(c: ServerContext, vault: Vault): Route<unknown>[] {
           password: typeof body.password === 'string' ? body.password : undefined,
           totp: str(body.totp),
           clearTotp: body.clearTotp === true,
+          openWith: str(body.openWith),
           note: str(body.note)?.slice(0, 300),
         },
         by,
