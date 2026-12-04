@@ -227,7 +227,19 @@ export class SecretRuns {
       new Promise<string>((resolve, reject) =>
         execFile(
           'git',
-          ['-c', 'core.fsmonitor=false', '-C', repo, ...args],
+          // tara-agent's user doesn't own the repo: trust this one repo for this call only (git
+          // refuses "dubious ownership" otherwise), and never run its fsmonitor or hooks.
+          [
+            '-c',
+            `safe.directory=${repo}`,
+            '-c',
+            'core.fsmonitor=false',
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-C',
+            repo,
+            ...args,
+          ],
           {
             env: { PATH: process.env.PATH, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' },
             timeout: 30_000,
