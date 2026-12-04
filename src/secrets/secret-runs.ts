@@ -147,6 +147,8 @@ export class SecretRuns {
   private readonly grants = new Map<string, { until: number; fingerprint: string }>();
   private readonly now: () => number;
   private n = 0;
+  /** The last foreground run of each project: the next one waits for it. */
+  private readonly queues = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly cfg: SecretRunsConfig,
@@ -292,6 +294,26 @@ export class SecretRuns {
    * command at a time.
    */
   async start(
+    project: string,
+    id: string,
+    args: Record<string, string>,
+    input?: string,
+  ): Promise<SecretRunResult> {
+    const plan = this.plan(project, id, args);
+    if (plan.background) return this.launch(project, id, args, input);
+    // Foreground runs of a project go one at a time: two approved close together (an env change
+    // each) would otherwise both edit the same file and restart the same server at once.
+    const before = this.queues.get(project) ?? Promise.resolve();
+    const run = before.then(() => this.launch(project, id, args, input));
+    const settled = run.catch(() => {});
+    this.queues.set(project, settled);
+    void settled.then(() => {
+      if (this.queues.get(project) === settled) this.queues.delete(project);
+    });
+    return run;
+  }
+
+  private async launch(
     project: string,
     id: string,
     args: Record<string, string>,

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -74,6 +74,15 @@ function config(): NonNullable<HostConfig['secretRuns']> {
               'echo "got $(printf %s "$NEW_VALUE" | wc -c | tr -d " ") chars: $NEW_VALUE"',
             ],
             input: { name: 'NEW_VALUE', label: 'New value' },
+          }),
+          slow: cmd({
+            description: 'Takes a moment, logging start and end to a shared file',
+            run: [
+              '/bin/sh',
+              '-c',
+              `echo "start {tag}" | tee -a ${path.join(tmpdir(), `tara-slow-${process.pid}.log`)}; sleep 0.4; echo "end {tag}" | tee -a ${path.join(tmpdir(), `tara-slow-${process.pid}.log`)}`,
+            ],
+            args: { tag: '[ab]' },
           }),
           dev: cmd({
             description: 'Dev server',
@@ -173,6 +182,7 @@ describe('run_with_secrets', () => {
     expect(JSON.parse(open().TARA_SECRET_COMMANDS as string).map((c: { id: string }) => c.id)).toEqual([
       'check',
       'set-value',
+      'slow',
       'dev',
     ]);
     const job = open({ kind: 'job', jobId: 'nightly' });
@@ -280,6 +290,20 @@ describe('run_with_secrets', () => {
     expect(said).toContain('got 15 chars: [NEW_VALUE]');
     expect(JSON.stringify(store.getItem(card.id as string))).not.toContain('typed-secret-42');
     expect(said).not.toContain('typed-secret-42');
+  });
+
+  it('runs foreground commands of a project one at a time', async () => {
+    const { secretRuns } = await setup();
+    rmSync(path.join(tmpdir(), `tara-slow-${process.pid}.log`), { force: true });
+    const [a, b] = await Promise.all([
+      secretRuns.start('shop', 'slow', { tag: 'a' }),
+      secretRuns.start('shop', 'slow', { tag: 'b' }),
+    ]);
+    // b started only after a ended: their start/end marks never interleave.
+    expect(a.output).toBe('start a\nend a');
+    expect(b.output).toBe('start b\nend b');
+    const log = readFileSync(path.join(tmpdir(), `tara-slow-${process.pid}.log`), 'utf8');
+    expect(log).toBe('start a\nend a\nstart b\nend b\n');
   });
 
   it('starts a background command, reads it and stops it', async () => {
