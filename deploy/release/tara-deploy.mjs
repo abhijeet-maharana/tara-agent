@@ -21,10 +21,15 @@
  * Then, on the host (tara-release, see deploy/release/tara-release.mjs): makes a release folder, copies
  * the files into it with rsync, installs, builds, checks, switches, restarts and checks health, and
  * rolls back by itself when the new release isn't healthy. The code goes from this machine straight to
- * the release folder; the host's own checkout of the repo is never used.
+ * the release folder.
+ *
+ * On the host itself (host "local", or this machine's name) nothing goes over ssh, and only committed
+ * files are deployed: the host's checkout may be writable by other users (the run user), so a copied
+ * path with uncommitted changes stops the deploy.
  */
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import path from 'node:path';
 
 function fail(message, code = 2) {
@@ -65,15 +70,30 @@ const spec = JSON.stringify({
   unitFile: svc.unitFile,
 });
 
+const local = host === 'local' || host === hostname().split('.')[0];
+
+if (local) {
+  const dirty = (svc.copy ?? []).flatMap((c) => {
+    const src = path.join(repo, c.from);
+    const cwd = c.from.endsWith('/') ? src : path.dirname(src);
+    const st = spawnSync('git', ['-C', cwd, 'status', '--porcelain', '--', src], { encoding: 'utf8' });
+    if (st.status !== 0) fail(`${c.from} is not in a git checkout: on the host itself only committed files are deployed`);
+    return st.stdout.split('\n').filter(Boolean).map((line) => `  ${cwd}: ${line}`);
+  });
+  if (dirty.length) fail(`Uncommitted changes in what would be deployed; commit them first:\n${dirty.join('\n')}`);
+}
+
 // A command over ssh gets a bare PATH; on macOS that misses Homebrew's node and npm, and /usr/local/bin.
-const ssh = (remote, input, inherit = false) =>
-  spawnSync('ssh', ['-o', 'BatchMode=yes', host, `PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" ${remote}`], {
+const onHost = (command, input, inherit = false) => {
+  const line = `PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" ${command}`;
+  return spawnSync(local ? 'sh' : 'ssh', local ? ['-c', line] : ['-o', 'BatchMode=yes', host, line], {
     input,
     encoding: 'utf8',
     stdio: ['pipe', inherit ? 'inherit' : 'pipe', 'inherit'],
   });
+};
 
-const made = ssh(`tara-release new ${name}`, spec);
+const made = onHost(`tara-release new ${name}`, spec);
 if (made.status !== 0) fail(`tara-release new failed on ${host}`, 1);
 const dir = made.stdout.trim().split('\n').at(-1);
 const id = path.basename(dir);
@@ -84,9 +104,10 @@ for (const c of svc.copy ?? []) {
   const src = path.join(repo, c.from) + (c.from.endsWith('/') ? '/' : '');
   const dest = path.posix.join(dir, c.to);
   const parent = c.to.endsWith('/') ? dest : path.posix.dirname(dest);
-  if (ssh(`mkdir -p '${parent}'`).status !== 0) fail(`mkdir failed on ${host}`, 1);
+  if (onHost(`mkdir -p '${parent}'`).status !== 0) fail(`mkdir failed on ${host}`, 1);
   const excludes = (c.exclude ?? []).flatMap((e) => ['--exclude', e]);
-  const r = spawnSync('rsync', ['-rlt', '--delete', ...excludes, src, `${host}:${dest}${c.to.endsWith('/') ? '/' : ''}`], {
+  const target = `${local ? '' : `${host}:`}${dest}${c.to.endsWith('/') ? '/' : ''}`;
+  const r = spawnSync('rsync', ['-rlt', '--delete', ...excludes, src, target], {
     stdio: 'inherit',
   });
   if (r.status !== 0) fail(`rsync of ${c.from} failed`, 1);
@@ -94,8 +115,8 @@ for (const c of svc.copy ?? []) {
 console.log(`→ copied ${svc.copy?.length ?? 0} part(s)`);
 
 if (noActivate) {
-  console.log(`Not activated. Later: ssh ${host} tara-release activate ${name} ${id}  (with the spec on stdin)`);
+  console.log(`Not activated. Later: ${local ? '' : `ssh ${host} `}tara-release activate ${name} ${id}  (with the spec on stdin)`);
   process.exit(0);
 }
-const act = ssh(`tara-release activate ${name} ${id}`, spec, true);
+const act = onHost(`tara-release activate ${name} ${id}`, spec, true);
 process.exit(act.status ?? 1);

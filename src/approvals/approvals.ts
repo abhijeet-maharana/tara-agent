@@ -5,6 +5,15 @@ import type { Privileged, PrivilegedResult } from '../privileged/privileged.js';
 import { buildDecisionPrompt, type DecidedCard } from '../scheduler/prompt.js';
 import { openRunThread } from '../scheduler/slack-trigger.js';
 import {
+  SECRET_ALLOW_OPTION,
+  SECRET_FINGERPRINT_FIELD,
+  SECRET_INPUT_FIELD,
+  SECRET_RUN_KIND,
+  type SecretRunResult,
+  type SecretRuns,
+  secretRunNote,
+} from '../secrets/secret-runs.js';
+import {
   type ChatPort,
   type IncomingMessage,
   type Logger,
@@ -99,6 +108,11 @@ export interface Decision {
    * and new content; if it changed since, the decision is refused instead of approving unseen content.
    */
   seen?: number;
+  /**
+   * The value typed into a secret-run card's password box (Approvals page only). Handed to the command
+   * and nothing else: never stored, logged or echoed.
+   */
+  secret?: string;
 }
 
 export interface ApprovalsDeps {
@@ -111,6 +125,8 @@ export interface ApprovalsDeps {
   sealKey?: string;
   /** Runs the action of an approved privileged card (host `privileged`). */
   privileged?: Privileged;
+  /** Starts the command of an approved secret-run card (host `secretRuns`). */
+  secretRuns?: SecretRuns;
   /** Host `autoApprove`: kinds a project's server may approve itself, and where to ask. */
   autoApprove?: { project: string; kind: string; url: string }[];
   fetch?: typeof fetch;
@@ -185,7 +201,7 @@ export class Approvals {
       key ? store.getSession(key) : undefined,
       key ? store.threadState(key) : undefined,
       this.now(),
-      { rootAction: item.kind === PRIVILEGED_KIND },
+      { rootAction: item.kind === PRIVILEGED_KIND || item.kind === SECRET_RUN_KIND },
     );
   }
 
@@ -214,7 +230,7 @@ export class Approvals {
     if (item.status !== 'pending' || choice?.mode === item.session)
       return { choice, done: Promise.resolve() };
     store.setItemSession(item.id, choice?.mode);
-    if (!item.channel || !item.messageTs || item.kind === PRIVILEGED_KIND)
+    if (!item.channel || !item.messageTs || item.kind === PRIVILEGED_KIND || item.kind === SECRET_RUN_KIND)
       return { choice, done: Promise.resolve() };
     const blocks = this.cardBlocks({ ...item, session: choice?.mode }, cardDetails(item.body ?? ''), choice);
     const done = chat
@@ -230,13 +246,17 @@ export class Approvals {
    */
   private cardBlocks(item: Item, details: string, choice: SessionChoice | undefined): SlackBlock[] {
     const mode = choice?.mode;
-    const buttons = item.options.map((option, i) => ({
-      type: 'button',
-      text: { type: 'plain_text', text: option },
-      action_id: `tara:approval:${i}${mode ? `:${mode}` : ''}`,
-      value: item.id,
-      ...(i === 0 ? { style: 'primary' } : NEGATIVE.test(option) ? { style: 'danger' } : {}),
-    }));
+    // A value to type can't come from Slack: such a card runs from the Approvals page only.
+    const typed = secretAction(item)?.input === true;
+    const buttons = item.options
+      .map((option, i) => ({
+        type: 'button',
+        text: { type: 'plain_text', text: option },
+        action_id: `tara:approval:${i}${mode ? `:${mode}` : ''}`,
+        value: item.id,
+        ...(i === 0 ? { style: 'primary' } : NEGATIVE.test(option) ? { style: 'danger' } : {}),
+      }))
+      .filter((_, i) => !(typed && i === 0));
     const other = choice?.alternative;
     const first = item.options[0];
     if (other && first && !NEGATIVE.test(first))
@@ -256,7 +276,12 @@ export class Approvals {
       {
         type: 'context',
         elements: [
-          { type: 'mrkdwn', text: `${where}. Or decide on the Approvals page, or reply in this thread.` },
+          {
+            type: 'mrkdwn',
+            text: typed
+              ? 'Type the value and run it on the Approvals page (never in Slack).'
+              : `${where}. Or decide on the Approvals page, or reply in this thread.`,
+          },
         ],
       },
     ];
@@ -357,6 +382,8 @@ export class Approvals {
     const { store } = this.deps;
     const title = input.title.trim().slice(0, 150);
     if (!title) throw new ApprovalError(400, 'Need a title');
+    if (ownKind(input.kind))
+      throw new ApprovalError(400, `"${input.kind}" cards come only from their own tools`);
     const pending = input.key
       ? store
           .items({ project: project.config.name, statuses: ['pending'], limit: 500 })
@@ -404,6 +431,8 @@ export class Approvals {
 
   /** A draft for later: checked, then waits on the Approvals page. Same key = update the pending one. */
   async propose(project: Project, input: ProposeInput, origin: Origin = {}): Promise<Item> {
+    if (ownKind(input.kind))
+      throw new ApprovalError(400, `"${input.kind}" cards come only from their own tools`);
     const queues = loadQueues(project);
     const queue = queues[input.queue];
     if (!queue) {
@@ -711,6 +740,11 @@ export class Approvals {
       throw new ApprovalError(409, `Fix this first: ${blocking.map((c) => c.text).join('; ')}`);
     // An approved root action runs first (approved → running → done/failed), then its run continues.
     const action = runs && item.mode === 'resume' ? privilegedAction(item) : undefined;
+    // An approved secret-run card starts its command; a value to type must come with the decision.
+    const secretRun = runs && item.mode === 'resume' ? secretAction(item) : undefined;
+    const secret = secretRun?.input ? d.secret : undefined;
+    if (secretRun?.input && !secret?.trim())
+      throw new ApprovalError(400, 'Type the value on the Approvals page, then run it');
     // Where it is acted on: what the person picked, else the advice the card showed them, else today's.
     const choice = this.choiceFor(item);
     const usable = (m?: SessionMode) =>
@@ -720,7 +754,7 @@ export class Approvals {
     const decided = store.decideItem(id, {
       status: negative
         ? 'rejected'
-        : action
+        : action || secretRun
           ? 'approved'
           : item.mode === 'resume' || !runs
             ? 'done'
@@ -761,6 +795,13 @@ export class Approvals {
         .catch((err: Error) => this.deps.log.warn(`could not update approval message: ${err.message}`));
     }
     const ran = action ? `\n${privilegedNote(await this.runPrivileged(decided.id, action))}` : '';
+    if (secretRun && d.option === SECRET_ALLOW_OPTION && decided.channel && decided.threadTs)
+      this.deps.secretRuns?.allow(
+        threadKey(decided.channel, decided.threadTs),
+        project.config.name,
+        secretRun.id,
+        secretRun.fingerprint,
+      );
     // A notice's first option ("Seen") just closes it; any other option goes to the agent as usual.
     const acknowledged = decided.kind === NOTICE_KIND && d.option === decided.options[0];
     if (decided.mode === 'resume' && !acknowledged) {
@@ -780,7 +821,19 @@ export class Approvals {
         `*From ${who} on the Approvals page:* ${negative ? '❌' : '✅'} ${d.option} on "${decided.title}"${d.reply?.trim() ? `\n${d.reply.trim()}` : ''}`;
       // A new session acts on it in a new thread (from the handoff notes). A plain "no" needs no run: the
       // card shows it, and later runs see it in the project memory's recent decisions.
-      if (session === 'new' && !action) {
+      if (secretRun) {
+        store.startItems([decided.id]);
+        this.handOff(
+          decided,
+          this.runSecret(decided, secretRun, secret).then((r) =>
+            this.continueConversation(project, decided, d.by, `${text}\n${secretRunNote(r)}`, {
+              card,
+              fromPage: d.via !== 'slack',
+              visible,
+            }),
+          ),
+        );
+      } else if (session === 'new' && !action) {
         if (!negative || d.reply?.trim())
           this.handOff(
             decided,
@@ -796,7 +849,7 @@ export class Approvals {
           }),
         );
     }
-    const final = action ? (store.getItem(id) as Item) : decided;
+    const final = action || secretRun ? (store.getItem(id) as Item) : decided;
     this.notify(final, 'decided');
     return final;
   }
@@ -848,6 +901,79 @@ export class Approvals {
       `${result.command}: exit ${result.exitCode}${result.output ? `\n${result.output}` : ''}`,
     );
     this.deps.log.info(`privileged ${action.id} (${id}) exited ${result.exitCode}`);
+    return result;
+  }
+
+  /**
+   * A secret run the session was already allowed (the card's "allow it again" option): it starts at
+   * once and is kept as a finished card, so the Approvals page shows every secret run.
+   */
+  async runAutoSecret(
+    ctx: { project: Project; channel: string; threadTs: string; jobId?: string; kind?: string },
+    input: { title: string; details: string; fields: ItemField[] },
+  ): Promise<SecretRunResult> {
+    const { store } = this.deps;
+    const item = store.proposeItem({
+      id: this.deps.newId?.(),
+      project: ctx.project.config.name,
+      kind: SECRET_RUN_KIND,
+      mode: 'resume',
+      title: input.title.trim().slice(0, 150),
+      body: input.details.trim(),
+      fields: input.fields.map(cleanField),
+      options: ['Run it'],
+      source: ctx.kind === 'chat' ? 'chat' : undefined,
+      channel: ctx.channel,
+      threadTs: ctx.threadTs,
+    });
+    store.decideItem(item.id, { status: 'approved', decision: 'Run it', by: 'auto' });
+    const action = secretAction(item);
+    if (!action || action.input) throw new ApprovalError(400, 'This command needs a card');
+    store.startItems([item.id]);
+    return this.runSecret(item, action);
+  }
+
+  /** Starts an approved secret-run card's command and records how it went (masked) on the card. */
+  private async runSecret(
+    item: Item,
+    action: { id: string; args: Record<string, string>; fingerprint: string },
+    secret?: string,
+  ): Promise<SecretRunResult> {
+    const runs = this.deps.secretRuns;
+    const start = async (r: SecretRuns) => {
+      // The person approved the code as the card listed it: anything changed since, nothing runs.
+      const now = await r.changes(item.project);
+      if (now.fingerprint !== action.fingerprint)
+        throw new Error(
+          `Nothing ran: the code changed after this card was made. Ask again so a new card lists it. Changed now:\n${now.files.join('\n') || '(no files)'}`,
+        );
+      return r.start(item.project, action.id, action.args, secret);
+    };
+    const result: SecretRunResult = runs
+      ? await start(runs).catch((err: Error) => ({
+          id: '-',
+          command: action.id,
+          ok: false,
+          running: false,
+          exitCode: -1,
+          output: err.message,
+        }))
+      : {
+          id: '-',
+          command: action.id,
+          ok: false,
+          running: false,
+          exitCode: -1,
+          output: 'Secret runs are off on this host',
+        };
+    this.deps.store.finishItem(
+      item.id,
+      result.ok ? 'done' : 'failed',
+      `${result.command}: ${result.running ? `running as ${result.id}` : `exit ${result.exitCode}`}${result.output ? `\n${result.output}` : ''}`,
+    );
+    this.deps.log.info(
+      `secret run ${action.id} (${item.id}): ${result.running ? 'started' : `exit ${result.exitCode}`}`,
+    );
     return result;
   }
 
@@ -1319,20 +1445,24 @@ export class Approvals {
   }
 }
 
-/** The action a privileged card runs when approved (none for "run this yourself" cards). */
 /** A card's text as its message shows it: in full when it fits, else cut with a pointer to the page. */
 function cardDetails(body: string): string {
   const max = hasTable(body) ? MARKDOWN_MAX : SECTION_MAX;
   return body.length > max ? `${body.slice(0, max - 200)}…\n_Full text on the Approvals page._` : body;
 }
 
+/** The action a privileged card runs when approved (none for "run this yourself" cards). */
 function privilegedAction(item: Item): { id: string; args: Record<string, string> } | undefined {
-  if (item.kind !== PRIVILEGED_KIND) return undefined;
+  return item.kind === PRIVILEGED_KIND ? cardAction(item, 'action') : undefined;
+}
+
+/** The id (field `idKey`) and JSON arguments (field `args`) of a card that runs something. */
+function cardAction(item: Item, idKey: string): { id: string; args: Record<string, string> } | undefined {
   const value = (key: string) => {
     const v = item.fields.find((f) => f.key === key)?.value;
     return typeof v === 'string' ? v : undefined;
   };
-  const id = value('action');
+  const id = value(idKey);
   if (!id) return undefined;
   try {
     const args = JSON.parse(value('args') || '{}') as unknown;
@@ -1341,6 +1471,20 @@ function privilegedAction(item: Item): { id: string; args: Record<string, string
   } catch {
     return undefined;
   }
+}
+
+/** Kinds only tara-agent's own tools make: a card of one runs something when approved. */
+export const ownKind = (kind?: string) => kind === PRIVILEGED_KIND || kind === SECRET_RUN_KIND;
+
+/** The command a secret-run card starts when approved; `input` when a person must type a value. */
+function secretAction(
+  item: Item,
+): { id: string; args: Record<string, string>; fingerprint: string; input: boolean } | undefined {
+  if (item.kind !== SECRET_RUN_KIND || item.mode !== 'resume') return undefined;
+  const action = cardAction(item, 'command');
+  const fingerprint = item.fields.find((f) => f.key === SECRET_FINGERPRINT_FIELD)?.value;
+  if (!action || typeof fingerprint !== 'string' || !fingerprint) return undefined;
+  return { ...action, fingerprint, input: item.fields.some((f) => f.key === SECRET_INPUT_FIELD) };
 }
 
 /** How a root action went, for the run that asked for it. */

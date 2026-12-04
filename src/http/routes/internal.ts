@@ -17,6 +17,9 @@ const required = (v: unknown, name: string) => {
  *   POST /internal/approval            {title, details, options?, kind?, handoff?}
  *   POST /internal/file                {path, comment?}
  *   POST /internal/privileged          {action, args?, reason} | {command, reason} → {ran, ok, result} | {id}
+ *   POST /internal/secret-run          {command, args?, reason, title?} → {ran, ok, result} | {id}  (chat turns only)
+ *   POST /internal/secret-run-output   {id?} → the run's masked output, or the project's runs
+ *   POST /internal/secret-run-stop     {id}
  *   POST /internal/permission          {tool_name, input}  → {id}
  *   GET  /internal/permission/<id>?wait=45                 → {decision | null}
  *   GET  /internal/jobs, POST /internal/run-job {id}        (chat turns only)
@@ -66,6 +69,19 @@ export function internalRoutes(bridge: Bridge): Route<unknown>[] {
         title: str(body.title)?.slice(0, 150),
       }),
     ),
+    post('secret-run', (body, t) =>
+      bridge.requestSecretRun(t, {
+        command: required(body.command, 'command'),
+        args:
+          body.args && typeof body.args === 'object' && !Array.isArray(body.args)
+            ? Object.fromEntries(Object.entries(body.args).map(([k, v]) => [k, String(v)]))
+            : undefined,
+        reason: required(body.reason, 'reason'),
+        title: str(body.title)?.slice(0, 150),
+      }),
+    ),
+    post('secret-run-output', (body, t) => bridge.secretRunOutput(t, str(body.id))),
+    post('secret-run-stop', (body, t) => bridge.secretRunStop(t, required(body.id, 'id'))),
     post('file', (body, t) =>
       bridge.sendFile(t, {
         path: required(body.path, 'path'),

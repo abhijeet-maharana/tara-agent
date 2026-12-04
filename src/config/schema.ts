@@ -140,6 +140,58 @@ export const hostConfigSchema = z.object({
     })
     .optional(),
   /**
+   * Commands a chat run may start with secrets it never sees (`run_with_secrets`), such as a dev server
+   * that needs a production env. The values live in `file` (readable only by tara-agent's own user);
+   * each command runs as `user` with only its `keys`, after a person approves it on a card. Scheduled
+   * jobs never get it. Unset = off. See docs/security.md "Secret runs".
+   */
+  secretRuns: z
+    .object({
+      /** The OS user commands run as (through sudo); not the run user. */
+      user: z.string().min(1),
+      /** That user's HOME (caches, npm). */
+      home: z.string().min(1),
+      /** Keyed by project name. */
+      projects: z.record(
+        z.string(),
+        z.object({
+          /** `KEY=value` file with the values (mode 600, tara-agent's own user). */
+          file: z.string().min(1).optional(),
+          commands: z.record(
+            z.string().regex(/^[\w-]{1,40}$/, 'a command id: letters, digits, - and _'),
+            z.object({
+              description: z.string().min(1).max(200),
+              /** Folder inside the repo to run in. */
+              cwd: z.string().default('.'),
+              /** The command and its arguments; `{name}` takes the argument `name`. */
+              run: z.array(z.string().min(1)).min(1),
+              /** Names of the values it gets from `file`. */
+              keys: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
+              /** Arguments a run may pass, each with the pattern its whole value must match. */
+              args: z.record(z.string().regex(/^\w{1,30}$/), z.string().min(1)).default({}),
+              /**
+               * A value a person types on the card (Approvals page only), passed as env `name`. Such a
+               * card is never approved for the rest of a session.
+               */
+              input: z
+                .object({
+                  name: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
+                  label: z.string().min(1).max(80),
+                })
+                .optional(),
+              /** Keeps running (a dev server): the tool returns once it started. */
+              background: z.boolean().default(false),
+              /** Foreground commands are stopped after this long. */
+              timeoutMinutes: z.number().positive().max(120).default(15),
+              /** Plain (not secret) env settings. */
+              env: z.record(z.string(), z.string()).default({}),
+            }),
+          ),
+        }),
+      ),
+    })
+    .optional(),
+  /**
    * Draft cards a project's own server may approve without a person. For a `kind` card of `project`
    * proposed over `POST /items` with `autoApprove: true`, tara-agent asks `url` (POST {kind, key,
    * fields} → {approve, reason}) and approves it as `auto` on a yes. Only a key's first card (also on a

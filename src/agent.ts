@@ -39,6 +39,7 @@ import { gateRunner } from './scheduler/gate.js';
 import { QueueWorker } from './scheduler/queues.js';
 import { Scheduler } from './scheduler/scheduler.js';
 import { openRunThread } from './scheduler/slack-trigger.js';
+import { SecretRuns } from './secrets/secret-runs.js';
 import { type Logger, SessionManager } from './sessions/manager.js';
 import { Threads } from './sessions/threads.js';
 import { createSlackGateway, type SlackGateway, type SlackOptions } from './slack/app.js';
@@ -195,6 +196,23 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     ?.load()
     .then((actions) => log.info(`Root actions: ${actions.map((a) => a.id).join(', ') || 'none'}`))
     .catch((err: Error) => log.warn(`Root actions are unavailable: ${err.message}`));
+  // Commands with secrets: values stay in files only tara-agent reads; commands run as their own user.
+  const secretRuns = host.secretRuns ? new SecretRuns(host.secretRuns, projects, { log }) : undefined;
+  if (secretRuns)
+    log.info(
+      `Secret runs: ${
+        projects
+          .filter((p) => secretRuns.has(p.config.name))
+          .map(
+            (p) =>
+              `${p.config.name} (${secretRuns
+                .commands(p.config.name)
+                .map((c) => c.id)
+                .join(', ')})`,
+          )
+          .join('; ') || 'no project has commands'
+      }`,
+    );
   const approvals = new Approvals({
     store,
     chat,
@@ -204,6 +222,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     timeZone: host.timezone,
     sealKey: env.APPROVAL_SEAL_KEY || undefined,
     privileged,
+    secretRuns,
     autoApprove: host.autoApprove,
     threadUrl,
   });
@@ -246,6 +265,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       store,
       approvals,
       privileged,
+      secretRuns,
       pullRequests: prRaiser,
       ciJobs,
       vault,
@@ -640,6 +660,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       for (const t of timers) clearInterval(t);
       manager?.stopAll();
       health?.stop();
+      secretRuns?.stopAll();
       http?.close();
       await slack.stop().catch(() => {});
       queues.stop();

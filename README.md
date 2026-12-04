@@ -179,7 +179,7 @@ Full threat model: [`docs/security.md`](docs/security.md).
 | Doc | Covers |
 |---|---|
 | [`docs/configuration.md`](docs/configuration.md) | Every setting: host, project, jobs, files, approvals, queues, local API |
-| [`docs/security.md`](docs/security.md) | Threat model, dedicated user, split users, privileged actions |
+| [`docs/security.md`](docs/security.md) | Threat model, dedicated user, split users, privileged actions, secret runs |
 | [`docs/host.md`](docs/host.md) | Host tools: heartbeat, cleanup, "host is off" alert |
 | [`docs/deploy.md`](docs/deploy.md) | Deploying tara-agent and project services with automatic rollback |
 | [`docs/backups.md`](docs/backups.md) | Daily copy, encrypted off-site backup, restore test |

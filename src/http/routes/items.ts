@@ -75,7 +75,8 @@ export function itemInput(body: Record<string, unknown>): ProposeInput {
  *   POST /items/ask                    {project, title, details?, options?} ask a person outside any run
  *   POST /items/bulk                   {ids, option, seen?} decide many (unlocked browser)
  *   GET  /items/<id>
- *   POST /items/<id>/decide            {option, fields?, reply?, runNow?, seen?, session?} (unlocked browser)
+ *   POST /items/<id>/decide            {option, fields?, reply?, runNow?, seen?, session?, secret?} (unlocked browser;
+ *                                      `secret`: a secret-run card's typed value, never stored)
  *   POST /items/<id>/note              {text} a note to Jarvis in the card's thread (unlocked browser)
  *   POST /items/<id>/withdraw          {reason?}
  *   POST /items/<id>/report            {status: done|failed|waiting, result?} for `external` queues
@@ -190,6 +191,7 @@ export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknow
           runNow: body.runNow === true,
           seen: typeof body.seen === 'number' ? body.seen : undefined,
           session: body.session === 'new' || body.session === 'continue' ? body.session : undefined,
+          secret: typeof body.secret === 'string' ? body.secret : undefined,
         }),
       };
     }),

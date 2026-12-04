@@ -29,7 +29,8 @@ tara-agent is one Node process per host. It never calls the Anthropic API: every
 | `src/sessions/threads.ts` | One run at a time per Slack thread, shared by chat turns and jobs: replies wait for the run, "stop" ends it |
 | `src/scheduler/` | Job timing (croner), slot claims, catch-up, locks, job `steps` (`steps.ts`), job delivery |
 | `src/bridge/bridge.ts` | Per-run MCP config and token, approval buttons, permission prompts, file uploads |
-| `src/mcp/server.ts` | The stdio MCP server Claude starts: `request_approval`, `request_privileged`, `send_file`, `permission`, items, jobs and reminders |
+| `src/mcp/server.ts` | The stdio MCP server Claude starts: `request_approval`, `request_privileged`, `run_with_secrets`, `send_file`, `permission`, items, jobs and reminders |
+| `src/secrets/` | Commands with secrets (`run_with_secrets`): allowlist, values on a pipe, masked output, session grants |
 | `src/privileged/` | Root actions through the root-owned helper `deploy/tara-priv.mjs` (list, plan, run) |
 | `src/http/server.ts`, `src/http/routes/` | The HTTP front door (`server.ts`: allowed networks, tokens and cookies, fallback and project-app proxies) and its route tables, one file per area, each listing its paths: `system` (health, drain, metrics), `jobs` (jobs, runs, queues, schedule), `sessions`, `items` (approval cards), `reminders`, `code`, `internal` (`/internal/*` for the MCP server) and `pages` (the dashboard's HTML). `context.ts` holds the lookups they share, `router.ts` the matcher |
 | `src/code/repo.ts`, `src/http/code.ts` | The Code page: read-only git status, diffs and files of each repo, through a private index copy ([code-view.md](code-view.md)) |

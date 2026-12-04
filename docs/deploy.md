@@ -12,7 +12,7 @@
 ## What a deploy does
 
 1. **New release folder.** Dependencies are carried over from the live release as hard links, so nothing is downloaded unless the lockfile changed.
-2. **Copy** the files listed in the repo's `.tara/deploy.json` from your machine straight into it (rsync). The host's own checkout of the repo is never used: other users (the run user) may be able to write it.
+2. **Copy** the files listed in the repo's `.tara/deploy.json` from your machine straight into it (rsync). Deploying on the host itself (host `local`, or the machine's own name) runs without ssh, but only committed files ship: the host's checkout may be writable by other users (the run user), so a copied path with uncommitted changes stops the deploy before a release is made.
 3. **Install, build, check.** `npm ci` only when the lockfile changed (otherwise the package's `prepare` script, as `npm ci` would). Then the `build` and `check` npm scripts. A failure stops here: nothing switched, the folder is deleted.
 4. **Wait until it is safe to restart:** `waitFor` (e.g. no job of the project running) and, for tara-agent, a drain (no new runs start; wait until nothing runs).
 5. **Switch** `current` to the new folder (one rename) and restart the unit (systemd or launchd, [below](#linux-and-macos)).

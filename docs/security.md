@@ -103,6 +103,36 @@ Runs have no sudo, yet some failures need root: a file a sync wrote with a tight
 - **Everything is recorded**: each root action is a card that ends done or failed with its exit code and output, and sudo logs every call.
 - Without `privileged`, `request_privileged` still works with a `command`: a card asks a person to run it, and **I ran it, continue** resumes the run.
 
+## Secret runs
+
+Some work needs production secrets, like a dev server that talks to the real database or a script that changes a value in an encrypted env file. `run_with_secrets` lets a chat run start such a command without ever seeing a value:
+
+- **An allowlist in the host config** (`secretRuns`, never in the repo, so a run can't add to it). Each project lists commands: a fixed argv (no shell unless you write one), the folder to run in (inside the repo), the names of the values it gets, and named arguments that must match a pattern in full (never `..` or control characters).
+- **The values live in one file per project** (`KEY=value`, mode 600, owned by tara-agent's own user). tara-agent reads it at each start, so a changed value needs no restart. The run user can't read it.
+- **Commands run as a separate user** (`secretRuns.user`), through sudo, never as the run user. The values reach the command on a pipe (fd 3), never on a command line, which `ps` shows to every user. A small `node -e` helper reads the pipe, closes it and starts the command with the values in its environment.
+- **A person approves each run.** The card shows the exact command, which values it gets, and the files changed since the last commit: the command runs that code with the secrets, so read what a run changed before approving. The card also keeps a fingerprint of HEAD and every changed file's content; it is taken again on approval, and if anything changed since (this run or another one, a job, say), nothing runs. **Run it, and allow it again this session** lets the same chat thread start the same command again at once while the code stays exactly as approved (until tara-agent restarts, at most 12 hours); any change needs a new card. Each of those runs is still kept as a finished card.
+- **Don't use watch mode.** A dev server that reloads on file changes would run any later edit (from any run) with the secrets. Start it without watch and restart it through a new run.
+- **A value a person types** (a command with `input`): the card gets a password box on the Approvals page only (never Slack, so the value never passes through a chat message). The value goes with the decision straight to the command as one env variable; it is not stored on the card, logged or sent back. Such a card can't be allowed for the session.
+- **Output is masked.** Every value the command got, and its base64 and URL-encoded forms, shows as `[NAME]` in what the run reads back (values under 4 characters are left as they are). A command that prints a value in another form (hex, split across lines) would still leak it, so allow only commands you trust not to print secrets.
+- **Chat runs only.** Scheduled jobs (and runs in a job's thread) never get the tools, and nobody can make a card of this kind by hand (`request_approval`, `propose_item` and project servers are refused).
+- **Background commands** (`background: true`, a dev server) return once they started and keep running until `secret_run_stop` or tara-agent stops; one at a time per command. Others are stopped after `timeoutMinutes`.
+- **Limits.** The command runs code from the repo, which the run user can edit: the card's changed-files list is the check. Files git ignores (build output such as `dist/`) are not in it, so have the command rebuild them from tracked sources first. The command's user can read what its command reads. Keep the secrets user out of every group that can write elsewhere, and give it only the values each command needs.
+
+Setup (macOS or Linux):
+
+```sh
+# a user with no login shell; its home holds only caches (npm, tsx)
+sudo deploy/add-service-user.sh secrets-run /var/lib/secrets-run
+# sudo must keep fd 3 open (-C 4), so the tara-agent user needs closefrom_override
+echo 'tara-agent ALL=(secrets-run) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/tara-agent-secrets
+echo 'Defaults:tara-agent closefrom_override' | sudo tee -a /etc/sudoers.d/tara-agent-secrets
+sudo chmod 440 /etc/sudoers.d/tara-agent-secrets && sudo visudo -c
+sudo install -d -o tara-agent -m 700 /etc/tara-agent/secrets
+sudo install -o tara-agent -m 600 /dev/null /etc/tara-agent/secrets/my-shop.env   # then add KEY=value lines
+```
+
+The secrets user must be able to read the repo and run its tools (node, npm). Then add `secretRuns` to the host config (see `examples/config.yaml`) and restart.
+
 ## Vault (saved logins)
 
 Runs sign in to websites with saved logins without ever seeing a secret (src/vault/):

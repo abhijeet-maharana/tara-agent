@@ -6,6 +6,8 @@
  *                     answer comes back as the next message ("USER DECISION …")
  *   send_file         upload a file into the thread
  *   request_privileged  a root action (runs at once, or after approval), or a command for a person to run
+ *   run_with_secrets, secret_run_output, secret_run_stop   an allowlisted command started with secrets
+ *                     the run never sees, after a card (chat runs of host `secretRuns` projects only)
  *   permission        Allow/Deny buttons for tool calls (only when the run asks for prompts)
  *   propose_item, list_items, finish_item   approval cards for drafts that run later through a queue
  *   withdraw_card     close a waiting card of this thread (the person did it themselves)
@@ -28,6 +30,20 @@ const PERMISSION_PROMPTS = process.env.TARA_PERMISSION_PROMPTS === '1';
 const GITHUB_TOOLS = process.env.TARA_GITHUB_TOOLS === '1';
 const DATA_TOOLS = process.env.TARA_DATA_TOOLS === '1';
 const VAULT_TOOLS = process.env.TARA_VAULT_TOOLS === '1';
+/** The commands `run_with_secrets` may start (JSON), set only for chat runs that have some. */
+const SECRET_COMMANDS = ((): Array<{
+  id: string;
+  description: string;
+  args: string[];
+  input?: string;
+  background: boolean;
+}> => {
+  try {
+    return JSON.parse(process.env.TARA_SECRET_COMMANDS || '[]');
+  } catch {
+    return [];
+  }
+})();
 /** A tool answer longer than this is cut (rows are summarised by count). */
 const DATA_MAX_CHARS = 60_000;
 /** Fetching or pushing a big repo can take minutes. */
@@ -35,6 +51,8 @@ const GITHUB_TIMEOUT_MS = 10 * 60_000;
 /** Longest a permission prompt can wait in total (tara-agent itself denies after 10 minutes). */
 const PERMISSION_DEADLINE_MS = 11 * 60_000;
 const POLL_SECONDS = 45;
+/** A secret run allowed for the session runs at once; a foreground one may take up to 2 hours. */
+const SECRET_RUN_TIMEOUT_MS = 125 * 60_000;
 
 async function api<T>(path: string, body?: unknown, timeoutMs = (POLL_SECONDS + 15) * 1000): Promise<T> {
   const res = await fetch(`${API}${path}`, {
@@ -185,6 +203,96 @@ server.registerTool(
     }
   },
 );
+
+if (SECRET_COMMANDS.length) {
+  const list = SECRET_COMMANDS.map(
+    (c) =>
+      `- ${c.id}: ${c.description}${c.args.length ? ` (args: ${c.args.join(', ')})` : ''}${
+        c.input ? ` (a person types ${c.input} on the card)` : ''
+      }${c.background ? ' [keeps running]' : ''}`,
+  ).join('\n');
+  server.registerTool(
+    'run_with_secrets',
+    {
+      title: 'Run a command that needs secrets',
+      description:
+        'Start one of these commands with secrets (production env values) that you never see:\n' +
+        `${list}\n` +
+        'It becomes an approval card listing the command and the files changed since the last commit: END YOUR ' +
+        'TURN; the decision and the output arrive as your next message ("USER DECISION"). If the person already ' +
+        'allowed it for this session it runs at once and returns its output. Secret values show as [NAME] in ' +
+        'output. Never ask a person for a secret in chat and never try to read or print one: a command that takes ' +
+        'a value has the person type it on the card.',
+      inputSchema: {
+        command: z.string().max(40).describe('One of the ids above'),
+        args: z
+          .record(z.string(), z.string().max(300))
+          .optional()
+          .describe("The command's arguments, if it takes any"),
+        reason: z
+          .string()
+          .min(1)
+          .max(2000)
+          .describe('Why it is needed now (what you are testing or changing)'),
+        title: z
+          .string()
+          .max(150)
+          .optional()
+          .describe('Short card title; a default is made from the command'),
+      },
+    },
+    async (args) => {
+      try {
+        const r = await api<{ ran?: boolean; ok?: boolean; result?: string }>(
+          '/internal/secret-run',
+          args,
+          SECRET_RUN_TIMEOUT_MS,
+        );
+        if (r.ran) return text(r.result ?? '', !r.ok);
+        return text(
+          'Approval card posted (Approvals page and this thread). Stop now: end your turn. The decision, and the ' +
+            "command's output once it ran, arrives as your next message.",
+        );
+      } catch (err) {
+        return text(`Could not ask for it: ${(err as Error).message}`, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'secret_run_output',
+    {
+      title: 'Read a secret run',
+      description:
+        'The latest output of a command started with run_with_secrets (secret values shown as [NAME]), and ' +
+        "whether it still runs. Without an id: this project's secret runs.",
+      inputSchema: { id: z.string().max(80).optional().describe('The run id from the result') },
+    },
+    async ({ id }) => {
+      try {
+        return text(JSON.stringify(await api('/internal/secret-run-output', { id }), null, 2));
+      } catch (err) {
+        return text(`Could not read it: ${(err as Error).message}`, true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'secret_run_stop',
+    {
+      title: 'Stop a secret run',
+      description: 'Stop a command started with run_with_secrets (a dev server, say).',
+      inputSchema: { id: z.string().max(80).describe('The run id') },
+    },
+    async ({ id }) => {
+      try {
+        return text(JSON.stringify(await api('/internal/secret-run-stop', { id }), null, 2));
+      } catch (err) {
+        return text(`Could not stop it: ${(err as Error).message}`, true);
+      }
+    },
+  );
+}
 
 const field = z.object({
   key: z.string().min(1).max(60).describe('Stable name, e.g. "note"'),

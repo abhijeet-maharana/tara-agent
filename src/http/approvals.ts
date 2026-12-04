@@ -1,6 +1,7 @@
 import type { SessionChoice } from '../approvals/session-choice.js';
 import type { QueueConfig } from '../config/schema.js';
 import { nextRun } from '../scheduler/queues.js';
+import { SECRET_FINGERPRINT_FIELD, SECRET_INPUT_FIELD, SECRET_RUN_KIND } from '../secrets/secret-runs.js';
 import type { Item } from '../store/store.js';
 import {
   type DashboardContext,
@@ -120,7 +121,11 @@ const decide = async (c, option, runNow, session) => {
   c.querySelectorAll('button').forEach((b) => (b.disabled = true));
   try {
     const mode = session || c.querySelector('[data-session]:checked')?.value || undefined;
-    const r = await post('/items/' + c.dataset.item + '/decide', { option, fields: editedFields(c), reply, runNow: Boolean(runNow), seen: Number(c.dataset.version), session: mode });
+    const box = c.querySelector('[data-secret]');
+    const secret = box && !/^(reject|deny|no|cancel|stop|decline|skip)/i.test(option) ? box.value : undefined;
+    if (box && secret !== undefined && !secret.trim()) { box.focus(); c.querySelectorAll('button').forEach((b, i) => (b.disabled = was[i])); return toast('Type the value first'); }
+    const r = await post('/items/' + c.dataset.item + '/decide', { option, fields: editedFields(c), reply, runNow: Boolean(runNow), seen: Number(c.dataset.version), session: mode, secret });
+    if (box) box.value = '';
     if (option === 'Revise') {
       // The card keeps waiting: it shows the request until Jarvis's new version replaces it.
       if (r.item?.updatedAt) c.dataset.version = r.item.updatedAt;
@@ -234,7 +239,13 @@ const CSS = `<style>
 .lock{color:var(--amber);background:var(--amber-dim);border-radius:var(--radius);padding:11px 14px;margin-bottom:14px}
 </style>`;
 
-function fieldHtml(f: Item['fields'][number], editable: boolean): string {
+function fieldHtml(f: Item['fields'][number], editable: boolean, item?: Item): string {
+  // A secret-run card's value is typed here, sent once with the decision and never stored on the card.
+  if (item?.kind === SECRET_RUN_KIND && f.key === SECRET_FINGERPRINT_FIELD) return '';
+  if (item?.kind === SECRET_RUN_KIND && item.mode === 'resume' && f.key === SECRET_INPUT_FIELD)
+    return editable && item.status === 'pending'
+      ? `<label class="field">${esc(f.label)} (sent only to the command, never stored)<input class="input" type="password" data-secret autocomplete="off" spellcheck="false"></label>`
+      : '';
   const value = Array.isArray(f.value) ? f.value.join('\n') : f.value;
   const original = esc(JSON.stringify(f.value));
   const attrs = `data-field="${esc(f.key)}" data-type="${f.type}" data-original="${original}"${f.maxLength ? ` data-max="${f.maxLength}"` : ''}${
@@ -370,7 +381,7 @@ ${
     : ''
 }
 ${mediaHtml(item)}
-${item.fields.length ? `<div class="fieldset">${item.fields.map((f) => fieldHtml(f, data.canDecide)).join('')}</div>` : ''}
+${item.fields.length ? `<div class="fieldset">${item.fields.map((f) => fieldHtml(f, data.canDecide, item)).join('')}</div>` : ''}
 ${item.checks.length ? `<ul class="checks">${item.checks.map((c) => `<li class="${c.blocking ? 'bad' : 'warn'}">${esc(c.text)}</li>`).join('')}</ul>` : ''}
 ${item.reply ? `<div class="revising">✏️ Revising: ${esc(item.reply)}. Jarvis is on it; this card updates when the new version is ready.</div>` : ''}
 ${

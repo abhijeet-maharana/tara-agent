@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ApprovalError,
   type Approvals,
+  ownKind,
   PRIVILEGED_KIND,
   type ProposeInput,
   privilegedNote,
@@ -35,7 +36,18 @@ import type { Privileged } from '../privileged/privileged.js';
 import { ReminderError, type ReminderInput, type Reminders } from '../reminders/reminders.js';
 import { describeTool } from '../runner/stream.js';
 import type { JobControl } from '../scheduler/scheduler.js';
+import {
+  SECRET_ALLOW_OPTION,
+  SECRET_FINGERPRINT_FIELD,
+  SECRET_INPUT_FIELD,
+  SECRET_RUN_KIND,
+  SecretRunError,
+  type SecretRunResult,
+  type SecretRuns,
+  secretRunNote,
+} from '../secrets/secret-runs.js';
 import type { ChatPort, IncomingMessage, Logger, SlackBlock } from '../sessions/manager.js';
+import { threadKey } from '../sessions/manager.js';
 import type { ButtonTap } from '../slack/app.js';
 import { ITEM_STATUSES, type ItemStatus, type Store } from '../store/store.js';
 import type { SignInResult } from '../vault/sign-in.js';
@@ -147,6 +159,8 @@ export interface BridgeDeps {
   approvals: Approvals;
   /** Root actions (`request_privileged`); unset = runs can only ask a person to run a command. */
   privileged?: Privileged;
+  /** Commands with secrets (host `secretRuns`); only chat runs of projects listed there get the tools. */
+  secretRuns?: SecretRuns;
   /** Pull requests (host `github`); only projects listed there get the tools. */
   pullRequests?: PullRequests;
   /** Reading CI jobs (host `github`, read-only); same projects as pull requests. */
@@ -217,6 +231,9 @@ export class Bridge {
             TARA_GITHUB_TOOLS: this.deps.pullRequests?.has(ctx.project.config.name) ? '1' : '0',
             TARA_DATA_TOOLS: ctx.project.config.dataUrl ? '1' : '0',
             TARA_VAULT_TOOLS: this.deps.vault?.on ? '1' : '0',
+            TARA_SECRET_COMMANDS: this.secretTools(ctx)
+              ? JSON.stringify(this.deps.secretRuns?.commands(ctx.project.config.name))
+              : '',
           },
         },
       },
@@ -234,6 +251,11 @@ export class Bridge {
         rmSync(file, { force: true });
       },
     };
+  }
+
+  /** Secret runs are for chats a person is in, never scheduled jobs (or a job's run thread). */
+  private secretTools(ctx: RunContext): boolean {
+    return ctx.kind === 'chat' && !ctx.jobId && Boolean(this.deps.secretRuns?.has(ctx.project.config.name));
   }
 
   /** The system prompt part for runs with tara's MCP tools. */
@@ -260,7 +282,120 @@ export class Bridge {
     input: { title: string; details: string; options?: string[]; kind?: string; handoff?: string },
   ): Promise<{ id: string; options: string[] }> {
     const ctx = this.run(token);
+    if (ownKind(input.kind))
+      throw new BridgeError(400, `"${input.kind}" cards come only from their own tools`);
     return this.deps.approvals.requestDecision(ctx, input).catch(asBridgeError);
+  }
+
+  /**
+   * An allowlisted command with secrets (host `secretRuns`). It becomes a card that lists what will run
+   * and the files changed since the last commit; approving it starts the command and continues the run
+   * with its masked output. A session a person allowed runs it again at once (not a command that takes
+   * a typed value).
+   */
+  async requestSecretRun(
+    token: string | undefined,
+    input: { command: string; args?: Record<string, string>; reason: string; title?: string },
+  ): Promise<{ id?: string; ran?: boolean; ok?: boolean; result?: string; options?: string[] }> {
+    const ctx = this.run(token);
+    const runs = this.deps.secretRuns;
+    if (!runs || !this.secretTools(ctx)) throw new BridgeError(403, 'No commands with secrets for this run');
+    const project = ctx.project.config.name;
+    const args = input.args ?? {};
+    let plan: ReturnType<SecretRuns['plan']>;
+    try {
+      plan = runs.plan(project, input.command, args);
+    } catch (err) {
+      throw new BridgeError(400, (err as Error).message);
+    }
+    const { files: changed, fingerprint } = await runs.changes(project).catch((err: Error) => {
+      throw new BridgeError(500, err.message);
+    });
+    const details = [
+      input.reason.trim(),
+      '',
+      `Runs as \`${runs.user}\` in \`${path.relative(ctx.project.dir, plan.cwd) || '.'}\`:`,
+      '```',
+      plan.command,
+      '```',
+      `Secrets it gets: ${plan.keys.length ? plan.keys.join(', ') : 'none'}${plan.input ? `, plus ${plan.input.label} (${plan.input.name}) that you type on the Approvals page` : ''}.`,
+      plan.background
+        ? 'It keeps running until stopped.'
+        : `Stopped after ${Math.round(plan.timeoutMs / 60_000)} min.`,
+      '',
+      changed.length
+        ? `Files changed since the last commit (check them: the command runs this code with the secrets; if any changes before you approve, nothing runs):\n${changed.map((f) => `• ${f}`).join('\n')}`
+        : 'No files changed since the last commit.',
+    ].join('\n');
+    const card = {
+      title: input.title?.trim() || `Run with secrets: ${plan.description}`.slice(0, 150),
+      details,
+      fields: [
+        { key: 'command', label: 'Command', type: 'text' as const, value: plan.id, readOnly: true },
+        ...(Object.keys(args).length
+          ? [
+              {
+                key: 'args',
+                label: 'Arguments',
+                type: 'text' as const,
+                value: JSON.stringify(args),
+                readOnly: true,
+              },
+            ]
+          : []),
+        {
+          key: SECRET_FINGERPRINT_FIELD,
+          label: 'Code fingerprint',
+          type: 'text' as const,
+          value: fingerprint,
+          readOnly: true,
+        },
+        ...(plan.input
+          ? [
+              {
+                key: SECRET_INPUT_FIELD,
+                label: plan.input.label,
+                type: 'text' as const,
+                value: '',
+                readOnly: true,
+              },
+            ]
+          : []),
+      ],
+    };
+    if (!plan.input && runs.allowed(threadKey(ctx.channel, ctx.threadTs), project, plan.id, fingerprint)) {
+      const result: SecretRunResult = await this.deps.approvals.runAutoSecret(ctx, card).catch(asBridgeError);
+      return { ran: true, ok: result.ok, result: secretRunNote(result) };
+    }
+    return this.deps.approvals
+      .requestDecision(ctx, {
+        ...card,
+        kind: SECRET_RUN_KIND,
+        options: plan.input ? ['Run it', 'Reject'] : ['Run it', SECRET_ALLOW_OPTION, 'Reject'],
+      })
+      .catch(asBridgeError);
+  }
+
+  /** The end of a secret run's output (masked), or the project's runs when no id is given. */
+  secretRunOutput(token: string | undefined, runId?: string): unknown {
+    const ctx = this.run(token);
+    const runs = this.deps.secretRuns;
+    if (!runs || !this.secretTools(ctx)) throw new BridgeError(403, 'No commands with secrets for this run');
+    if (!runId) return { runs: runs.list(ctx.project.config.name) };
+    try {
+      return runs.output(ctx.project.config.name, runId);
+    } catch (err) {
+      throw err instanceof SecretRunError ? new BridgeError(404, err.message) : err;
+    }
+  }
+
+  async secretRunStop(token: string | undefined, runId: string): Promise<SecretRunResult> {
+    const ctx = this.run(token);
+    const runs = this.deps.secretRuns;
+    if (!runs || !this.secretTools(ctx)) throw new BridgeError(403, 'No commands with secrets for this run');
+    return runs.stop(ctx.project.config.name, runId).catch((err: Error) => {
+      throw err instanceof SecretRunError ? new BridgeError(404, err.message) : err;
+    });
   }
 
   /**

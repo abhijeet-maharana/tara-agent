@@ -15,3 +15,23 @@ statusIntervalSeconds: 5
 #     - path: ~/Projects/tara-agent
 #       askIn: my-shop # a repo that isn't a project: whose channel "Ask" uses
 #   exclude: ['**/.env*', '**/*.pem', '**/*.key']
+# Commands a chat run may start with secrets it never sees (docs/security.md "Secret runs").
+# secretRuns:
+#   user: secrets-run
+#   home: /var/lib/secrets-run
+#   projects:
+#     my-shop:
+#       file: /etc/tara-agent/secrets/my-shop.env
+#       commands:
+#         api-dev:
+#           description: Start the API dev server with the production env
+#           cwd: apps/api
+#           run: [npm, run, dev]
+#           keys: [DATABASE_URL, PAYMENTS_KEY]
+#           background: true
+#         env-set:
+#           description: Change one value in the encrypted env file
+#           run: [scripts/env-set.sh, '{key}']
+#           args: { key: '[A-Z][A-Z0-9_]{1,60}' }
+#           keys: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY]
+#           input: { name: NEW_VALUE, label: New value }
