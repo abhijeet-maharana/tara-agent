@@ -29,6 +29,8 @@ The recommended setup on an always-on machine. Scheduled jobs often read untrust
 3. Keep secrets out: remove the group's access to `.env` files and session/key files in the repos, and keep your home closed (`setfacl -m u:tara:--x ~` lets it pass through to the repos only).
 4. Put the Slack tokens in a root-only `/etc/tara-agent.env` and install `deploy/systemd/tara-agent-dedicated-user.service` as a system unit.
 
+These steps are for Linux. On macOS there is no single-user plist: go straight to [split users](#split-users-approvals), where `deploy/split-users.sh` makes both users and their ACLs.
+
 The agent then can't use your sudo, docker group, browser profiles, other projects or secrets, and can't edit tara-agent itself. In detail:
 
 - A system user with no sudo and no docker group, with its own Claude Code login.
@@ -131,7 +133,7 @@ sudo install -d -o tara-agent -m 700 /etc/tara-agent/secrets
 sudo install -o tara-agent -m 600 /dev/null /etc/tara-agent/secrets/my-shop.env   # then add KEY=value lines
 ```
 
-The secrets user must be able to read the repo and run its tools (node, npm). Then add `secretRuns` to the host config (see `examples/config.yaml`) and restart.
+On macOS the agent user is `_tara-agent`: use that name in the sudoers lines and in `-o`. The secrets user must be able to read the repo and run its tools (node, npm). Then add `secretRuns` to the host config (see `examples/config.yaml`) and restart.
 
 ## Vault (saved logins)
 

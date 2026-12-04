@@ -62,7 +62,7 @@ sudo install -o root -g root -m 755 deploy/release/tara-release.mjs /usr/local/b
 sudo cp examples/services.json /etc/tara-agent/services.json     # then edit
 ```
 
-`examples/services.json` has Linux services (`shop-api.service`) and a macOS one (`notes-app`, a launchd label). Then point each unit's `WorkingDirectory` (plist key of the same name) at `<base>/current/...` and deploy once (the first `new` makes `<base>` itself with `sudo -n install -d`, owned by the deploying user, so `/opt` can stay root's). A `unitFile` must fit the host: a `.plist` on macOS, a systemd unit on Linux; anything else is refused before a release is made. `seedFrom` lets the first release reuse the dependencies of an older single copy.
+`examples/services.json` has Linux services (`shop-api.service`) and a macOS one (`notes-app`, a launchd label). Make each service's own OS user with `sudo deploy/add-service-user.sh <user> <home> [<log label>...]` (macOS: a hidden role account plus its log files in `/Library/Logs/tara-agent/`; Linux: a system user). Then point each unit's `WorkingDirectory` (plist key of the same name) at `<base>/current/...` and deploy once (the first `new` makes `<base>` itself with `sudo -n install -d`, owned by the deploying user, so `/opt` can stay root's). A `unitFile` must fit the host: a `.plist` on macOS, a systemd unit on Linux; anything else is refused before a release is made. `seedFrom` lets the first release reuse the dependencies of an older single copy.
 
 In each project repo, `.tara/deploy.json`:
 

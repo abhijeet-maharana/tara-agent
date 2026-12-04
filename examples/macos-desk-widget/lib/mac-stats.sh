@@ -3,8 +3,19 @@
 # Cheap on purpose: reads a cached macmon sample, one ps, two sysctls (~0.03 s CPU).
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
-VM_LABEL="VM"
+VM_LABEL="${VM_LABEL:-VM}"
+MAC_LABEL="${MAC_LABEL:-Mac}"
 [ -f "$DIR/config.local.sh" ] && . "$DIR/config.local.sh"
+
+# STATS_SSH set: show another Mac instead. Run its copy of this widget over ssh; one shared
+# connection (ControlPersist) keeps a refresh every 10 s cheap. A failure shows on the panel.
+if [ -n "${STATS_SSH:-}" ]; then
+  # The shared connection's socket lives in ~/.ssh: a path in Library/Caches is too long for a socket.
+  mkdir -p -m 700 "$HOME/.ssh"
+  exec ssh -o BatchMode=yes -o ConnectTimeout=4 -o ControlMaster=auto -o ControlPersist=10m \
+    -o ControlPath="$HOME/.ssh/tdw-%C" "$STATS_SSH" \
+    "VM_LABEL=$(printf %q "$VM_LABEL") MAC_LABEL=$(printf %q "$MAC_LABEL") bash ${STATS_SSH_DIR:-Applications/tara-desk-widget}/lib/mac-stats.sh"
+fi
 
 # macmon: the latest sample from the feeder (lib/macmon-feed.sh), started here when it is not
 # running. Until it has a fresh sample (first run, or the feeder just restarted), take one directly.
@@ -15,9 +26,9 @@ echo "$now" > "$CACHE/wanted"
 macmon_json="null"
 if command -v macmon >/dev/null 2>&1; then
   if ! { [ -f "$CACHE/feed.pid" ] && kill -0 "$(cat "$CACHE/feed.pid")" 2>/dev/null; }; then
-    nohup "$DIR/lib/macmon-feed.sh" "$CACHE" 5000 >/dev/null 2>&1 </dev/null &
+    nohup "$DIR/lib/macmon-feed.sh" "$CACHE" 10000 >/dev/null 2>&1 </dev/null &
   fi
-  if [ -f "$CACHE/macmon.json" ] && [ $((now - $(stat -f %m "$CACHE/macmon.json"))) -le 15 ]; then
+  if [ -f "$CACHE/macmon.json" ] && [ $((now - $(stat -f %m "$CACHE/macmon.json"))) -le 25 ]; then
     out="$(cat "$CACHE/macmon.json")"
   else
     out="$(macmon pipe -s 1 -i 1000 2>/dev/null | head -n 1)"
@@ -50,5 +61,5 @@ groups="$(ps -Ao pcpu=,rss=,comm= | awk -v vm="$VM_LABEL" '
   sort -rn | awk -F'\t' -v vm="$VM_LABEL" '
     NR <= 6 || $3 == vm { printf "%s{\"name\":\"%s\",\"cpu\":%s,\"rssKb\":%s}", (n++ ? "," : ""), $3, $1, $2 }')"
 
-printf '{"at":%s,"ncpu":%s,"memsize":%s,"pressure":%s,"thermal":%s,"vmLabel":"%s","groups":[%s],"macmon":%s}\n' \
-  "$now" "$ncpu" "$memsize" "$pressure" "$thermal" "$VM_LABEL" "$groups" "$macmon_json"
+printf '{"at":%s,"label":"%s","ncpu":%s,"memsize":%s,"pressure":%s,"thermal":%s,"vmLabel":"%s","groups":[%s],"macmon":%s}\n' \
+  "$now" "$MAC_LABEL" "$ncpu" "$memsize" "$pressure" "$thermal" "$VM_LABEL" "$groups" "$macmon_json"

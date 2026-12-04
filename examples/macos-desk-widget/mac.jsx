@@ -4,9 +4,9 @@ import { React, css } from 'uebersicht'; // React: <>…</> compiles to React.Fr
 
 const DIR = 'tara-desk-widget'; // the symlink's name in Übersicht's widgets folder (install.sh)
 export const command = `./${DIR}/lib/mac-stats.sh`;
-export const refreshFrequency = 5000;
+export const refreshFrequency = 10000;
 
-const HISTORY = 24; // samples in the sparkline (2 min at 5 s)
+const HISTORY = 12; // samples in the sparkline (2 min at 10 s)
 const GB = 1024 ** 3;
 
 export const className = `
@@ -189,7 +189,7 @@ export const render = ({ data, cpu, error }) => {
   return (
     <div className={panel}>
       <div className={head}>
-        <span>Mac</span>
+        <span>{data.label || 'Mac'}</span>
         <span>
           {thermal ? (
             <>

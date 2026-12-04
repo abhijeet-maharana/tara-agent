@@ -10,4 +10,4 @@ labels: bug
 
 **Versions**: tara-agent `node dist/index.js --help` / git commit, `claude --version`, Node, OS
 
-**Logs** (`journalctl -u tara-agent`), with tokens, channel ids and private content removed
+**Logs** (Linux: `journalctl -u tara-agent`; macOS: `/Library/Logs/tara-agent/tara-agent.log`), with tokens, channel ids and private content removed

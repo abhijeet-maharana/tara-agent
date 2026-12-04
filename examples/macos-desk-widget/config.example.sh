@@ -10,6 +10,15 @@ TARA_KEYCHAIN_SERVICE=""
 # What to call the virtual machine on the Mac panel, if tara-agent runs in one on this Mac.
 VM_LABEL="VM"
 
+# Mac panel title.
+MAC_LABEL="Mac"
+
+# Optional: show another Mac on the Mac panel (e.g. the host that runs tara-agent) instead of this one.
+# An ssh host this Mac logs in to without a password; that Mac needs this widget folder at
+# STATS_SSH_DIR (relative to its home) and, for temperature and power, macmon.
+STATS_SSH=""
+STATS_SSH_DIR="Applications/tara-desk-widget"
+
 # How this Mac names itself in tara-agent (Health page) when it reports with --metrics.
 HOST_NAME="Mac"
 

@@ -29,12 +29,15 @@ Then set `TARA_URL` in `config.local.sh` (git-ignored) to where the dashboard li
 | `TARA_URL` | `http://localhost:4000` | tara-agent's HTTP server |
 | `TARA_KEYCHAIN_SERVICE` | empty | Only if the host sets `TARA_HTTP_TOKEN`: the login Keychain item holding it (`security add-generic-password -s tara-agent -a "$USER" -w`). Never put the token in a file |
 | `VM_LABEL` | `VM` | Name of the VM row (any Apple Virtualization, UTM, QEMU, Parallels or VMware process) |
+| `MAC_LABEL` | `Mac` | Mac panel title |
+| `STATS_SSH` | empty | An ssh host (key login): the Mac panel shows **that** Mac, by running its copy of the widget over one shared ssh connection. That Mac needs the widget folder at `STATS_SSH_DIR`, `macmon`, and the thermal helper (`swiftc -O lib/thermal.swift -o ~/Library/Caches/tara-desk-widget/thermal`). Keep that copy out of folders other users can write to: it runs as you |
+| `STATS_SSH_DIR` | `Applications/tara-desk-widget` | Where that copy is, relative to the ssh login's home folder |
 | `AGENT_NAME` | `tara` | Agent panel title |
 | `EXTRA_TILES_URL` | empty | A URL returning more tiles for the agent panel: `{"tiles": [{"label", "items": [{"text", "level": "ok\|warn\|bad\|info", "title"?}]}]}`. Read every 30 s with a 5 s timeout; a failure just hides them |
 | `NOTIFY` | `1` | `0` turns the notifications off (including the "agent is not answering" alert from `lib/post-metrics.sh`: after 10 minutes without an answer, and again when it is back) |
 | `HOST_NAME` | `Mac` | How this Mac is named in tara-agent when it reports (`--metrics`) |
 
-Panel position and size: `className` at the top of `mac.jsx` and `agent.jsx`. Refresh: `refreshFrequency` (5 s Mac, 30 s agent). Quiet hours (🌙 and held notifications): tara-agent's `http.quietHours`.
+Panel position and size: `className` at the top of `mac.jsx` and `agent.jsx`. Refresh: `refreshFrequency` (10 s Mac, 30 s agent). Quiet hours (🌙 and held notifications): tara-agent's `http.quietHours`.
 
 ## How it works
 
