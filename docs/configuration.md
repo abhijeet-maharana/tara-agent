@@ -113,7 +113,7 @@ Every setting tara-agent reads, plus the job conventions, approval tools, queues
 | `cron` | none | Cron expression (5 or 6 fields). Leave it out for a job a queue runs (its `executor`) or an **on-demand** job, listed on the Jobs page's **On demand** tab and started only with **Run now** there, `POST /jobs/<project>/<id>/run`, or by asking in chat (`run_job`) |
 | `tz` | file-level `tz`, else host `timezone` | Timezone of `cron` |
 | `harness` | `claude` | The CLI the job runs on: `claude`, or `agy` ([agy jobs](#agy-jobs)) |
-| `model` | `sonnet` | Model for this job (for `agy`, an id from `agy models`, e.g. `gemini-3.8-flash-high`) |
+| `model` | `sonnet` | Model for this job (for `agy`, an id from `agy models`, e.g. `gemini-4-hydrogen-high`) |
 | `effort` | host `claude.effort` | Claude jobs: `--effort` for the run, its steps, its learning turn and replies in its thread (`low` … `max`), e.g. `max` for a tax filing, `low` for a short summary. A step may set its own |
 | `agyPermissions` | none | `agy` jobs only: `{allow, deny, ask}` rules ([agy jobs](#agy-jobs)) |
 | `handoff` | none | `{harness, model}`: an approved card continues in a fresh session on this harness ([handoff](#handoff)) |
