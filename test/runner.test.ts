@@ -227,6 +227,11 @@ describe('buildChildEnv', () => {
     expect(buildChildEnv(withToken, 'api')).toEqual({ PATH: '/bin', ANTHROPIC_API_KEY: 'key' });
   });
 
+  it('drops every key and token, also ones not on the list', () => {
+    const more = { ...parent, TARA_PICKER_API_KEY: 'p', SOME_NEW_TOKEN: 't', DB_PASSWORD: 'pw', HOME: '/h' };
+    expect(buildChildEnv(more, 'subscription')).toEqual({ PATH: '/bin', HOME: '/h' });
+  });
+
   it('fails clearly when api billing has no key', () => {
     expect(() => buildChildEnv({ PATH: '/bin' }, 'api')).toThrow(/ANTHROPIC_API_KEY/);
   });

@@ -13,6 +13,10 @@ VM_LABEL="VM"
 # Mac panel title.
 MAC_LABEL="Mac"
 
+# Optional: docker containers to watch, by name (e.g. "waha omniroute"). The VM card becomes
+# "Containers": how many are up, the ones down in red, else the VM's memory and CPU.
+CONTAINERS=""
+
 # Optional: show another Mac on the Mac panel (e.g. the host that runs tara-agent) instead of this one.
 # An ssh host this Mac logs in to without a password; that Mac needs this widget folder at
 # STATS_SSH_DIR (relative to its home) and, for temperature and power, macmon.

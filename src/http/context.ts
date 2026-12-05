@@ -3,6 +3,7 @@ import { Cron } from 'croner';
 import { CodeError, MIN_QUERY } from '../code/repo.js';
 import { loadQueues } from '../config/load.js';
 import type { Project, QueueConfig } from '../config/schema.js';
+import type { RateLimit } from '../runner/stream.js';
 import { threadKey } from '../sessions/manager.js';
 import { addDays, midnight } from '../util/time.js';
 import { ITEMS_LIMIT, isNotice } from './approvals.js';
@@ -64,13 +65,34 @@ export function serverContext(options: HttpOptions) {
   const jobNames = (names: string[]) =>
     new Map(names.flatMap((n) => options.scheduler.list(n).map((j) => [`${n}:${j.id}`, j.name] as const)));
 
+  // Each usage report the CLI sends is saved, so after a restart the last one (the 7-day window and
+  // the reset times with it) still shows until the next run reports again.
+  options.activity?.subscribe?.((event) => {
+    if (event.type !== 'usage') return;
+    try {
+      options.store.setClaudeUsage(JSON.stringify(event.usage));
+    } catch (err) {
+      options.log.warn(`Could not save Claude's usage: ${(err as Error).message}`);
+    }
+  });
+  /** The usage report saved before this process started (see above), if any. */
+  const savedUsage = (): RateLimit | undefined => {
+    try {
+      const row = options.store.claudeUsage();
+      return row ? (JSON.parse(row.json) as RateLimit) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   /**
-   * How much of Claude's usage window is used: what the CLI reported last in this process, else the
-   * latest run's figure from the last 5 hours (one window), so a restart doesn't blank it. The 7-day
-   * window comes only from this process's reports (runs don't store it).
+   * How much of Claude's usage window is used: what the CLI reported last (in this process, else the
+   * report saved before a restart), else the latest run's figure from the last 5 hours (one window).
+   * A window whose reset time has passed is left out. The 7-day window comes only from those reports
+   * (runs don't store it).
    */
   const usageNow = (at: number): HomeUsage | undefined => {
-    const live = options.activity?.usage();
+    const live = options.activity?.usage() ?? savedUsage();
     const ms = (t?: number) => (t ? t * (t < 1e12 ? 1000 : 1) : undefined);
     const seven = live?.windows?.seven_day;
     const weekResets = ms(seven?.resetsAt);

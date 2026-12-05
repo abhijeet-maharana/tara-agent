@@ -5,16 +5,25 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
 VM_LABEL="${VM_LABEL:-VM}"
 MAC_LABEL="${MAC_LABEL:-Mac}"
+CONTAINERS="${CONTAINERS:-}"
 [ -f "$DIR/config.local.sh" ] && . "$DIR/config.local.sh"
 
 # STATS_SSH set: show another Mac instead. Run its copy of this widget over ssh; one shared
-# connection (ControlPersist) keeps a refresh every 10 s cheap. A failure shows on the panel.
+# connection (ControlPersist) keeps a refresh every 10 s cheap. Keepalives drop a dead connection
+# within ~10 s instead of hanging. When that Mac can't be reached, print {"label", "error"} so the
+# panel can say "offline" (never fail: stderr or a non-zero exit would turn into a bare error).
 if [ -n "${STATS_SSH:-}" ]; then
   # The shared connection's socket lives in ~/.ssh: a path in Library/Caches is too long for a socket.
   mkdir -p -m 700 "$HOME/.ssh"
-  exec ssh -o BatchMode=yes -o ConnectTimeout=4 -o ControlMaster=auto -o ControlPersist=10m \
-    -o ControlPath="$HOME/.ssh/tdw-%C" "$STATS_SSH" \
-    "VM_LABEL=$(printf %q "$VM_LABEL") MAC_LABEL=$(printf %q "$MAC_LABEL") bash ${STATS_SSH_DIR:-Applications/tara-desk-widget}/lib/mac-stats.sh"
+  out="$(ssh -o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=3 -o ServerAliveCountMax=2 \
+    -o ControlMaster=auto -o ControlPersist=10m -o ControlPath="$HOME/.ssh/tdw-%C" "$STATS_SSH" \
+    "VM_LABEL=$(printf %q "$VM_LABEL") MAC_LABEL=$(printf %q "$MAC_LABEL") CONTAINERS=$(printf %q "${CONTAINERS:-}") bash ${STATS_SSH_DIR:-Applications/tara-desk-widget}/lib/mac-stats.sh" 2>/dev/null)"
+  if [ "${out:0:1}" = "{" ]; then
+    printf '%s\n' "$out"
+  else
+    printf '{"label":"%s","error":"%s not reachable"}\n' "$MAC_LABEL" "$STATS_SSH"
+  fi
+  exit 0
 fi
 
 # macmon: the latest sample from the feeder (lib/macmon-feed.sh), started here when it is not
@@ -61,5 +70,30 @@ groups="$(ps -Ao pcpu=,rss=,comm= | awk -v vm="$VM_LABEL" '
   sort -rn | awk -F'\t' -v vm="$VM_LABEL" '
     NR <= 6 || $3 == vm { printf "%s{\"name\":\"%s\",\"cpu\":%s,\"rssKb\":%s}", (n++ ? "," : ""), $3, $1, $2 }')"
 
-printf '{"at":%s,"label":"%s","ncpu":%s,"memsize":%s,"pressure":%s,"thermal":%s,"vmLabel":"%s","groups":[%s],"macmon":%s}\n' \
-  "$now" "$MAC_LABEL" "$ncpu" "$memsize" "$pressure" "$thermal" "$VM_LABEL" "$groups" "$macmon_json"
+# CONTAINERS set: each one's state from `docker ps` (cached 30 s, ~0.15 s a call), in the order given;
+# "missing" when docker doesn't list it, and null when docker doesn't answer (e.g. Colima is down).
+containers="null"
+if [ -n "${CONTAINERS:-}" ]; then
+  if [ ! -f "$CACHE/docker.txt" ] || [ $((now - $(stat -f %m "$CACHE/docker.txt"))) -ge 30 ]; then
+    if ps_out="$(docker ps -a --format '{{.Names}}\t{{.State}}' 2>/dev/null)"; then
+      printf '%s\n' "$ps_out" > "$CACHE/docker.txt"
+    else
+      printf 'DOWN\n' > "$CACHE/docker.txt"
+    fi
+  fi
+  if [ "$(head -n 1 "$CACHE/docker.txt")" != "DOWN" ]; then
+    containers="[$(awk -F'\t' -v want="$CONTAINERS" '
+      { state[$1] = $2 }
+      END {
+        n = split(want, names, /[ ,]+/)
+        for (i = 1; i <= n; i++) if (names[i] != "") {
+          s = (names[i] in state) ? state[names[i]] : "missing"
+          gsub(/[\\"]/, "", s)
+          printf "%s{\"name\":\"%s\",\"state\":\"%s\"}", (k++ ? "," : ""), names[i], s
+        }
+      }' "$CACHE/docker.txt")]"
+  fi
+fi
+
+printf '{"at":%s,"label":"%s","ncpu":%s,"memsize":%s,"pressure":%s,"thermal":%s,"vmLabel":"%s","groups":[%s],"containers":%s,"macmon":%s}\n' \
+  "$now" "$MAC_LABEL" "$ncpu" "$memsize" "$pressure" "$thermal" "$VM_LABEL" "$groups" "$containers" "$macmon_json"

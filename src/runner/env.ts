@@ -9,6 +9,10 @@ import type { ProjectConfig } from '../config/schema.js';
  * a command line, sudo's log or the run's environment (where any shell command could print it).
  * CLAUDECODE: set when tara-agent itself runs inside a Claude Code session, which would make the child
  * think it is nested.
+ * Besides this list, any name ending in _API_KEY, _TOKEN, _SECRET or _PASSWORD (SECRET_NAME) is dropped,
+ * so a key tara-agent gains later can't reach runs by being left off the list. That matters twice: a
+ * run's shell commands could print it, and with `claude.runAs` the whole environment is in sudo's
+ * command line, which `ps` shows to every user of the machine (runner/as-user.ts).
  */
 const STRIPPED = [
   'CLAUDE_CODE_OAUTH_TOKEN',
@@ -20,6 +24,7 @@ const STRIPPED = [
   'APPROVAL_SEAL_KEY',
   'TARA_VAULT_KEY',
   'TARA_VOICE_API_KEY',
+  'TARA_PICKER_API_KEY',
   'TARA_LIVE_API_KEY',
   'TARA_ANTHROPIC_API_KEY',
   'TARA_GITHUB_TOKEN',
@@ -27,6 +32,7 @@ const STRIPPED = [
   'GH_TOKEN',
   'CLAUDECODE',
 ];
+const SECRET_NAME = /_(API_KEY|TOKEN|SECRET|PASSWORD)$/;
 
 export function buildChildEnv(
   parent: NodeJS.ProcessEnv,
@@ -34,6 +40,7 @@ export function buildChildEnv(
 ): NodeJS.ProcessEnv {
   const env = { ...parent };
   for (const key of STRIPPED) delete env[key];
+  for (const key of Object.keys(env)) if (SECRET_NAME.test(key)) delete env[key];
   if (billing === 'api') {
     if (!parent.ANTHROPIC_API_KEY) throw new Error('billing is "api" but ANTHROPIC_API_KEY is not set');
     env.ANTHROPIC_API_KEY = parent.ANTHROPIC_API_KEY;

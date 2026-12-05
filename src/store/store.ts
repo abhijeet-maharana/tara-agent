@@ -557,6 +557,9 @@ const MIGRATIONS = [
   // Failing jobs and red health checks the owner skipped (Approvals → Problems), by attention key. The
   // key holds the failure streak or the time it turned red, so failing again shows a new item.
   `CREATE TABLE skipped_attention (key TEXT PRIMARY KEY, by TEXT NOT NULL, at INTEGER NOT NULL);`,
+  // The CLI's latest usage report (every window with its share and reset time), so a restart doesn't
+  // blank the 7-day window and the reset times on the home page and the glance until the next run.
+  `CREATE TABLE claude_usage (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, at INTEGER NOT NULL);`,
 ];
 
 /** A browser that asked for Web Push notifications (its PushSubscription). */
@@ -2122,6 +2125,21 @@ export class Store {
     } catch (err) {
       return (err as Error).message;
     }
+  }
+
+  /** The CLI's latest usage report (a RateLimit as JSON) and when it came, if any was saved. */
+  claudeUsage(): { json: string; at: number } | undefined {
+    const row = this.db.prepare('SELECT json, at FROM claude_usage WHERE id = 1').get() as
+      | { json: string; at: number }
+      | undefined;
+    return row ? { json: row.json, at: row.at } : undefined;
+  }
+
+  /** Keeps `json` as the CLI's latest usage report, replacing the one before. */
+  setClaudeUsage(json: string): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO claude_usage (id, json, at) VALUES (1, ?, ?)')
+      .run(json, this.now());
   }
 
   /**
