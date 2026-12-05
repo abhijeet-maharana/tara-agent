@@ -77,7 +77,7 @@ export interface JobControl {
     id: string,
     by: string,
     thread?: { channel: string; ts: string },
-    opts?: { replyIn?: { channel: string; ts: string } },
+    opts?: { replyIn?: { channel: string; ts: string }; note?: string },
   ): 'started' | 'unknown' | 'running';
   /** A job's `agyPermissions`, for a thread reply that continues its agy session. */
   agyPermissions?(project: string, id: string): AgyPermissions | undefined;
@@ -394,7 +394,7 @@ export class Scheduler implements JobControl {
     id: string,
     by: string,
     thread?: { channel: string; ts: string },
-    opts: { replyIn?: { channel: string; ts: string } } = {},
+    opts: { replyIn?: { channel: string; ts: string }; note?: string } = {},
   ): 'started' | 'unknown' | 'running' {
     const key = jobKey(project, id);
     const entry = this.entries.get(key);
@@ -420,7 +420,7 @@ export class Scheduler implements JobControl {
     }
     if (!entry) return 'unknown';
     if (this.running.has(key)) return 'running';
-    this.launch(entry.scheduled, { kind: 'manual', by, thread, replyIn: opts.replyIn });
+    this.launch(entry.scheduled, { kind: 'manual', by, note: opts.note, thread, replyIn: opts.replyIn });
     return 'started';
   }
 

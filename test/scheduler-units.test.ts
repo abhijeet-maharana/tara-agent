@@ -21,6 +21,12 @@ describe('buildJobPrompt', () => {
     expect(jobSchema.safeParse({ ...base, skills: ['s'] }).success).toBe(true);
   });
 
+  it("adds what the person asked after the job's instructions", () => {
+    expect(buildJobPrompt(job(), undefined, undefined, undefined, 'Order 123: wrong item')).toContain(
+      'with the rest of that skill.\n\nThe person who started this run asked:\n\nOrder 123: wrong item',
+    );
+  });
+
   it('tells a job with steps that they are done', () => {
     expect(buildJobPrompt(job({ steps: [{ name: 'A' }] }))).toContain(
       'Its "### Step" parts were done by the sessions before you (their output is above): do the rest.',

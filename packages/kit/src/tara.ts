@@ -116,9 +116,10 @@ export function taraClient(o: TaraClientOptions) {
      * Starts one of the project's jobs now (`POST /jobs/<project>/<id>/run`), as Run now does. `by` names
      * the caller in the logs. `running`: a run of it is already going (nothing new started).
      */
-    async runJob(id: string, by = 'service'): Promise<'started' | 'running'> {
+    async runJob(id: string, by = 'service', note?: string): Promise<'started' | 'running'> {
       const path = `/jobs/${encodeURIComponent(o.project)}/${encodeURIComponent(id)}/run`;
-      return (await call<{ result: 'started' | 'running' }>(path, { method: 'POST', body: JSON.stringify({ by }) })).result;
+      return (await call<{ result: 'started' | 'running' }>(path, { method: 'POST', body: JSON.stringify({ by, note }) }))
+        .result;
     },
     /** The project's jobs, as the Jobs page shows them. */
     async jobs(): Promise<TaraJob[]> {

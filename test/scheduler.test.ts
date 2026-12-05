@@ -1183,6 +1183,19 @@ describe('HTTP API', () => {
     await close();
   });
 
+  it("gives an API run's note to the run", async () => {
+    const { call, close, scheduler, calls } = await api();
+    await call('/jobs/shop/sla/run', {
+      method: 'POST',
+      body: JSON.stringify({ by: 'Ravi', note: 'Order 123: wrong item' }),
+    });
+    await scheduler.idle();
+    expect((calls[0] as RunOptions).prompt).toContain(
+      'The person who started this run asked:\n\nOrder 123: wrong item',
+    );
+    await close();
+  });
+
   it('labels API runs with the caller', async () => {
     const { call, close, scheduler, chat } = await api();
     await call('/jobs/shop/sla/run', { method: 'POST', body: '{"by":"job-board"}' });

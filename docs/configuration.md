@@ -470,7 +470,7 @@ For scripts and dashboards on the same host (`127.0.0.1:4100` by default).
 | `GET /vmhost/metrics?hours=1` | Its reports over the last hours (up to 366 days) |
 | `GET /host/metrics?hours=1` | This machine's own samples (every 5 min: `load`, `memUsed`, `diskUsed`, `swapUsed` incl. zram), kept `retentionDays`, e.g. for capacity reports |
 | `GET /jobs?project=<name>` | Jobs with next run, last status and error; `&upcoming=7` adds start times for the next 7 days. `running` is also true while a job only waits (for a slot, a lock or its thread; `waitingFor` says which) |
-| `POST /jobs/<project>/<id>/run` `{"by": "who"}` | Run a job now |
+| `POST /jobs/<project>/<id>/run` `{"by": "who", "note"?: "what they asked"}` | Run a job now; `note` (up to 4000 characters) is given to the run after the job's instructions, e.g. the details a form collected |
 | `POST /jobs/<project>/<id>/pause` | Set `"enabled": false` in `jobs.json` and reload |
 | `POST /jobs/<project>/<id>/resume` | Remove the `enabled` key and reload |
 | `POST /jobs/<project>/<id>/duration` `{"minutes": 20}` | Set `durationMinutes` |

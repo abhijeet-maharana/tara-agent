@@ -275,11 +275,14 @@ export function buildJobPrompt(
   items?: Item[],
   /** The `## Step Output` section from the job's steps. */
   stepOutput?: string,
+  /** What the person who started the run asked for (`POST /jobs/<p>/<id>/run` `note`). */
+  note?: string,
 ): string {
   const parts: string[] = [];
   if (items?.length) parts.push(approvedItemsBlock(items));
   if (stepOutput) parts.push(stepOutput);
   parts.push(jobInstructions(job));
+  if (note) parts.push(`The person who started this run asked:\n\n${note}`);
   if (job.skills.length > 1) {
     parts.push(
       `Skills for this job: ${job.skills.map((s) => `\`${s}\``).join(', ')}. ` +

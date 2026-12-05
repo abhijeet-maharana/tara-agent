@@ -10,7 +10,7 @@ const MAX_UPCOMING = 60;
 
 /**
  *   GET  /jobs?project=<name>[&upcoming=<days>]   with `upcoming`, each job's start times over the next days
- *   POST /jobs/<project>/<id>/run      {"by": "who asked"}
+ *   POST /jobs/<project>/<id>/run      {"by": "who asked", "note"?: "what they asked for"}
  *   POST /jobs/<project>/<id>/pause    flips `enabled` off in the repo's .tara/jobs.json → {ok, enabled}
  *   POST /jobs/<project>/<id>/resume   flips it back on, effective at once
  *   POST /jobs/<project>/<id>/duration {"minutes": 20} sets `durationMinutes` in the jobs file
@@ -68,8 +68,10 @@ export function jobRoutes(c: ServerContext): Route<unknown>[] {
     }),
     route('POST /jobs/:project/:id/run', async ({ req, params }) => {
       const project = c.knownProject(params.project ?? '');
-      const by = str((await readJson(req)).by)?.slice(0, 60) ?? 'api';
-      const result = scheduler.trigger(project, params.id ?? '', by);
+      const body = await readJson(req);
+      const by = str(body.by)?.slice(0, 60) ?? 'api';
+      const note = str(body.note)?.slice(0, 4000);
+      const result = scheduler.trigger(project, params.id ?? '', by, undefined, { note });
       if (result === 'unknown') throw unknownJob(project, params.id ?? '');
       return { result };
     }),

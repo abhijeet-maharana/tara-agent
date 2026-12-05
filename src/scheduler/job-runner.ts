@@ -55,6 +55,8 @@ export type JobTrigger =
   | {
       kind: 'manual';
       by: string;
+      /** What they asked for, given to the run with the job's instructions. */
+      note?: string;
       thread?: { channel: string; ts: string };
       replyIn?: { channel: string; ts: string };
     }
@@ -696,6 +698,7 @@ export async function runJob(
                     folders,
                     trigger.kind === 'queue' ? trigger.items : undefined,
                     [gateText, stepsDone?.section].filter(Boolean).join('\n\n') || undefined,
+                    trigger.kind === 'manual' ? trigger.note : undefined,
                   ),
                 ),
         timeoutMs: mainTimeoutMs(),
