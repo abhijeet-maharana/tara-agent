@@ -63,10 +63,6 @@ export interface InboxMessage {
   ts: string;
   user: string;
   text: string;
-  summary?: string;
-  mention?: string;
-  /** How many files came with it (they can't be fetched again after a restart). */
-  files: number;
   receivedAt: number;
   /** When its turn started; unset: it was still waiting. */
   startedAt?: number;
@@ -99,14 +95,13 @@ export interface SessionOverview extends SessionRow {
 
 export type HealthStatus = 'ok' | 'warn' | 'bad';
 
-/** A health check's confirmed state: since when, and whether its problem was sent to Slack. */
+/** A health check's confirmed state, and since when. */
 export interface HealthState {
   status: HealthStatus;
   since: number;
   detail?: string;
   /** The check's name and group as last shown ("WhatsApp (Services)"), for a message after it is gone. */
   label?: string;
-  alerted: boolean;
 }
 
 export interface HealthEvent {
@@ -526,6 +521,16 @@ const MIGRATIONS = [
      created_at INTEGER NOT NULL
    );
    CREATE TABLE push_sent (key TEXT PRIMARY KEY, at INTEGER NOT NULL);`,
+  // Slack is gone: its copies of dashboard messages, its threads that stood for dashboard ones, the
+  // health alert day threads, a Slack card's detail reply, and the chat inbox's Slack-only fields.
+  `DROP TABLE web_mirrors;
+   DROP TABLE thread_aliases;
+   DROP TABLE day_threads;
+   ALTER TABLE items DROP COLUMN detail_ts;
+   ALTER TABLE inbox DROP COLUMN summary;
+   ALTER TABLE inbox DROP COLUMN mention;
+   ALTER TABLE inbox DROP COLUMN files;
+   ALTER TABLE health_state DROP COLUMN alerted;`,
 ];
 
 /** A browser that asked for Web Push notifications (its PushSubscription). */
@@ -682,10 +687,8 @@ export interface Item {
   jobId?: string;
   channel?: string;
   threadTs?: string;
-  /** The Slack card, for resume items. */
+  /** The card's message in its thread. */
   messageTs?: string;
-  /** A draft card's full text, the first reply in the thread of its own channel message. */
-  detailTs?: string;
   queue?: string;
   /** Window key in the queue's config, e.g. `EU`. */
   window?: string;
@@ -759,7 +762,6 @@ function toItem(r: Record<string, unknown>): Item {
     channel: opt(r.channel),
     threadTs: opt(r.thread_ts),
     messageTs: opt(r.message_ts),
-    detailTs: opt(r.detail_ts),
     queue: opt(r.queue),
     window: opt(r.window),
     runAfter: opt(r.run_after),
@@ -1033,11 +1035,8 @@ export class Store {
     // Catch-up only ever looks hours back, so no claim this old (even one left `running`) is needed.
     const claims = this.db.prepare('DELETE FROM job_claims WHERE slot < ?').run(before).changes;
     const sessions = this.db.prepare('DELETE FROM sessions WHERE updated_at < ?').run(before).changes;
-    this.db.prepare('DELETE FROM day_threads WHERE created_at < ?').run(before);
     // Dashboard threads go with their sessions' history (their files are swept by web/chat.ts).
     this.db.prepare('DELETE FROM web_messages WHERE updated_at < ?').run(before);
-    this.db.prepare('DELETE FROM web_mirrors WHERE created_at < ?').run(before);
-    this.db.prepare('DELETE FROM thread_aliases WHERE created_at < ?').run(before);
     this.db.prepare('DELETE FROM health_events WHERE at < ?').run(before);
     // Machine samples are small (one row per 5 min) and answer capacity questions over months, so
     // they are kept as long as runs. Log lines are only read for weeks; a month is plenty.
@@ -1407,14 +1406,13 @@ export class Store {
   /** Every health check's confirmed state, by key. */
   healthStates(): Map<string, HealthState> {
     const rows = this.db
-      .prepare('SELECT key, status, since, detail, label, alerted FROM health_state')
+      .prepare('SELECT key, status, since, detail, label FROM health_state')
       .all() as Array<{
       key: string;
       status: string;
       since: number;
       detail: string | null;
       label: string | null;
-      alerted: number;
     }>;
     return new Map(
       rows.map((r) => [
@@ -1424,7 +1422,6 @@ export class Store {
           since: r.since,
           detail: r.detail ?? undefined,
           label: r.label ?? undefined,
-          alerted: r.alerted === 1,
         },
       ]),
     );
@@ -1434,11 +1431,11 @@ export class Store {
   saveHealthState(key: string, state: HealthState, changed: boolean): void {
     this.db
       .prepare(
-        `INSERT INTO health_state (key, status, since, detail, label, alerted) VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO health_state (key, status, since, detail, label) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (key) DO UPDATE SET status = excluded.status, since = excluded.since,
-           detail = excluded.detail, label = excluded.label, alerted = excluded.alerted`,
+           detail = excluded.detail, label = excluded.label`,
       )
-      .run(key, state.status, state.since, state.detail ?? null, state.label ?? null, state.alerted ? 1 : 0);
+      .run(key, state.status, state.since, state.detail ?? null, state.label ?? null);
     if (changed)
       this.db
         .prepare('INSERT INTO health_events (key, status, detail, at) VALUES (?, ?, ?, ?)')
@@ -1493,7 +1490,7 @@ export class Store {
     };
     const cols = Object.keys(values);
     if (existing) {
-      // A refresh keeps where the card lives in Slack unless the new proposal names a thread itself.
+      // A refresh keeps the card's thread unless the new proposal names a thread itself.
       const set = (c: string) =>
         c === 'channel' || c === 'thread_ts' ? `${c} = COALESCE(?, ${c})` : `${c} = ?`;
       this.db
@@ -1558,7 +1555,7 @@ export class Store {
     return changed;
   }
 
-  /** The items posted in one Slack thread, oldest first (at most `limit`). */
+  /** The items posted in one thread, oldest first (at most `limit`). */
   itemsInThread(channel: string, threadTs: string, limit = 20): Item[] {
     return (
       this.db
@@ -1621,27 +1618,6 @@ export class Store {
     return (rows as Record<string, unknown>[]).map(toItem);
   }
 
-  /** A card posted as a reply in a thread it doesn't own (a run's, or a day's `Run <queue>` thread). */
-  setItemThread(id: string, channel: string, threadTs: string, messageTs: string): void {
-    this.db
-      .prepare('UPDATE items SET channel = ?, thread_ts = ?, message_ts = ? WHERE id = ?')
-      .run(channel, threadTs, messageTs, id);
-  }
-
-  /** The `Run <name>` thread opened under `key` (project, name and day), if any. */
-  dayThread(key: string): { channel: string; ts: string } | undefined {
-    const row = this.db.prepare('SELECT channel, ts FROM day_threads WHERE key = ?').get(key) as
-      | { channel: string; ts: string }
-      | undefined;
-    return row ? { channel: row.channel, ts: row.ts } : undefined;
-  }
-
-  saveDayThread(key: string, channel: string, ts: string): void {
-    this.db
-      .prepare('INSERT OR REPLACE INTO day_threads (key, channel, ts, created_at) VALUES (?, ?, ?, ?)')
-      .run(key, channel, ts, this.now());
-  }
-
   setItemMessage(id: string, messageTs: string): void {
     this.db.prepare('UPDATE items SET message_ts = ? WHERE id = ?').run(messageTs, id);
   }
@@ -1650,20 +1626,10 @@ export class Store {
   addInbox(m: Omit<InboxMessage, 'id' | 'receivedAt' | 'startedAt'>): number {
     const r = this.db
       .prepare(
-        `INSERT INTO inbox (channel, thread_ts, ts, user, text, summary, mention, files, received_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO inbox (channel, thread_ts, ts, user, text, received_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(
-        m.channel,
-        m.threadTs,
-        m.ts,
-        m.user,
-        m.text,
-        m.summary ?? null,
-        m.mention ?? null,
-        m.files,
-        this.now(),
-      );
+      .run(m.channel, m.threadTs, m.ts, m.user, m.text, this.now());
     return Number(r.lastInsertRowid);
   }
 
@@ -1687,28 +1653,9 @@ export class Store {
       ts: r.ts as string,
       user: r.user as string,
       text: r.text as string,
-      summary: opt(r.summary),
-      mention: opt(r.mention),
-      files: r.files as number,
       receivedAt: r.received_at as number,
       startedAt: opt(r.started_at),
     }));
-  }
-
-  /** A card's session choice: the advice it shows while it waits, the one used once decided. */
-  setItemSession(id: string, mode: SessionMode | undefined): void {
-    this.db.prepare('UPDATE items SET session_mode = ? WHERE id = ?').run(mode ?? null, id);
-  }
-
-  setItemDetail(id: string, detailTs: string): void {
-    this.db.prepare('UPDATE items SET detail_ts = ? WHERE id = ?').run(detailTs, id);
-  }
-
-  /** A card posted as its own Slack message: that message is also the thread its run replies in. */
-  setItemSlack(id: string, channel: string, messageTs: string): void {
-    this.db
-      .prepare('UPDATE items SET channel = ?, thread_ts = ?, message_ts = ? WHERE id = ?')
-      .run(channel, messageTs, messageTs, id);
   }
 
   /** New field values (and the checks for them) on a pending item. */
@@ -1720,8 +1667,8 @@ export class Store {
   }
 
   /**
-   * Records the decision once. Undefined when the item was already decided (double tap, two people,
-   * Slack and the dashboard at the same time).
+   * Records the decision once. Undefined when the item was already decided (a double tap, or two
+   * browsers at the same time).
    */
   decideItem(
     id: string,
@@ -2097,81 +2044,6 @@ export class Store {
     return row ? webMessageRow(row) : undefined;
   }
 
-  webMessageById(id: number): WebMessage | undefined {
-    const row = this.db.prepare('SELECT * FROM web_messages WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? webMessageRow(row) : undefined;
-  }
-
-  /** A dashboard thread's messages, oldest first: its root and every reply (`afterId`: only newer ones). */
-  webThread(
-    channel: string,
-    threadTs: string,
-    opts: { afterId?: number; limit?: number } = {},
-  ): WebMessage[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM web_messages WHERE channel = ? AND (thread_ts = ? OR ts = ?) AND id > ?
-         ORDER BY id LIMIT ?`,
-      )
-      .all(channel, threadTs, threadTs, opts.afterId ?? 0, opts.limit ?? 500) as Record<string, unknown>[];
-    return rows.map(webMessageRow);
-  }
-
-  /** A dashboard message's Slack copy (a card with buttons). */
-  webMirror(webTs: string): { channel: string; ts: string } | undefined {
-    const row = this.db
-      .prepare('SELECT slack_channel, slack_ts FROM web_mirrors WHERE web_ts = ?')
-      .get(webTs) as { slack_channel: string; slack_ts: string } | undefined;
-    return row && { channel: row.slack_channel, ts: row.slack_ts };
-  }
-
-  saveWebMirror(webTs: string, channel: string, ts: string): void {
-    this.db
-      .prepare(
-        `INSERT INTO web_mirrors (web_ts, slack_channel, slack_ts, created_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT (web_ts) DO UPDATE SET slack_channel = excluded.slack_channel, slack_ts = excluded.slack_ts`,
-      )
-      .run(webTs, channel, ts, this.now());
-  }
-
-  /** The dashboard thread a Slack thread stands for (a run's summary, a card's copy), if any. */
-  threadAlias(slackKey: string): string | undefined {
-    const row = this.db.prepare('SELECT web_key FROM thread_aliases WHERE slack_key = ?').get(slackKey) as
-      | { web_key: string }
-      | undefined;
-    return row?.web_key;
-  }
-
-  saveThreadAlias(slackKey: string, webKey: string): void {
-    this.db
-      .prepare(
-        `INSERT INTO thread_aliases (slack_key, web_key, created_at) VALUES (?, ?, ?)
-         ON CONFLICT (slack_key) DO UPDATE SET web_key = excluded.web_key`,
-      )
-      .run(slackKey, webKey, this.now());
-  }
-
-  /** Whether a Slack message (`<channel>:<ts>`) is a copy of a dashboard card. */
-  isMirror(slackKey: string): boolean {
-    const at = slackKey.indexOf(':');
-    return Boolean(
-      this.db
-        .prepare('SELECT 1 FROM web_mirrors WHERE slack_channel = ? AND slack_ts = ?')
-        .get(slackKey.slice(0, at), slackKey.slice(at + 1)),
-    );
-  }
-
-  /** The Slack threads that stand for a dashboard thread (its summaries), oldest first. */
-  aliasesOf(webKey: string): string[] {
-    return (
-      this.db
-        .prepare('SELECT slack_key FROM thread_aliases WHERE web_key = ? ORDER BY created_at')
-        .all(webKey) as { slack_key: string }[]
-    ).map((r) => r.slack_key);
-  }
-
   /** Writes one row and reads it back: undefined when the database takes writes, else what failed. */
   checkWrite(): string | undefined {
     try {
@@ -2199,6 +2071,40 @@ export class Store {
     } finally {
       copy.close();
     }
+  }
+
+  /** A card posted as a reply in a thread it doesn't own (a run's, or a day's `Run <queue>` thread). */
+  setItemThread(id: string, channel: string, threadTs: string, messageTs: string): void {
+    this.db
+      .prepare('UPDATE items SET channel = ?, thread_ts = ?, message_ts = ? WHERE id = ?')
+      .run(channel, threadTs, messageTs, id);
+  }
+
+  /** A card's session choice: the advice it shows while it waits, the one used once decided. */
+  setItemSession(id: string, mode: SessionMode | undefined): void {
+    this.db.prepare('UPDATE items SET session_mode = ? WHERE id = ?').run(mode ?? null, id);
+  }
+
+  /** A dashboard thread's messages, oldest first: its root and every reply (`afterId`: only newer ones). */
+  webThread(
+    channel: string,
+    threadTs: string,
+    opts: { afterId?: number; limit?: number } = {},
+  ): WebMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM web_messages WHERE channel = ? AND (thread_ts = ? OR ts = ?) AND id > ?
+         ORDER BY id LIMIT ?`,
+      )
+      .all(channel, threadTs, threadTs, opts.afterId ?? 0, opts.limit ?? 500) as Record<string, unknown>[];
+    return rows.map(webMessageRow);
+  }
+
+  webMessageById(id: number): WebMessage | undefined {
+    const row = this.db.prepare('SELECT * FROM web_messages WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? webMessageRow(row) : undefined;
   }
 
   savePushSubscription(sub: PushSubscriptionRow): void {

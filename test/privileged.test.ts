@@ -40,11 +40,9 @@ function project(): Project {
     dir: mkdtempSync(path.join(tmpdir(), 'tara-priv-proj-')),
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'bypassPermissions',
       chatModel: 'sonnet',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'trouble',
     },
@@ -181,7 +179,7 @@ describe('request_privileged', () => {
     expect(store.getItem('id1')).toMatchObject({ status: 'pending', title: 'Root: Restart the shop server' });
     expect(chat.blockPosts[0]?.text).toBe('Approval needed: Root: Restart the shop server');
 
-    await approvals.decide('id1', { option: 'Run it', by: 'U1', via: 'dashboard' });
+    await approvals.decide('id1', { option: 'Run it', by: 'U1' });
     expect(store.getItem('id1')).toMatchObject({ status: 'done', result: expect.stringContaining('exit 0') });
     expect(chats[0]?.text).toContain('USER DECISION on "Root: Restart the shop server": Run it');
     expect(chats[0]?.text).toContain('Ran `/bin/echo restarted` as root: exit 0.');
@@ -194,7 +192,7 @@ describe('request_privileged', () => {
       reason: 'try it',
     });
     expect(store.getItem('id1')).toMatchObject({ jobId: 'nightly', status: 'pending' });
-    await approvals.decide('id1', { option: 'Run it', by: 'U1', via: 'slack' });
+    await approvals.decide('id1', { option: 'Run it', by: 'U1' });
     expect(store.getItem('id1')?.status).toBe('failed');
     expect(jobs[0]?.jobId).toBe('nightly');
     expect(jobs[0]?.text).toContain('FAILED as root (exit 3)');
@@ -204,7 +202,7 @@ describe('request_privileged', () => {
     const { bridge, store, approvals, chats, token } = await setup();
     const t = token();
     await bridge.requestPrivileged(t, { action: 'restart-shop', reason: 'r' });
-    await approvals.decide('id1', { option: 'Reject', by: 'U1', via: 'slack' });
+    await approvals.decide('id1', { option: 'Reject', by: 'U1' });
     expect(store.getItem('id1')).toMatchObject({ status: 'rejected', result: undefined });
     expect(chats[0]?.text).not.toContain('as root');
 
@@ -219,7 +217,7 @@ describe('request_privileged', () => {
     });
     expect(manual).toEqual({ id: 'id2', options: ['I ran it, continue', 'Reject'] });
     expect(store.getItem('id2')?.body).toContain('```\nsudo apt install ffmpeg\n```');
-    await approvals.decide('id2', { option: 'I ran it, continue', by: 'U1', via: 'slack' });
+    await approvals.decide('id2', { option: 'I ran it, continue', by: 'U1' });
     expect(store.getItem('id2')?.status).toBe('done');
     expect(chats[1]?.text).toContain('I ran it, continue');
   });
@@ -230,7 +228,6 @@ describe('request_privileged', () => {
     await approvals.decide('id1', {
       option: 'Run it',
       by: 'U1',
-      via: 'dashboard',
       fields: { action: 'broken' },
     });
     expect(store.getItem('id1')?.status).toBe('done');

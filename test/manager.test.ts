@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -19,11 +19,9 @@ function project(overrides: Partial<ProjectConfig> = {}): Project {
     dir: '/repo',
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'default',
       chatModel: 'sonnet',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'trouble',
       ...overrides,
@@ -82,7 +80,7 @@ function setup(
 }
 
 const msg = (text: string, o: Partial<IncomingMessage> = {}): IncomingMessage => ({
-  channel: 'C1',
+  channel: 'web-shop',
   threadTs: '100.1',
   ts: '100.1',
   user: 'U1',
@@ -108,7 +106,7 @@ describe('SessionManager', () => {
       ['200.1', 'gone'],
     ] as const) {
       store.saveSession({
-        threadKey: `C1:${ts}`,
+        threadKey: `web-shop:${ts}`,
         project: 'shop',
         sessionId: `conv-${ts}`,
         model: 'gemini-x',
@@ -119,7 +117,7 @@ describe('SessionManager', () => {
         kind: 'job',
         project: 'shop',
         jobId,
-        threadKey: `C1:${ts}`,
+        threadKey: `web-shop:${ts}`,
         startedAt: now,
         endedAt: now,
         status: 'error',
@@ -150,9 +148,9 @@ describe('SessionManager', () => {
     await manager.handle(msg('hello'));
     await manager.handle(msg('and then?', { ts: '100.2' }));
     expect(calls[0]?.prompt).toMatch(
-      /^## Project memory\n[\s\S]*- Prices change only on Mondays\n\n<@U1>: hello/,
+      /^## Project memory\n[\s\S]*- Prices change only on Mondays\n\n## Message\n\nhello/,
     );
-    expect(calls[1]?.prompt).toBe('<@U1>: and then?');
+    expect(calls[1]?.prompt).toBe('## Message\n\nand then?');
   });
 
   it('starts a session, then resumes it on a thread reply', async () => {
@@ -165,41 +163,20 @@ describe('SessionManager', () => {
     expect(calls[1]?.args).toEqual(expect.arrayContaining(['--resume', 'sid-1']));
     // The first message of a session names its scratch folder; replies don't repeat it.
     expect(calls[0]?.prompt).toMatch(
-      /^<@U1>: hello\n\nYour folders:\n- Scratch folder \(`\$TARA_SCRATCH`\): \/tmp\/scratch\/shop\/chat-sid-1\./,
+      /^## Message\n\nhello\n\nYour folders:\n- Scratch folder \(`\$TARA_SCRATCH`\): \/tmp\/scratch\/shop\/chat-sid-1\./,
     );
-    expect(calls[1]?.prompt).toBe('<@U1>: and then?');
+    expect(calls[1]?.prompt).toBe('## Message\n\nand then?');
     expect(calls[0]?.cwd).toBe('/repo');
     expect(calls[0]?.systemPrompt).toContain('Project rules.');
     expect(calls[0]?.systemPrompt).toContain('Your name is tara.');
     expect(calls[0]?.env).toEqual({
       PATH: '/bin',
       TARA_SCRATCH: '/tmp/scratch/shop/chat-sid-1',
-      TARA_THREAD: expect.stringMatching(/^C\w*:.+/),
+      TARA_THREAD: expect.stringMatching(/^web-shop:.+/),
     });
 
-    expect(chat.texts()).toContain('*Answer*');
-    expect(chat.updates.at(-1)?.text).toMatch(/^✅ Done · 3s · 1 step · claude-sonnet-5-5$/);
-    expect(chat.reactions).toEqual(
-      expect.arrayContaining(['+eyes@100.1', '-eyes@100.1', '+white_check_mark@100.1']),
-    );
-  });
-
-  it('saves posted files to the scratch folder and names them in the prompt', async () => {
-    const { calls, manager } = setup();
-    await manager.handle(
-      msg('', {
-        ts: '100.3',
-        attachments: [
-          { name: 'label photo.jpg', fetch: async () => Buffer.from('jpg') },
-          { name: 'gone.png', fetch: async () => Promise.reject(new Error('HTTP 404')) },
-        ],
-      }),
-    );
-    const saved = '/tmp/scratch/shop/chat-sid-1/slack/100.3-1-label_photo.jpg';
-    expect(calls[0]?.prompt).toMatch(
-      /^<@U1>: \n\nAttached files \(read them with the Read tool\):\n- \/tmp\/scratch\/shop\/chat-sid-1\/slack\/100\.3-1-label_photo\.jpg\n- gone\.png \(could not be downloaded\)\n\nYour folders:/,
-    );
-    expect(readFileSync(saved, 'utf8')).toBe('jpg');
+    expect(chat.stream.text()).toContain('**Answer**');
+    expect(chat.stream.titles().at(-1)).toMatch(/^✅ Done · 3s · 1 step · claude-sonnet-5-5$/);
   });
 
   it('runs every turn at the host effort level when one is set', async () => {
@@ -225,7 +202,7 @@ describe('SessionManager', () => {
       kind: 'job',
       project: 'shop',
       jobId: 'gst',
-      threadKey: 'C1:100.1',
+      threadKey: 'web-shop:100.1',
       startedAt: now,
       endedAt: now,
       status: 'ok',
@@ -243,26 +220,17 @@ describe('SessionManager', () => {
     expect(calls[1]?.args).toEqual(expect.arrayContaining(['--session-id', 'sid-2']));
   });
 
-  it('ignores other channels and users outside allowedUsers', async () => {
-    const { calls, manager } = setup({ project: project({ allowedUsers: ['U9'] }) });
+  it("ignores a channel that is no project's dashboard channel", async () => {
+    const { calls, manager } = setup();
+    await manager.handle(msg('hi', { channel: 'web-other' }));
     await manager.handle(msg('hi', { channel: 'C2' }));
-    await manager.handle(msg('hi'));
     expect(calls).toHaveLength(0);
   });
 
   it('sends "!" messages to Claude like any other message', async () => {
     const { calls, manager } = setup();
     await manager.handle(msg('!status'));
-    expect(calls[0]?.prompt).toMatch(/^<@U1>: !status/);
-  });
-
-  it('mentions the person after answering a note from the Approvals page, and only then', async () => {
-    const { chat, manager } = setup();
-    // Posted with the user token's account (U1), sent from the page by the owner (UOWNER).
-    await manager.handle(msg('what does the job ask?', { ts: '100.2', mentionWhenDone: 'UOWNER' }));
-    expect(chat.texts().at(-1)).toBe('<@UOWNER> ↑ answered your note from the Approvals page.');
-    await manager.handle(msg('thanks', { ts: '100.3' }));
-    expect(chat.texts().filter((t) => t.startsWith('<@'))).toHaveLength(1);
+    expect(calls[0]?.prompt).toMatch(/^## Message\n\n!status/);
   });
 
   it('keeps a message in the store until its turn ends, marked once the turn starts', async () => {
@@ -273,14 +241,12 @@ describe('SessionManager', () => {
       original(id);
       seen = store.inbox();
     };
-    await manager.handle(msg('hello', { mentionWhenDone: 'UOWNER' }));
+    await manager.handle(msg('hello'));
     expect(seen).toEqual([
       expect.objectContaining({
-        channel: 'C1',
+        channel: 'web-shop',
         threadTs: '100.1',
         text: 'hello',
-        mention: 'UOWNER',
-        files: 0,
       }),
     ]);
     expect(seen[0]?.startedAt).toBeDefined();
@@ -289,14 +255,13 @@ describe('SessionManager', () => {
 
   it('after a crash, answers what was waiting and says what was interrupted or is too old', async () => {
     const { chat, store, calls, manager } = setup();
-    const add = (text: string, ts: string, extra: { files?: number } = {}) =>
-      store.addInbox({ channel: 'C1', threadTs: ts, ts, user: 'U1', text, files: extra.files ?? 0 });
+    const add = (text: string, ts: string) =>
+      store.addInbox({ channel: 'web-shop', threadTs: ts, ts, user: 'U1', text });
     add('plan next week', '300.1');
     store.startInbox(add('send the report\nwith details', '301.1'));
-    add('here is the photo', '302.1', { files: 1 });
     await manager.recover();
     // The waiting one ran, once.
-    expect(calls.map((c) => c.prompt)).toEqual([expect.stringContaining('<@U1>: plan next week')]);
+    expect(calls.map((c) => c.prompt)).toEqual([expect.stringContaining('## Message\n\nplan next week')]);
     expect(chat.posts).toContainEqual(
       expect.objectContaining({
         thread: '300.1',
@@ -310,12 +275,6 @@ describe('SessionManager', () => {
         text: expect.stringContaining('restarted while I was working on “send the report”'),
       }),
     );
-    expect(chat.posts).toContainEqual(
-      expect.objectContaining({
-        thread: '302.1',
-        text: expect.stringContaining('was lost in a restart with its files'),
-      }),
-    );
     expect(store.inbox()).toEqual([]);
     // Nothing left: a second start does nothing.
     await manager.recover();
@@ -325,7 +284,7 @@ describe('SessionManager', () => {
   it('explains permission denials', async () => {
     const { chat, manager } = setup({ outcomes: [ok({ permissionDenials: ['Bash', 'WebFetch'] })] });
     await manager.handle(msg('run tests'));
-    expect(chat.texts().at(-1)).toMatch(/Blocked by permission mode `default`: Bash, WebFetch/);
+    expect(chat.stream.text()).toMatch(/Blocked by permission mode `default`: Bash, WebFetch/);
   });
 
   it('posts no allowedTools advice in bypassPermissions, where only hooks refuse tools', async () => {
@@ -334,7 +293,7 @@ describe('SessionManager', () => {
       outcomes: [ok({ permissionDenials: ['mcp__chrome__navigate_page'] })],
     });
     await manager.handle(msg('open the site'));
-    expect(chat.texts().join('\n')).not.toMatch(/Blocked by permission mode/);
+    expect(chat.stream.text()).not.toMatch(/Blocked by permission mode/);
   });
 
   it('reports limits and failures without posting an answer', async () => {
@@ -346,10 +305,10 @@ describe('SessionManager', () => {
     });
     await manager.handle(msg('one'));
     await manager.handle(msg('two', { ts: '100.3' }));
-    const finals = chat.updates.map((u) => u.text).filter((t) => !t.startsWith('⏳'));
+    const finals = chat.stream.titles().filter((t) => !t.startsWith('⏳'));
     expect(finals[0]).toMatch(/usage limit/);
     expect(finals[1]).toBe('❌ Failed: boom');
-    expect(chat.texts()).not.toContain('*Answer*');
+    expect(chat.stream.text()).not.toContain('**Answer**');
   });
 
   describe('selfImprove', () => {
@@ -379,7 +338,7 @@ describe('SessionManager', () => {
         title: 'Learning from This conversation',
         thread: turn.label?.thread,
       });
-      expect(next.prompt).toBe('<@U1>: next');
+      expect(next.prompt).toBe('## Message\n\nnext');
       expect(chat.texts()).toContain(
         '🔧 This conversation learned from this run (it ended with an error: boom):\n.claude/skills/x/SKILL.md: new login step',
       );
@@ -459,14 +418,14 @@ describe('SessionManager', () => {
     });
     await manager.handle(msg('one'));
     await manager.handle(msg('two', { ts: '100.2' }));
-    expect(store.getSession('C1:100.1')).toBeUndefined();
+    expect(store.getSession('web-shop:100.1')).toBeUndefined();
   });
 
   it('reports a setup error for api billing without a key', async () => {
     const { chat, calls, manager } = setup({ project: project({ billing: 'api' }), env: { PATH: '/bin' } });
     await manager.handle(msg('hi'));
     expect(calls).toHaveLength(0);
-    expect(chat.updates.at(-1)?.text).toMatch(/ANTHROPIC_API_KEY/);
+    expect(chat.stream.titles().at(-1)).toMatch(/ANTHROPIC_API_KEY/);
   });
 
   /** A manager whose turns run until stopped. */
@@ -500,7 +459,7 @@ describe('SessionManager', () => {
       await new Promise((r) => setTimeout(r, 10));
       await manager.handle(msg(word, { ts: '100.2' }));
       await turn;
-      expect(chat.updates.at(-1)?.text).toBe('⏹ Stopped after 1s.');
+      expect(chat.stream.titles().at(-1)).toBe('⏹ Stopped after 1s.');
       expect(calls).toHaveLength(1);
     },
   );
@@ -509,7 +468,7 @@ describe('SessionManager', () => {
     const { calls, manager } = setup();
     expect(isStopRequest('stop the meesho ads')).toBe(false);
     await manager.handle(msg('stop the meesho ads'));
-    expect(calls[0]?.prompt).toMatch(/^<@U1>: stop the meesho ads/);
+    expect(calls[0]?.prompt).toMatch(/^## Message\n\nstop the meesho ads/);
   });
 
   it('says so when "stop" finds nothing running', async () => {
@@ -532,7 +491,7 @@ describe('SessionManager', () => {
     await first;
     await new Promise((r) => setTimeout(r, 10));
     expect(calls).toHaveLength(2);
-    expect(calls[1]?.prompt).toMatch(/^<@U1>: also include X/);
+    expect(calls[1]?.prompt).toMatch(/^## Message\n\nalso include X/);
     await manager.handle(msg('stop', { ts: '100.4' }));
     await second;
   });
@@ -553,7 +512,7 @@ describe('SessionManager', () => {
         return ok();
       },
     });
-    const job = await threads.enter('C1:100.1');
+    const job = await threads.enter('web-shop:100.1');
     const reply = manager.handle(msg('also include X', { ts: '100.2' }));
     await new Promise((r) => setTimeout(r, 10));
     expect(calls).toHaveLength(0);
@@ -566,10 +525,9 @@ describe('SessionManager', () => {
   });
 });
 
-describe('"Run <id>" triggers', () => {
-  function withSlot(pending: boolean) {
+describe('"Run <id>"', () => {
+  it('starts the job when a person types it, in a conversation of its own', async () => {
     const started: unknown[][] = [];
-    let slot = pending;
     const jobs: JobControl = {
       list: () => [
         {
@@ -584,64 +542,14 @@ describe('"Run <id>" triggers', () => {
       ],
       trigger: (...args) => {
         started.push(args);
-        if (args[2] !== 'schedule') return 'started';
-        // Like the scheduler: a scheduled start takes the waiting slot once.
-        const had = slot;
-        slot = false;
-        return had ? 'started' : 'unknown';
-      },
-    };
-    return { started, ...setup({ project: project({ allowedUsers: ['U1'] }), jobs }) };
-  }
-
-  it('runs the waiting slot when the scheduler posted it, as the bot or as a person', async () => {
-    const bot = withSlot(true);
-    await bot.manager.handle(msg('Run find-jobs', { user: 'UBOT', fromSelf: true }));
-    expect(bot.started).toEqual([['shop', 'find-jobs', 'schedule', { channel: 'C1', ts: '100.1' }]]);
-
-    const person = withSlot(true);
-    await person.manager.handle(msg('Run find-jobs', { user: 'U1' }));
-    expect(person.started).toEqual([['shop', 'find-jobs', 'schedule', { channel: 'C1', ts: '100.1' }]]);
-    expect(person.calls).toHaveLength(0);
-  });
-
-  it("ignores the bot's own Run message for a paused job (it opened a thread for a run already going)", async () => {
-    const started: unknown[] = [];
-    const jobs: JobControl = {
-      list: () => [
-        {
-          id: 'find-jobs',
-          name: 'Find jobs',
-          enabled: false,
-          running: false,
-          tz: 'UTC',
-          skills: [],
-          model: 'opus',
-        },
-      ],
-      trigger: (...args) => {
-        started.push(args);
         return 'started';
       },
     };
     const { chat, calls, manager } = setup({ jobs });
-    await manager.handle(msg('Run find-jobs', { user: 'UBOT', fromSelf: true }));
-    expect(started).toHaveLength(0);
-    expect(chat.texts()).toHaveLength(0);
-    expect(calls).toHaveLength(0);
-  });
-
-  it('is a normal run request when a person types it and no slot is waiting', async () => {
-    const { started, calls, manager } = withSlot(false);
     await manager.handle(msg('Run find-jobs', { user: 'U1' }));
-    expect(started.at(-1)).toEqual(['shop', 'find-jobs', 'U1', { channel: 'C1', ts: '100.1' }, undefined]);
+    expect(started).toEqual([['shop', 'find-jobs', 'U1', { channel: 'web-shop', ts: '100.1' }]]);
     expect(calls).toHaveLength(0);
-
-    // The bot's own message with no slot waiting (a redelivery) starts nothing.
-    const again = withSlot(false);
-    await again.manager.handle(msg('Run find-jobs', { user: 'UBOT', fromSelf: true }));
-    expect(again.started).toHaveLength(1);
-    expect(again.started[0]?.[2]).toBe('schedule');
+    expect(chat.texts()).toEqual([]);
   });
 });
 

@@ -13,14 +13,11 @@ const makeProject = (): Project => ({
   dir: mkdtempSync(path.join(tmpdir(), 'tara-choice-')),
   config: {
     name: 'shop',
-    slackChannel: 'C1',
     permissionMode: 'bypassPermissions',
     chatModel: 'opus',
     allowedTools: [],
-    allowedUsers: [],
     billing: 'subscription',
     selfImprove: 'off',
-    owner: 'U1',
   },
 });
 
@@ -188,13 +185,13 @@ describe('cards show the advice, refresh it after each run, and use it (or the o
     const { approvals, store, ask, run, resumed, fresh } = setup();
     run(20_000);
     const a = await ask();
-    await approvals.decide(a.id, { option: 'Approve', by: 'U1', via: 'slack' });
+    await approvals.decide(a.id, { option: 'Approve', by: 'U1' });
     await approvals.settled();
     expect(resumed).toHaveLength(1);
     expect(fresh).toHaveLength(0);
 
     const b = await ask();
-    await approvals.decide(b.id, { option: 'Approve', by: 'U1', via: 'slack', session: 'new' });
+    await approvals.decide(b.id, { option: 'Approve', by: 'U1', session: 'new' });
     await approvals.settled();
     expect(fresh).toHaveLength(1);
     expect(store.getItem(b.id)?.session).toBe('new');
@@ -205,7 +202,7 @@ describe('cards show the advice, refresh it after each run, and use it (or the o
     run(20_000);
     const { id } = await ask();
     tick(IDLE_LONG_MS + 1); // the session went cold since the card was shown
-    await approvals.decide(id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(id, { option: 'Approve', by: 'U1' });
     await approvals.settled();
     expect(store.getItem(id)?.session).toBe('continue');
     expect(resumed).toHaveLength(1);
@@ -231,7 +228,7 @@ describe('cards show the advice, refresh it after each run, and use it (or the o
       { project, channel: 'C1', threadTs: '90.1', jobId: 'ads' },
       { title: 'Enter the OTP', details: 'Sent to your phone' },
     );
-    await approvals.decide(id, { option: 'Approve', by: 'U1', via: 'slack', session: 'new' });
+    await approvals.decide(id, { option: 'Approve', by: 'U1', session: 'new' });
     await approvals.settled();
     expect(store.getItem(id)?.session).toBe('continue');
     expect(resumed).toHaveLength(1);

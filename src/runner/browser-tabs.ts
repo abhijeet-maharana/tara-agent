@@ -96,7 +96,7 @@ interface Conversation {
  * When each conversation still going began, for the sweeper. A chat is many runs (one per turn, each
  * a new CLI process) that come back to the tabs of earlier turns, so "the oldest run still going" is
  * not enough: a tab turn 1 opened would be closed while turn 3 uses it, or between turns. Here the
- * turns of one Slack thread are one conversation, going while a turn runs and for `idleMs` after the
+ * turns of one thread are one conversation, going while a turn runs and for `idleMs` after the
  * last one ended; a run without a thread (a job) is a conversation of its own.
  */
 export class Conversations {

@@ -173,11 +173,9 @@ describe('app routes', () => {
     dir: '/srv/shop',
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'default',
       chatModel: 'opus',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'trouble',
       title: 'Shop',
@@ -262,6 +260,7 @@ describe('app routes', () => {
           threadTs: '1.000001',
           ts: '1.000001',
           kind: 'text',
+          user: 'dashboard',
           text,
         });
         return { channel: 'web-shop', ts: '1.000001' };

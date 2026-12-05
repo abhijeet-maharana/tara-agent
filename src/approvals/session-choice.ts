@@ -1,7 +1,7 @@
 import type { Item, SessionMode, SessionRow, ThreadState } from '../store/store.js';
 
 /**
- * Where a decision on a card is acted on, and why: the advice the card shows (Approvals page and Slack
+ * Where a decision on a card is acted on, and why: the advice the card shows (Approvals page and thread
  * alike), which a person can override.
  *   new       a fresh session acts on it in a new `Run` thread, from the card's handoff notes and the
  *             project memory

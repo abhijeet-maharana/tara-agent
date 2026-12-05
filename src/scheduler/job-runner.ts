@@ -10,13 +10,11 @@ import { jobDataDir, sessionScratch } from '../runner/workspace.js';
 import { type LearnRequest, learnFromRun, learnReasons, runUse, typicalRun } from '../sessions/learn.js';
 import { type ChatPort, type Logger, threadKey } from '../sessions/manager.js';
 import type { ThreadHold, Threads } from '../sessions/threads.js';
-import { formatDuration, postMarkdown } from '../slack/format.js';
-import { type Incidents, incidentOf } from '../slack/incidents.js';
-import { StreamReply } from '../slack/reply.js';
 import type { Item, RunRecord, Store } from '../store/store.js';
 import { type Locks, type Semaphore, Throttle } from '../util/concurrency.js';
-import { deliveryOf, isWebChannel, streamFor, webChannel, webOf } from '../web/chat.js';
-import { postSummary, slackSummaryOf } from '../web/summary.js';
+import { webChannel } from '../web/chat.js';
+import { formatDuration } from '../web/format.js';
+import { StreamReply } from '../web/reply.js';
 import {
   type GateRunner,
   gateRecord,
@@ -37,32 +35,23 @@ import {
   identityPrompt,
   JOB_SYSTEM_PROMPT,
 } from './prompt.js';
-import { openRunThread } from './slack-trigger.js';
+import { openRunThread } from './run-trigger.js';
 import { expandMcpServers, fallbackNote, harnessUnavailable, runSteps, type StepsResult } from './steps.js';
 
 export type JobTrigger =
-  /**
-   * `thread`: the trigger message in Slack. Posted by the bot, it becomes the run's status line;
-   * posted as a person (`byPerson`, which the bot can't edit), the status is its first reply.
-   */
-  | { kind: 'schedule'; thread?: { channel: string; ts: string }; byPerson?: boolean }
-  | { kind: 'catch-up'; thread?: { channel: string; ts: string }; byPerson?: boolean }
-  /**
-   * `thread`: the chat message that asked for the run; the run then happens in its thread. `replyIn`:
-   * a Slack thread it was asked for in ("run <skill>" as a reply): a dashboard run's result summary
-   * goes there, as a reply, instead of a new channel message.
-   */
+  | { kind: 'schedule' }
+  | { kind: 'catch-up' }
+  /** `thread`: the chat message that asked for the run; the run then happens in its thread. */
   | {
       kind: 'manual';
       by: string;
       /** What they asked for, given to the run with the job's instructions. */
       note?: string;
       thread?: { channel: string; ts: string };
-      replyIn?: { channel: string; ts: string };
     }
   /**
    * A decision on the run's approval card: the same session continues in its thread. `channel`: the
-   * thread's channel (a dashboard thread's, or a Slack one; unset: the job's Slack channel).
+   * thread's channel (unset: the project's).
    */
   | { kind: 'resume'; by: string; channel?: string; threadTs: string; text: string; card?: DecidedCard }
   /**
@@ -78,19 +67,6 @@ export type JobTrigger =
     }
   /** Approved items from one of the project's queues, handed to this (executor) job. */
   | { kind: 'queue'; queue: string; items: Item[] };
-
-const REACTIONS: Record<JobStatus, string> = {
-  ok: 'white_check_mark',
-  silent: 'white_check_mark',
-  failed: 'x',
-  error: 'x',
-  timeout: 'hourglass',
-  limit: 'double_vertical_bar',
-  aborted: 'black_square_for_stop',
-  skipped: 'white_check_mark',
-  blocked: 'no_entry',
-  'over-budget': 'moneybag',
-};
 
 /**
  * How a run ended; stored on the slot claim and in the run log. Without a model session: `skipped` (the
@@ -117,20 +93,16 @@ export interface JobRunnerDeps {
   log: Logger;
   slots: Semaphore;
   locks: Locks;
-  /** One run per Slack thread, shared with chat turns. */
+  /** One run per thread, shared with chat turns. */
   threads: Threads;
   bridge?: Bridge;
   env?: NodeJS.ProcessEnv;
   newSessionId?: () => string;
   now?: () => number;
-  /** A thread's link: a Slack thread's once Slack is connected, a dashboard thread's page. */
+  /** A thread's page on the dashboard. */
   threadUrl?: (channel: string, ts: string) => string | undefined;
   /** What the run waits for before it starts; called with undefined once it has its slot and locks. */
   onWait?: (waitingFor: JobWait | undefined) => void;
-  /** Usage limits and lost logins: one Slack message per incident instead of one per failed run. */
-  incidents?: Incidents;
-  /** The Approvals page, linked from a summary whose run left cards there. */
-  approvalsUrl?: string;
   /** Usage limits, host-wide: a run that hits one holds scheduled runs on its CLI until it resets. */
   holds?: LimitHolds;
   /** Aborts while the run still waits for its locks or a slot (the job was paused): it then doesn't start. */
@@ -153,27 +125,12 @@ export interface JobRunnerDeps {
 /** What a run waits for: its thread (a chat turn working in it), a free job slot, or its locks. */
 export type JobWait = 'thread' | 'slot' | 'lock';
 
-const SLACK_USER = /^[UW][A-Z0-9]+$/;
-
 /** Adds token counts; unset when neither is known. */
 const sum = (a?: number, b?: number) => (a === undefined && !b ? a : (a ?? 0) + (b ?? 0));
-
-/**
- * Who a run's live thread is addressed to (Slack's streaming API needs a recipient). Every run streams
- * its steps into its thread: to whoever started or continued it in Slack, else the project owner.
- */
-export function streamRecipient(trigger: JobTrigger, owner: string | undefined): string | undefined {
-  const by =
-    trigger.kind === 'manual' || trigger.kind === 'resume' || trigger.kind === 'decision'
-      ? trigger.by
-      : undefined;
-  return by && SLACK_USER.test(by) ? by : owner;
-}
 
 function triggerLabel(trigger: JobTrigger): string {
   if (trigger.kind === 'catch-up') return ' (catch-up)';
   if (trigger.kind === 'manual') {
-    if (/^[UW][A-Z0-9]+$/.test(trigger.by)) return ` (run by <@${trigger.by}>)`;
     // Run now on the dashboard or the API: where, not a made-up person.
     return ['dashboard', 'api'].includes(trigger.by)
       ? ` (run from the ${trigger.by === 'api' ? 'API' : trigger.by})`
@@ -205,50 +162,27 @@ export async function runJob(
   const { project, job } = scheduled;
   const { chat, store, log } = deps;
   const now = deps.now ?? Date.now;
-  const slackChannel = job.channel ?? project.config.slackChannel;
   const title = `*${job.name}*${triggerLabel(trigger)}`;
-  // "run <skill>" as a reply in a Slack thread: the result summary answers in that thread.
-  const askedIn =
-    trigger.kind === 'manual' && trigger.replyIn?.channel === slackChannel ? trigger.replyIn.ts : undefined;
   const timeoutMs = job.timeoutMinutes * 60_000;
-  // Asked for in chat, or running cards that share a Slack thread (a `slack` queue): run inside that
-  // thread instead of posting a new channel message.
-  const cardThread =
-    trigger.kind === 'queue' &&
-    trigger.items.every(
-      (i) => i.channel === slackChannel && i.messageTs && i.threadTs === trigger.items[0]?.threadTs,
-    )
-      ? trigger.items[0]?.threadTs
-      : undefined;
-  const asked =
-    trigger.kind === 'manual' || trigger.kind === 'schedule' || trigger.kind === 'catch-up'
-      ? trigger.thread
-      : undefined;
-  const requestTs = asked?.channel === slackChannel ? asked.ts : cardThread;
-  // Where the run happens. Continuing: the thread it ran in. Asked for in a Slack thread: there. Else,
-  // with `delivery: summary`, a dashboard thread (Slack gets the result only); otherwise a new Slack thread.
-  const web = webOf(chat);
+  // Asked for in a chat thread ("run <job name>"): the run happens inside that thread.
+  const asked = trigger.kind === 'manual' ? trigger.thread : undefined;
+  // Where the run happens. Continuing: the thread it ran in. Asked for in a thread: there. Else a new
+  // thread in the project's channel.
   const channel =
     trigger.kind === 'resume'
-      ? (trigger.channel ?? slackChannel)
-      : !requestTs && web && deliveryOf(deps.host, project, job) === 'summary'
-        ? webChannel(project.config.name)
-        : slackChannel;
-  const onDashboard = isWebChannel(channel);
-  // The thread the run posts in: the trigger or requester's message, or (continuing) the job's earlier
-  // thread. A run with none (a queue, Run now) opens its own with a top-level "Run <name>". The top
-  // level of the channel only ever holds those "Run" messages; they are never edited.
-  let inThread = trigger.kind === 'resume' ? trigger.threadTs : requestTs;
+      ? (trigger.channel ?? webChannel(project.config.name))
+      : (asked?.channel ?? webChannel(project.config.name));
+  // The thread the run posts in: the requester's message, or (continuing) the job's earlier thread. A
+  // run with none opens its own with a top-level "Run <name>".
+  let inThread = trigger.kind === 'resume' ? trigger.threadTs : asked?.ts;
   const thread = async () => {
     if (!inThread)
       inThread = await openRunThread(chat, channel, scheduled.runName ?? job.name, project.config.words);
     return inThread;
   };
   const postMain = async (text: string) => chat.post(channel, await thread(), text);
-  const reactTo = requestTs;
   // Before the first await, so the run never looks started while it waits.
   deps.onWait?.(inThread ? 'thread' : 'slot');
-  if (reactTo) await chat.react(channel, reactTo, 'eyes').catch(() => {});
 
   const waitStart = now();
   // An existing thread may have a chat turn in it: wait for it before taking locks and a slot.
@@ -264,7 +198,6 @@ export async function runJob(
     releaseSlot();
     releaseLocks();
     hold?.release();
-    if (reactTo) void chat.unreact(channel, reactTo, 'eyes').catch(() => {});
     log.info(`[${project.config.name}] job ${job.id} not started: ${why}`);
     return 'aborted';
   };
@@ -304,13 +237,6 @@ export async function runJob(
     });
     log.info(`[${project.config.name}] job ${job.id} ${status} in ${formatDuration(now() - startedAt)}`);
     onDone?.(status, extra.toolCalls);
-    if (reactTo) {
-      void chat
-        .unreact(channel, reactTo, 'eyes')
-        .catch(() => {})
-        .then(() => chat.react(channel, reactTo, REACTIONS[status]))
-        .catch(() => {});
-    }
     return status;
   };
 
@@ -324,39 +250,11 @@ export async function runJob(
       env.BASH_DEFAULT_TIMEOUT_MS = env.BASH_MAX_TIMEOUT_MS = String(timeoutMs);
     } catch (err) {
       await postMain(`❌ ${title} could not start: ${(err as Error).message}`);
-      if (web && inThread && onDashboard)
-        await postSummary({
-          chat,
-          store,
-          web,
-          log,
-          slackChannel,
-          thread: { channel, ts: inThread },
-          title,
-          text: `❌ Could not start: ${(err as Error).message}`,
-          link: deps.threadUrl?.(channel, inThread),
-          replyIn: askedIn,
-        });
       return record('error', { error: (err as Error).message });
     }
 
-    /** A run that ends before its model session: one line in its thread, and the Slack summary. */
-    const notice = async (text: string) => {
-      await postMain(`${text} · ${title}`);
-      if (web && inThread && onDashboard)
-        await postSummary({
-          chat,
-          store,
-          web,
-          log,
-          slackChannel,
-          thread: { channel, ts: inThread },
-          title,
-          text,
-          link: deps.threadUrl?.(channel, inThread),
-          replyIn: askedIn,
-        });
-    };
+    /** A run that ends before its model session: one line in its thread. */
+    const notice = (text: string) => postMain(`${text} · ${title}`);
     // Before any model session: the services the job needs (`requires`), then its `gate`.
     const newRun =
       trigger.kind === 'schedule' ||
@@ -370,7 +268,7 @@ export async function runJob(
         // A queue's items wait for the next try instead of failing: nothing was sent.
         if (trigger.kind === 'queue')
           for (const item of trigger.items) store.deferItem(item.id, now() + 15 * 60_000, `Waiting: ${why}`);
-        // One message per streak (a person asking always hears why).
+        // One line per streak (a person asking always hears why).
         const before = store.lastJobRun(project.config.name, job.id);
         if (before?.status !== 'blocked' || trigger.kind === 'manual') await notice(`⛔ Blocked, ${why}`);
         return record('blocked', { error: `Blocked, ${why}` });
@@ -484,67 +382,10 @@ export async function runJob(
     let toolErrors = 0;
     const intervalMs = deps.host.statusIntervalSeconds * 1000;
     const status = new Throttle<string>(intervalMs, (text) => chat.update(channel, statusTs, text));
-    // A dashboard thread streams to whoever opens it; Slack's stream needs a person to address.
-    const recipient = onDashboard ? 'dashboard' : streamRecipient(trigger, project.config.owner);
-    const port = streamFor(chat, channel);
-    const live =
-      recipient && port
-        ? new StreamReply(chat, port, channel, rootTs, recipient, false, Math.min(intervalMs, 1000))
-        : undefined;
-    /**
-     * A dashboard run's result in Slack: one message with its headline (or why it didn't finish), its
-     * files in that message's thread. A run with nothing to report, or one a person stopped, posts nothing.
-     */
-    const summarize = async (text: string, meta?: string, alert = false) => {
-      if (!onDashboard || !web) return;
-      const cards = cardsLeft();
-      // Asked for in a thread: the answer goes back there, whatever it is. The result of your decision
-      // belongs with the job: a reply under its summary when it went fine. A problem, a failure or new
-      // cards get a message of their own, so they notify.
-      const followUp = !askedIn && text.trim().startsWith('✅') && !cards ? followUpOf() : undefined;
-      // That summary may be days old, and a reply under a bot message notifies no one who doesn't follow
-      // its thread: mention the person who decided (or the owner). A reply where they asked notifies them.
-      // A run that timed out or failed (`alert`) mentions them too: it must never go unnoticed.
-      const mention = followUp || alert ? streamRecipient(trigger, project.config.owner) : undefined;
-      await postSummary({
-        chat,
-        store,
-        web,
-        log,
-        slackChannel,
-        thread: { channel, ts: rootTs },
-        title,
-        text,
-        meta,
-        link: deps.threadUrl?.(channel, rootTs),
-        since: startedAt,
-        cards,
-        approvalsUrl: deps.approvalsUrl,
-        replyIn: askedIn ?? followUp,
-        mention: mention && SLACK_USER.test(mention) ? mention : undefined,
-      });
-    };
-    /**
-     * The Slack summary a follow-up belongs under: the run's own (continuing after a decision), the run
-     * whose card it acts on, or the run that proposed its queue items.
-     */
-    const followUpOf = (): string | undefined => {
-      if (trigger.kind === 'resume') return slackSummaryOf(store, slackChannel, channel, rootTs);
-      if (trigger.kind === 'decision')
-        return slackSummaryOf(store, slackChannel, trigger.from.channel, trigger.from.threadTs);
-      if (trigger.kind === 'queue')
-        for (const item of trigger.items) {
-          const at =
-            item.channel && item.threadTs
-              ? slackSummaryOf(store, slackChannel, item.channel, item.threadTs)
-              : undefined;
-          if (at) return at;
-        }
-      return undefined;
-    };
+    const live = new StreamReply(chat.stream, channel, rootTs, false, Math.min(intervalMs, 1000));
     /**
      * Acting on an approved card and stopped before it finished: the card turns failed and a "Not
-     * finished" card goes in this thread, so the summary below counts it and copies it to Slack.
+     * finished" card goes in this thread and on the Approvals page.
      */
     const approvedCard =
       (trigger.kind === 'decision' || trigger.kind === 'resume') && trigger.card && !trigger.card.declined
@@ -561,18 +402,13 @@ export async function runJob(
         link: deps.threadUrl?.(channel, rootTs),
       });
     };
-    /** Cards this run left waiting on the Approvals page (approvals and drafts). */
-    const cardsLeft = () =>
-      store
-        .itemsInThread(channel, rootTs, 200)
-        .filter((i) => i.status === 'pending' && i.createdAt >= startedAt).length;
     // The latest text block reaches the thread once the next step starts; the final one when the run
     // ends, so the thread always holds Claude's whole reply.
     let block = '';
     const flushBlock = () => {
       if (!block) return;
-      live?.textBreak();
-      live?.text(block);
+      live.textBreak();
+      live.text(block);
       block = '';
     };
 
@@ -665,7 +501,7 @@ export async function runJob(
             effort: job.effort ?? deps.host.claude.effort,
             allowedTools,
             mcpConfig: bridged?.mcpConfigPath,
-            partialMessages: Boolean(live),
+            partialMessages: true,
             maxBudgetUsd: job.budgetUsd,
           }),
         agy: agy && { mcpConfig: bridged?.mcpConfigPath, settings: agy.settings },
@@ -721,10 +557,10 @@ export async function runJob(
             flushBlock();
             steps++;
             status.push(`⏳ ${title} · step ${steps}\n> ${event.status}`);
-            live?.toolStart(event.id, event.status);
+            live.toolStart(event.id, event.status);
           } else if (event.kind === 'tool_result') {
             if (event.isError) toolErrors++;
-            live?.toolEnd(event.id, !event.isError);
+            live.toolEnd(event.id, !event.isError);
           } else if (event.kind === 'text_start') flushBlock();
           else if (event.kind === 'text' && live) block += event.text;
         },
@@ -873,28 +709,9 @@ export async function runJob(
                 : `❌ failed: ${(outcome.error ?? 'unknown error').slice(0, 500)}`;
       await chat.update(channel, statusTs, `${title} · ${reason}`);
       flushBlock();
-      await live?.finish({ summary: reason, ok: false, answer: '', notes: fallbackNotes });
-      if (!live) for (const note of fallbackNotes) await chat.post(channel, rootTs, note);
+      await live.finish({ summary: reason, ok: false, answer: '', notes: fallbackNotes });
       // Not streamed: what Claude wrote before it stopped still goes in the thread, to debug the run.
-      if (!live && outcome.text.trim()) await postMarkdown(chat, channel, rootTs, outcome.text);
-      // A run a person stopped needs no message; anything else that broke does ("⌛ Timed out after 30m").
-      // A usage limit or a lost login hits every run at once: one message for all of them.
       if (outcome.status !== 'aborted') await raiseUnfinished(reason.replace(/^\S+\s+/, ''));
-      const incident = onDashboard && deps.incidents ? incidentOf(outcome, harness) : undefined;
-      if (incident) await deps.incidents?.report(slackChannel, incident, job.name);
-      else if (outcome.status !== 'aborted') {
-        await summarize(
-          reason.replace(/^(\S+ )(\p{Ll})/u, (_, icon: string, c: string) => icon + c.toUpperCase()),
-          formatDuration(outcome.durationMs),
-          true,
-        );
-        // A Slack-thread run has no summary: the edited status line notifies no one, so say it to them.
-        const who = streamRecipient(trigger, project.config.owner);
-        if (!onDashboard && who && SLACK_USER.test(who))
-          await chat
-            .post(channel, rootTs, `<@${who}> ${title} · ${reason}`)
-            .catch((err: Error) => log.warn(`could not mention the failure: ${err.message}`));
-      }
       learnIf(undefined, rootTs);
       return record(outcome.status, { ...usage, error: outcome.error, output: outcome.text });
     }
@@ -903,51 +720,31 @@ export async function runJob(
       // No reply at all. The thread still says so in words (never left empty), with the steps the run
       // took and its session above it, to see what it checked and to ask about it.
       const said = `🔇 Claude finished without a written reply · ${meta}`;
-      // Streamed, the step list below has the numbers; without it the status line keeps them.
-      await chat.update(channel, statusTs, `🔇 ${title}${live ? '' : ` · ${meta}`} · nothing to report`);
+      await chat.update(channel, statusTs, `🔇 ${title} · nothing to report`);
       flushBlock();
-      if (live)
-        await live.finish({
-          summary: `🔇 Nothing to report · ${meta}`,
-          ok: true,
-          answer: null,
-          notes: [...fallbackNotes, said],
-        });
-      else for (const note of [...fallbackNotes, said]) await chat.post(channel, rootTs, note);
-      await deps.incidents?.resolve(harness);
-      // No reply, but cards: they still need you. Asked for in a thread: it says so there.
-      const cards = cardsLeft();
-      if (cards || askedIn)
-        await summarize(
-          cards ? `Left ${cards} ${cards === 1 ? 'card' : 'cards'} for you` : '🔇 Nothing to report',
-          formatDuration(outcome.durationMs),
-        );
+      await live.finish({
+        summary: `🔇 Nothing to report · ${meta}`,
+        ok: true,
+        answer: null,
+        notes: [...fallbackNotes, said],
+      });
       learnIf(undefined, rootTs);
       return record('silent', { ...usage, output: outcome.text });
     }
 
     const failure = failedReply(outcome.text);
     const icon = failure ? '❌' : '✅';
-    // Just the outcome: Claude's reply follows in full below (so no headline), and when streamed the step
-    // list holds the time, steps and model (so no numbers either). Without a stream it keeps the numbers.
-    await chat.update(channel, statusTs, `${icon} ${title}${live ? '' : ` · ${meta}`}`);
+    // Just the outcome: Claude's reply follows in full below, and the step list holds the numbers.
+    await chat.update(channel, statusTs, `${icon} ${title}`);
     // Claude's whole reply, exactly as written, always goes in the thread: it is the run's audit log.
-    if (live) {
-      flushBlock();
-      await live.finish({
-        summary: failure ? `❌ Failed · ${meta}` : `✅ Done · ${meta}`,
-        ok: !failure,
-        answer: outcome.text,
-        notes: fallbackNotes,
-      });
-    } else {
-      for (const note of fallbackNotes) await chat.post(channel, rootTs, note);
-      await postMarkdown(chat, channel, rootTs, outcome.text);
-    }
-    await deps.incidents?.resolve(harness);
+    flushBlock();
+    await live.finish({
+      summary: failure ? `❌ Failed · ${meta}` : `✅ Done · ${meta}`,
+      ok: !failure,
+      answer: outcome.text,
+      notes: fallbackNotes,
+    });
     if (failure) await raiseUnfinished(`it reported a failure: ${failure.split('\n')[0]?.slice(0, 300)}`);
-    // Slack gets the time only: steps and model are on the dashboard.
-    await summarize(outcome.text, formatDuration(outcome.durationMs), Boolean(failure));
     learnIf(failure, rootTs);
     return record(failure ? 'failed' : 'ok', { ...usage, error: failure, output: outcome.text });
   } catch (err) {

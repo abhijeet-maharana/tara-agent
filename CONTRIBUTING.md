@@ -9,7 +9,7 @@ npm ci
 npm run typecheck && npm run lint && npm test
 ```
 
-Node ≥ 22.13. Tests don't need Slack or a Claude login: the CLI is replaced by `test/fixtures/fake-claude.mjs` and Slack by `test/fakes.ts`. The MCP end-to-end test starts the real MCP server through `tsx`.
+Node ≥ 22.13. Tests don't need a Claude login: the CLI is replaced by `test/fixtures/fake-claude.mjs`, and the dashboard's chat by `test/fakes.ts`. The MCP end-to-end test starts the real MCP server through `tsx`.
 
 ## Guidelines
 

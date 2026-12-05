@@ -3,8 +3,8 @@ import type { HostConfig, McpServer, Project, SelfImprove } from '../config/sche
 import { buildClaudeArgs } from '../runner/args.js';
 import type { Runner, RunOutcome } from '../runner/run.js';
 import { isNoLesson, learnPrompt, type RunUse, type UsageNote } from '../scheduler/prompt.js';
-import { formatDuration, toSlackMrkdwn } from '../slack/format.js';
 import type { Store, StoredRun } from '../store/store.js';
+import { formatDuration } from '../web/format.js';
 import type { ChatPort, Logger } from './manager.js';
 
 /**
@@ -105,7 +105,7 @@ export interface LearnRequest {
   threadTs: string;
   threadKey?: string;
   jobId?: string;
-  /** Names the run in the Slack note, e.g. "*SLA Report*" or "This conversation". */
+  /** Names the run in the thread note, e.g. "*SLA Report*" or "This conversation". */
   label: string;
   /** The run's `--effort` when it isn't the host's (a job's own `effort`). */
   effort?: string;
@@ -167,7 +167,7 @@ export function runUse(o: Pick<RunOutcome, 'costUsd' | 'usage' | 'toolCalls' | '
   };
 }
 
-/** Runs one learning turn and reports a change in Slack. Never rejects. */
+/** Runs one learning turn and reports a change in the run's thread. Never rejects. */
 export async function learnFromRun(deps: LearnDeps, req: LearnRequest): Promise<void> {
   const now = deps.now ?? Date.now;
   const name = req.project.config.name;
@@ -243,7 +243,7 @@ export async function learnFromRun(deps: LearnDeps, req: LearnRequest): Promise<
       await deps.chat.post(
         req.channel,
         req.threadTs,
-        `🔧 ${req.label} learned from this run${req.reasons.length ? ` (${req.reasons.join('; ')})` : ''}:\n${toSlackMrkdwn(outcome.text.trim().slice(0, 1_500))}${warning}`,
+        `🔧 ${req.label} learned from this run${req.reasons.length ? ` (${req.reasons.join('; ')})` : ''}:\n${outcome.text.trim().slice(0, 1_500)}${warning}`,
       );
     }
   } catch (err) {

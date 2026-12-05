@@ -1,5 +1,5 @@
 # ~/.config/tara-agent/config.yaml
-agentName: tara # what the agent calls itself; match the Slack app's bot name
+agentName: tara # what the agent calls itself on the dashboard
 projects:
   - ~/Projects/my-shop
   - ~/Projects/side-project

@@ -40,6 +40,7 @@ import { loadQuotes, pickQuote } from '../quotes.js';
 import { remindersPage } from '../reminders-page.js';
 import { makeRoute, type Route, type RouteRequest } from '../router.js';
 import { isDayKey, schedulePage } from '../schedule.js';
+import { BUTTONS_SCRIPT, threadNotes, threadPage } from '../thread.js';
 import { vaultPage } from '../vault-page.js';
 
 /** A dashboard page: its HTML, or undefined to fall through to the JSON API of the same path. */
@@ -127,16 +128,22 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
             .files(channel, key.slice(at + 1))
             .map((f) => ({ id: f.id, name: f.name, comment: f.comment }))
         : undefined;
-    const aliases = key && onDashboard ? store.aliasesOf(key) : [];
+    const canTap = Boolean(options.button) && c.canDecide(req);
+    const notes =
+      key && onDashboard
+        ? {
+            html: threadNotes(store.webThread(channel, key.slice(at + 1)), canTap, now()),
+            script: canTap ? BUTTONS_SCRIPT : undefined,
+          }
+        : undefined;
     return sessionPage(ctx, session, id, entries, {
+      notes,
       jobName,
       run,
       running,
       canStop: running && c.canDecide(req),
       canSay: session && options.continueThread ? c.canDecide(req) : undefined,
       files,
-      // The newest summary that isn't a card's copy (the run's result).
-      slackSummary: aliases.filter((a) => !store.isMirror(a)).at(-1),
     });
   };
 
@@ -271,7 +278,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       project,
       kind: url.searchParams.get('kind') ?? undefined,
       items,
-      // Live advice; a card whose message says otherwise by now is edited to match (Slack too).
+      // Live advice; a card whose message says otherwise by now is edited to match.
       advice:
         tab === 'waiting' && approvals
           ? new Map(items.map((i) => [i.id, approvals.syncAdvice(i).choice]))
@@ -407,17 +414,17 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
     route('GET /inbox', inbox),
     route('GET /sessions', sessionsList),
     route('GET /sessions/:id', ({ req, params }, ctx) => sessionView(req, ctx, params.id ?? '')),
-    // A dashboard thread's link (Slack summaries link here): its session's page.
+    // A dashboard thread's link: its session's page, else its messages.
     route('GET /t/:channel/:ts', ({ req, params }, ctx) => {
       const id = store.getSession(`${params.channel}:${params.ts}`)?.sessionId;
-      // A chat just started from the Inbox: its session comes when Claude starts.
-      const first =
-        !id && isWebChannel(params.channel)
-          ? store.webThread(params.channel, params.ts ?? '', { limit: 1 })[0]
-          : undefined;
-      if (first) return startingPage(ctx, first.text);
-      if (!id) return errorPage(ctx, 404, 'This run has no session yet, or it was cleared.');
-      return sessionView(req, ctx, id);
+      if (id) return sessionView(req, ctx, id);
+      const messages = isWebChannel(params.channel) ? store.webThread(params.channel, params.ts ?? '') : [];
+      if (!messages.length) return errorPage(ctx, 404, 'This thread has no session yet, or it was cleared.');
+      // A chat just started from the Inbox: only the person's message so far; its session comes soon.
+      const at = now();
+      if (messages.every((m) => m.user) && at - (messages[0]?.createdAt ?? 0) < 5 * 60_000)
+        return startingPage(ctx, messages[0]?.text ?? '');
+      return threadPage(ctx, messages, Boolean(options.button) && c.canDecide(req), at);
     }),
     route('GET /jobs', ({ url }, ctx) => {
       const at = now();

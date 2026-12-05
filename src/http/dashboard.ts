@@ -1,10 +1,10 @@
 import type { Project } from '../config/schema.js';
 import type { JobInfo } from '../scheduler/scheduler.js';
-import { formatDuration } from '../slack/format.js';
 import type { Item, SessionOverview, StoredRun } from '../store/store.js';
+import { formatDuration } from '../web/format.js';
 import { cronText } from './cron-text.js';
 import { SWITCHER_CSS, TOKENS } from './look.js';
-import { firstPrompt, promptTitle, type TranscriptEntry } from './transcript.js';
+import { firstPrompt, promptTitle, splitMessage, type TranscriptEntry } from './transcript.js';
 
 /**
  * Server-rendered pages for people (the same paths answer JSON for tools): a home page with what
@@ -18,8 +18,6 @@ export interface DashboardContext {
   timeZone: string;
   /** Shown in the header and page titles (host `agentName`). */
   agentName: string;
-  /** Slack workspace URL (https://acme.slack.com/), for thread links. */
-  slackUrl?: string;
   /** This machine's host name: dashboard links that point at it follow the host the page was opened with. */
   hostName?: string;
   /** Waiting approvals and failing jobs, for the sidebar badges. */
@@ -140,8 +138,8 @@ export interface HomeData {
   /** One line from the projects' `.tara/quotes.txt`, picked at random for this visit (see quotes.ts). */
   quote?: string;
   /**
-   * Every run working now (`Activity`): jobs and their steps, chat turns (replies in Slack or on the
-   * dashboard, notes, decisions, scheduled tasks), learning turns. Undefined: only jobs are known.
+   * Every run working now (`Activity`): jobs and their steps, chat turns (replies on the dashboard,
+   * notes, decisions, scheduled tasks), learning turns. Undefined: only jobs are known.
    */
   live?: LiveRun[];
 }
@@ -447,13 +445,6 @@ function runStrip(runs: StoredRun[], timeZone: string): string {
   return `<span class="strip" aria-label="${ok} of ${runs.length} recent runs OK">${cells}</span>`;
 }
 
-/** A Slack thread's link; a dashboard thread (`web-…`) has none (it is this page). */
-function threadLink(ctx: DashboardContext, threadKey: string, label = 'Slack thread ↗'): string {
-  const [channel, ts] = threadKey.split(':');
-  if (!ctx.slackUrl || !channel || !ts || channel.startsWith('web-')) return '';
-  return `<a href="${esc(ctx.slackUrl)}archives/${esc(channel)}/p${esc(ts.replace('.', ''))}">${esc(label)}</a>`;
-}
-
 /** The first prompt of a session, read from the start of its transcript only (they can be large). */
 const CSS = `${TOKENS}
 *{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 var(--font)}
@@ -616,7 +607,7 @@ const reload = () => setTimeout(() => location.reload(), 900);
 // The installed app (http/pwa.ts): notifications and the offline page. Service workers need HTTPS.
 if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
 const TEXT = {
-  run: ['Run "%" now?', 'It starts within a few seconds. Follow it under Sessions; its result is posted in Slack.', 'Run now'],
+  run: ['Run "%" now?', 'It starts within a few seconds. Follow it under Sessions; its result shows there and in the Inbox.', 'Run now'],
   pause: ['Pause "%"?', 'It stops running on its schedule until you resume it.', 'Pause'],
   resume: ['Resume "%"?', 'It runs on its schedule again.', 'Resume'],
 };
@@ -922,7 +913,7 @@ export function modelUses(projects: Project[], jobs: JobInfo[], host: HostModels
     out.push({
       purpose: 'Voice notes',
       model: host.voice.join(' → '),
-      used: "speech-to-text when Slack didn't transcribe, tried in order",
+      used: 'speech-to-text for voice notes, tried in order',
     });
   return out;
 }
@@ -1313,7 +1304,7 @@ ${state === 'failing' && j.lastError ? `<div class="meta error">Last error: ${es
     `${pageHead(
       'Jobs',
       onDemandView
-        ? `Jobs that never run on a schedule: start one with Run now, or ask for it in Slack. It posts in the project's channel. Times in ${esc(tz)}.`
+        ? `Jobs that never run on a schedule: start one with Run now, or ask for it in a chat. Times in ${esc(tz)}.`
         : `Every scheduled job${ctx.projects.length > 1 ? `, across ${ctx.projects.length} projects` : ''}. Times in ${esc(tz)}.${
             total >= 1
               ? ` Last 7 days: ≈$${Math.round(total)} of usage at API prices; the top 3 jobs used ${Math.round((top3 / total) * 100)}%.`
@@ -1340,7 +1331,6 @@ export function runPage(ctx: DashboardContext, run: StoredRun, job?: JobInfo): s
   const name = run.jobId ? (job?.name ?? run.jobId) : 'Chat turn';
   const links = [
     run.jobId ? `<a href="/jobs#${anchor({ project: run.project, id: run.jobId })}">Job</a>` : '',
-    run.threadKey ? threadLink(ctx, run.threadKey) : '',
   ]
     .filter(Boolean)
     .join('');
@@ -1430,9 +1420,8 @@ export function sessionsPage(
         kind === 'job'
           ? (jobName ?? 'A job run with no record (stopped before it finished?)')
           : (message ?? '(no message yet)');
-      // What happened: a job run's first line, or "replied in Slack" when the last turn was a reply.
-      const line =
-        kind === 'job' && run ? (run.jobId ? headline(run) : 'Last: a reply in its Slack thread') : '';
+      // What happened: a job run's first line, or "a reply" when the last turn was one in its thread.
+      const line = kind === 'job' && run ? (run.jobId ? headline(run) : 'Last: a reply in its thread') : '';
       const running = opts.runningThreads?.has(s.threadKey);
       const key = dayOf(at);
       const heading = key !== lastDay ? `<h3 class="day" data-day>${esc(dayLabel(key, at))}</h3>` : '';
@@ -1467,7 +1456,7 @@ ${run && !running ? `<span>${formatDuration(run.endedAt - run.startedAt)}</span>
     ctx,
     'Sessions',
     'Sessions',
-    `${pageHead('Sessions', 'Slack chats and job runs, newest first. Open one to read the whole conversation.')}
+    `${pageHead('Sessions', 'Chats and job runs, newest first. Open one to read the whole conversation.')}
 <div class="toolbar"><div class="chips">${
       ctx.projects.length > 1
         ? chips('project', [
@@ -1529,9 +1518,13 @@ function entryHtml(e: TranscriptEntry, timeZone: string): string {
     // Job prompts start with the pre-script's data block: fold it so the prompt stays readable.
     const script = /^## Script (Output|Error)\n[^\n]*\n\n```\n([\s\S]*?)\n```\n\n/.exec(e.text);
     let rest = script ? e.text.slice(script[0].length) : e.text;
-    // Chat prompts start with the sender's Slack mention; show it as a message instead.
-    const sender = /^<@([A-Z0-9]+)>:\s*/.exec(rest);
-    if (sender) rest = rest.slice(sender[0].length);
+    // A chat prompt: the message, with the context before it (memory, cards) folded.
+    const chat = splitMessage(rest);
+    const sender = chat !== undefined;
+    const context = chat?.context
+      ? `<details><summary>Context it was given (${chat.context.split('\n').length} lines)</summary>${md(chat.context)}</details>`
+      : '';
+    if (chat) rest = chat.message;
     const found = script
       ? `<details><summary>What the check before the run found</summary><pre>${esc(script[2])}</pre></details>`
       : '';
@@ -1542,7 +1535,7 @@ function entryHtml(e: TranscriptEntry, timeZone: string): string {
         : 'The job’s instructions';
       return `<div class="msg user"><div class="who">Prompt${time}</div>${found}<details><summary>${what} (${rest.split('\n').length} lines)</summary>${md(rest)}</details></div>`;
     }
-    return `<div class="msg user"><div class="who">${sender ? 'Message' : 'Prompt'}${time}</div>${found}${md(rest)}</div>`;
+    return `<div class="msg user"><div class="who">${sender ? 'Message' : 'Prompt'}${time}</div>${found}${context}${md(rest)}</div>`;
   }
   if (e.kind === 'assistant')
     return `<div class="msg"><div class="who">Claude${time}</div>${md(e.text)}</div>`;
@@ -1567,10 +1560,10 @@ export function sessionPage(
     canSay?: boolean;
     /** Files the run sent (`send_file`), for download links. */
     files?: Array<{ id: number; name: string; comment?: string }>;
-    /** The Slack summary of a dashboard run (`<channel>:<ts>`), for a link to it. */
-    slackSummary?: string;
     /** Voice notes are transcribed (`POST /voice`): the reply box gets a mic. */
     voice?: boolean;
+    /** tara-agent's own posts in the thread, with their buttons (src/http/thread.ts). */
+    notes?: { html: string; script?: string };
   } = {},
 ): string {
   const { run, running } = opts;
@@ -1583,9 +1576,7 @@ export function sessionPage(
     ? `<div class="meta">${projectTag(ctx, project)}${status}${
         session
           ? `<span>${esc(session.model)}</span>
-<span>${session.turns} ${session.turns === 1 ? 'turn' : 'turns'}</span>${threadLink(ctx, session.threadKey)}${
-              opts.slackSummary ? threadLink(ctx, opts.slackSummary, 'Slack summary ↗') : ''
-            }`
+<span>${session.turns} ${session.turns === 1 ? 'turn' : 'turns'}</span>`
           : ''
       }${
         run && !running ? `<a href="/runs/${run.id}">Run details</a>` : ''
@@ -1595,7 +1586,7 @@ export function sessionPage(
     !running && run?.error && FAILED.includes(run.status)
       ? `<article class="card bad spaced"><div class="title">Error</div><pre>${esc(run.error)}</pre></article>`
       : '';
-  // What the run came to, first: its whole reply (the Slack summary is its headline).
+  // What the run came to, first: its whole reply.
   const result =
     !running && run?.output?.trim()
       ? `<article class="card spaced${FAILED.includes(run.status) ? ' bad' : ''}"><div class="title">Result <span class="dim">${esc(when(run.endedAt, ctx.timeZone))}</span></div>${md(run.output)}</article>`
@@ -1638,13 +1629,14 @@ export function sessionPage(
     ctx,
     title,
     'Sessions',
-    `${pageHead(title)}${head}${error}${live}${result}${files}${body}${say}`,
+    `${pageHead(title)}${head}${opts.notes?.html ?? ''}${error}${live}${result}${files}${body}${say}`,
     {
       script:
         [
           running ? LIVE_SCRIPT : session ? WATCH_SCRIPT : '',
           opts.canSay ? SAY_SCRIPT : '',
           opts.canSay && opts.voice ? MIC_SCRIPT : '',
+          opts.notes?.script ?? '',
         ].join('') || undefined,
     },
   );
@@ -1723,8 +1715,8 @@ export const MIC_SCRIPT = `
 `;
 
 /**
- * An idle session's page: polls `/sessions/<id>/live` and reloads when a turn starts (a reply from Slack,
- * a card decision, this page's own reply box), so the live card shows without a manual reload. It waits
+ * An idle session's page: polls `/sessions/<id>/live` and reloads when a turn starts (a card decision,
+ * this page's own reply box), so the live card shows without a manual reload. It waits
  * while the reply box holds a draft, so nothing typed is lost.
  */
 const WATCH_SCRIPT = `

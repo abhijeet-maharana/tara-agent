@@ -1,5 +1,4 @@
 import { isWebChannel } from '../../web/chat.js';
-import { slackSummaryOf } from '../../web/summary.js';
 import type { ServerContext } from '../context.js';
 import { HttpError, numParam, readJson, str } from '../io.js';
 import { type Route, route } from '../router.js';
@@ -13,6 +12,8 @@ import { type Route, route } from '../router.js';
  *                                      header `x-tara-admin: <TARA_ADMIN_TOKEN>` (for a person's own Claude
  *                                      fixing a run, never for runs)
  *   POST /sessions/<id>/say            {text} the session page's reply box (unlocked browser)
+ *   POST /buttons                      {channel, ts, threadTs?, actionId, value} a button in a dashboard
+ *                                      thread: a permission prompt, "Which job?" (unlocked browser)
  */
 export function sessionRoutes(c: ServerContext): Route<unknown>[] {
   const { options } = c;
@@ -25,7 +26,7 @@ export function sessionRoutes(c: ServerContext): Route<unknown>[] {
     const channel = session.threadKey.slice(0, at);
     const threadTs = session.threadKey.slice(at + 1);
     if (!threadTs) throw new HttpError(404, 'No thread for this session');
-    return { session, channel, threadTs, project: c.project(session.project) };
+    return { session, channel, threadTs };
   };
   const continueThread = () => {
     if (!options.continueThread) throw new HttpError(404, 'Chat is not running');
@@ -48,7 +49,7 @@ export function sessionRoutes(c: ServerContext): Route<unknown>[] {
       const task = c.liveTask(params.id ?? '');
       return { running: task?.status === 'running', task: task ?? null };
     }),
-    // The session page's Stop: ends the run as "stop" in its Slack thread would.
+    // The session page's Stop.
     route('POST /sessions/:id/stop', ({ req, params }) => {
       c.human(req);
       const task = c.liveTask(params.id ?? '');
@@ -61,39 +62,62 @@ export function sessionRoutes(c: ServerContext): Route<unknown>[] {
       const send = continueThread();
       const text = str((await readJson(req)).text);
       if (!text) throw new HttpError(400, '"text" is required');
-      const { session, channel, threadTs, project } = threadOf(params.id ?? '');
-      void send({ channel, threadTs, ts: threadTs, user: project?.config.owner ?? 'admin', text });
+      const { session, channel, threadTs } = threadOf(params.id ?? '');
+      void send({ channel, threadTs, ts: threadTs, user: 'admin', text });
       return { ok: true, threadKey: session.threadKey };
     }),
-    // The session page's reply box: as the project's owner, from an unlocked browser. A session Slack
-    // shows (a Slack thread, or a dashboard run with a Slack summary) gets the message there too, as the
-    // owner, and the answer there (`Approvals.sayFromDashboard`); a dashboard-only one answers here.
+    // The session page's reply box, from an unlocked browser.
     route('POST /sessions/:id/say', async ({ req, params }) => {
       c.human(req);
       const send = continueThread();
       const text = str((await readJson(req)).text)?.slice(0, 20_000);
       if (!text) throw new HttpError(400, '"text" is required');
-      const { session, channel, threadTs, project } = threadOf(params.id ?? '');
-      const user = project?.config.owner ?? 'dashboard';
-      const onDashboard = isWebChannel(channel);
+      const { session, channel, threadTs } = threadOf(params.id ?? '');
+      const user = 'dashboard';
       const ts =
-        onDashboard && options.web ? await options.web.post(channel, threadTs, text, user) : threadTs;
-      // Slack shows this session too (its own thread, or a dashboard run's summary thread): your
-      // message goes there, as you, and Jarvis answers it there, so Slack never has only the answer.
-      const slackChannel = project?.config.slackChannel;
-      const summaryTs =
-        onDashboard && slackChannel ? slackSummaryOf(store, slackChannel, channel, threadTs) : undefined;
-      const inSlack = !onDashboard
-        ? { channel, threadTs }
-        : slackChannel && summaryTs
-          ? { channel: slackChannel, threadTs: summaryTs }
-          : undefined;
-      const said =
-        inSlack && options.approvals
-          ? options.approvals.sayFromDashboard(inSlack, text, user)
-          : send({ channel, threadTs, ts, user, text });
-      void said.catch((err: Error) => options.log.warn(`reply in ${session.threadKey}: ${err.message}`));
+        isWebChannel(channel) && options.web
+          ? await options.web.post(channel, threadTs, text, user)
+          : threadTs;
+      void send({ channel, threadTs, ts, user, text }).catch((err: Error) =>
+        options.log.warn(`reply in ${session.threadKey}: ${err.message}`),
+      );
       return { ok: true, threadKey: session.threadKey };
+    }),
+    route('POST /buttons', async ({ req }) => {
+      c.human(req);
+      if (!options.button) throw new HttpError(404, 'Buttons are off');
+      const body = await readJson(req);
+      const channel = str(body.channel);
+      const ts = str(body.ts);
+      const actionId = str(body.actionId);
+      const value = str(body.value) ?? '';
+      if (!channel || !isWebChannel(channel) || !ts || !actionId?.startsWith('tara:'))
+        throw new HttpError(400, '"channel", "ts" and a tara: "actionId" are required');
+      // Only a button the thread really has: the page can't make up a tap.
+      const message = store
+        .webThread(channel, str(body.threadTs) ?? ts)
+        .find((m) => m.ts === ts && m.kind === 'blocks');
+      const blocks = Array.isArray(message?.data)
+        ? (message.data as Array<{ type?: string; elements?: unknown }>)
+        : [];
+      const real = blocks.some(
+        (b) =>
+          b.type === 'actions' &&
+          Array.isArray(b.elements) &&
+          (b.elements as Array<{ action_id?: string; value?: string }>).some(
+            (e) => e.action_id === actionId && (e.value ?? '') === value,
+          ),
+      );
+      if (!message || !real) throw new HttpError(404, 'No such button in this thread');
+      await options.button({
+        actionId,
+        value,
+        user: 'dashboard',
+        channel,
+        messageTs: ts,
+        threadTs: message.threadTs,
+      });
+      return { ok: true };
     }),
   ];
 }

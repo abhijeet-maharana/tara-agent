@@ -5,8 +5,8 @@ import type { RateLimit, StreamEvent } from './stream.js';
 /**
  * Every labelled Claude run, live: a running session's steps and Stop on its dashboard page. `wrap`
  * puts the bus around the one Runner the whole process uses, so chat turns and job runs all report
- * here whoever started them (Slack, a schedule, the dashboard). Each task can be stopped from here: the run
- * gets a second abort signal, and ends as `aborted` the way a "stop" in Slack ends it.
+ * here whoever started them (a chat, a schedule, the dashboard). Each task can be stopped from here: the run
+ * gets a second abort signal, and ends as `aborted` the way a "stop" in its thread ends it.
  */
 
 export type { RunLabel };
@@ -28,7 +28,7 @@ export interface Task {
   title: string;
   thread?: RunLabel['thread'];
   jobId?: string;
-  /** The Slack thread's link, when the workspace URL is known. */
+  /** The thread's page on the dashboard. */
   url?: string;
   startedAt: number;
   endedAt?: number;

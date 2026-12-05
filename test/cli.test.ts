@@ -26,7 +26,7 @@ describe('tara-agent validate', () => {
   it('checks host, project and job config, and fails on the first broken one', async () => {
     const shop = project(
       'shop',
-      JSON.stringify({ name: 'shop', slackChannel: 'C1' }),
+      JSON.stringify({ name: 'shop' }),
       JSON.stringify({ jobs: [{ id: 'sla', name: 'SLA', cron: '0 9 * * *', skills: ['sla'] }] }),
     );
     const host = path.join(mkdtempSync(path.join(tmpdir(), 'tara-cli-host-')), 'config.yaml');

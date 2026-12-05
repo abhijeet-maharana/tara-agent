@@ -45,7 +45,7 @@ describe('gatherAttention', () => {
     expect(await gatherAttention(sources())).toEqual({ items: [], notes: [] });
   });
 
-  it('puts approvals and permission prompts in waiting, paused jobs and dirty repos in later', async () => {
+  it('puts permission prompts in urgent, approvals in waiting, paused jobs and dirty repos in later', async () => {
     const { items } = await gatherAttention(
       sources({
         approvals: () => [{ id: 'a1', project: 'shop', title: 'Send the newsletter', createdAt: 5 } as Item],
@@ -60,7 +60,7 @@ describe('gatherAttention', () => {
       }),
     );
     expect(items.map((i) => [i.tier, i.kind, i.title])).toEqual([
-      ['waiting', 'permission', 'Permission prompt: Bash: rm -rf dist'],
+      ['urgent', 'permission', 'Permission prompt: Bash: rm -rf dist'],
       ['waiting', 'approval', 'Approval waiting: Send the newsletter'],
       ['later', 'job-paused', 'Payments sync is paused'],
       ['later', 'repo-changes', '1 uncommitted file in site'],

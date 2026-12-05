@@ -7,6 +7,7 @@ import { Reminders } from '../src/reminders/reminders.js';
 import type { Scheduler } from '../src/scheduler/scheduler.js';
 import type { IncomingMessage } from '../src/sessions/manager.js';
 import { Store } from '../src/store/store.js';
+import type { PushPayload } from '../src/web/push.js';
 import { FakeChat } from './fakes.js';
 
 const silent = { info() {}, warn() {}, error() {} };
@@ -19,14 +20,11 @@ function project(overrides: Partial<ProjectConfig> = {}): Project {
     dir: '/repo',
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'default',
       chatModel: 'sonnet',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'trouble',
-      owner: 'U1',
       ...overrides,
     },
   };
@@ -39,7 +37,10 @@ function setup(p = project(), hook?: (body: unknown) => Response) {
   let n = 0;
   const hooked: unknown[] = [];
   const runs: IncomingMessage[] = [];
+  const pushed: PushPayload[] = [];
   const reminders = new Reminders({
+    notify: async (payload) => void pushed.push(payload),
+    threadPath: (channel, ts) => `/t/${channel}/${ts}`,
     startRun: async (msg) => {
       runs.push(msg);
     },
@@ -59,19 +60,20 @@ function setup(p = project(), hook?: (body: unknown) => Response) {
   const at = (ms: number) => {
     clock = ms;
   };
-  return { chat, store, reminders, hooked, runs, at };
+  return { chat, store, reminders, hooked, runs, pushed, at };
 }
 
 describe('Reminders', () => {
-  it('posts a one-off reminder once, in its own Run Reminder thread, mentioning the owner', async () => {
-    const { chat, reminders, at } = setup();
+  it('posts a one-off reminder once, in its own Run Reminder thread, and pushes it', async () => {
+    const { chat, reminders, pushed, at } = setup();
     reminders.add('shop', { text: 'Call the bank', at: '2026-11-14T10:00:00+05:30' });
     await reminders.tick();
     expect(chat.posts).toEqual([]);
     at(START + 30 * MIN);
     await reminders.tick();
     await reminders.tick();
-    expect(chat.log).toEqual(['post top ts1: Run Reminder', 'post ts1 ts2: <@U1> ⏰ Call the bank']);
+    expect(chat.log).toEqual(['post top ts1: Run Reminder', 'post ts1 ts2: ⏰ Call the bank']);
+    expect(pushed).toEqual([{ title: '⏰ Call the bank', url: '/t/web-shop/ts1', tag: 'reminder:r1' }]);
     expect(reminders.list('shop')).toEqual([]);
   });
 
@@ -81,7 +83,7 @@ describe('Reminders', () => {
     expect(new Date(r.nextAt as number).toISOString()).toBe('2026-11-19T04:00:00.000Z');
     at(Date.parse('2026-11-19T04:00:00Z'));
     await reminders.tick();
-    expect(chat.texts()).toEqual(['Run Reminder', '<@U1> ⏰ File GSTR-3B']);
+    expect(chat.texts()).toEqual(['Run Reminder', '⏰ File GSTR-3B']);
     expect(new Date(reminders.list('shop')[0]?.nextAt as number).toISOString()).toBe(
       '2026-12-19T04:00:00.000Z',
     );
@@ -92,7 +94,7 @@ describe('Reminders', () => {
     reminders.add('shop', { text: 'Stand up', cron: '0 10 * * *' });
     at(Date.parse('2026-11-17T08:00:00Z'));
     await reminders.tick();
-    expect(chat.texts()).toEqual(['Run Reminder', '<@U1> ⏰ Stand up (late: was due Sat 14 Nov, 10:00)']);
+    expect(chat.texts()).toEqual(['Run Reminder', '⏰ Stand up (late: was due Sat 14 Nov, 10:00)']);
     expect(new Date(reminders.list('shop')[0]?.nextAt as number).toISOString()).toBe(
       '2026-11-18T04:30:00.000Z',
     );
@@ -119,7 +121,7 @@ describe('Reminders', () => {
     const { reminders, hooked, at } = setup(
       project({ reminders: { hookUrl: 'http://127.0.0.1:4001/hook' } }),
     );
-    reminders.add('shop', { text: 'Slack only', at: START + MIN });
+    reminders.add('shop', { text: 'Dashboard only', at: START + MIN });
     at(START + MIN);
     await reminders.tick();
     expect(hooked).toEqual([]);
@@ -161,7 +163,7 @@ describe('Reminders', () => {
       now: () => START + MIN,
     });
     await again.tick();
-    expect(chat.texts()).toEqual(['Run Reminder', '<@U1> ⏰ Survive']);
+    expect(chat.texts()).toEqual(['Run Reminder', '⏰ Survive']);
   });
 });
 
@@ -184,15 +186,15 @@ describe('Scheduled tasks', () => {
     await reminders.tick();
     expect(chat.log).toEqual([
       'post top ts1: Run Check PR 142 CI',
-      `post ts1 ts2: 📝 Scheduled task, set by <@U7> Sat 14 Nov, 09:30 for Sat 14 Nov, 10:00:\n${note}`,
+      `post ts1 ts2: 📝 Scheduled task, set by U7 Sat 14 Nov, 09:30 for Sat 14 Nov, 10:00:\n${note}`,
     ]);
     expect(runs).toHaveLength(1);
-    expect(runs[0]).toMatchObject({ channel: 'C1', threadTs: 'ts1', ts: 'ts2', user: 'U7' });
+    expect(runs[0]).toMatchObject({ channel: 'web-shop', threadTs: 'ts1', ts: 'ts2', user: 'U7' });
     expect(runs[0]?.text).toContain(note);
     expect(reminders.list('shop')).toEqual([]);
   });
 
-  it('runs as the project owner when a job set it, and says when it is late', async () => {
+  it('runs as whoever set it, and says when it is late', async () => {
     const { chat, reminders, runs, at } = setup();
     reminders.add('shop', { text: 'Recheck stock', at: START + MIN, task: true, by: 'stock-audit' });
     at(START + MIN + 60 * MIN);
@@ -200,11 +202,11 @@ describe('Scheduled tasks', () => {
     expect(chat.texts()[0]).toBe('Run Scheduled Task');
     expect(chat.texts()[1]).toContain('set by stock-audit');
     expect(chat.texts()[1]).toContain('(late: was due Sat 14 Nov, 09:31)');
-    expect(runs[0]?.user).toBe('U1');
+    expect(runs[0]?.user).toBe('stock-audit');
   });
 
   it('skips a task missed by more than the catch-up window instead of running it stale', async () => {
-    const { chat, reminders, runs, at } = setup();
+    const { chat, reminders, runs, pushed, at } = setup();
     reminders.add('shop', { text: 'Post the 9am update', at: START + MIN, task: true });
     at(START + 7 * 3_600_000);
     await reminders.tick();
@@ -212,7 +214,7 @@ describe('Scheduled tasks', () => {
     expect(chat.texts().at(-1)).toBe(
       '⏭ Skipped: tara-agent was down at its time. Ask here if it is still needed.',
     );
-    expect(chat.reactions).toEqual(['+double_vertical_bar@ts1']);
+    expect(pushed).toMatchObject([{ title: '⏭ Skipped: Scheduled Task', body: 'Post the 9am update' }]);
     expect(reminders.list('shop')).toEqual([]);
   });
 

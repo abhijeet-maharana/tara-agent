@@ -1,14 +1,9 @@
 /**
- * Scheduled runs go through Slack: at cron time the scheduler posts a trigger message in the
- * project channel, and the bot, seeing its own message arrive, starts the job in that message's
- * thread. The message then becomes the run's status line, and its thread holds the run and its
- * session, so the whole history is in Slack and any run can be asked about later.
+ * A run's thread opens with "Run <name>", the words a person would type, and a person may type them
+ * in a chat to start a job ("run <job name>"). These name a job and find it again.
  */
 
 import { skillJobName } from '../config/schema.js';
-
-/** The `by` the bot passes when it starts a job from its own trigger message. */
-export const SCHEDULE_BY = 'schedule';
 
 export type ScheduledKind = 'schedule' | 'catch-up';
 
@@ -78,15 +73,4 @@ export function openRunThread(
   words?: Record<string, string>,
 ): Promise<string> {
   return chat.post(channel, undefined, scheduledRunText(name, words));
-}
-
-const RUN = /^run\s+`?([^`\n]{1,150}?)`?$/i;
-
-/**
- * What a trigger message names (a job's name or id; `findRunJob` finds the job), or undefined when the
- * text isn't one. "Run <name>" is also what a person may type: it runs a scheduled slot only when one
- * is waiting for that job (see the manager).
- */
-export function parseScheduledRun(text: string): string | undefined {
-  return RUN.exec(text.trim())?.[1]?.trim();
 }

@@ -18,9 +18,9 @@
   <g>
     <rect x="48" y="80" width="260" height="104" rx="12" fill="#111827" stroke="#1f293d"/>
     <rect x="48" y="80" width="4" height="104" rx="2" fill="#38bdf8"/>
-    <text x="70" y="112" font-size="17" font-weight="700" fill="#f8fafc">Slack</text>
-    <text x="70" y="138" font-size="13" fill="#94a3b8">One channel per project.</text>
-    <text x="70" y="158" font-size="13" fill="#94a3b8">Chat, job reports, buttons.</text>
+    <text x="70" y="112" font-size="17" font-weight="700" fill="#f8fafc">Inbox</text>
+    <text x="70" y="138" font-size="13" fill="#94a3b8">Chat and voice notes per project.</text>
+    <text x="70" y="158" font-size="13" fill="#94a3b8">Urgent items pushed to your phone.</text>
 
     <rect x="48" y="204" width="260" height="104" rx="12" fill="#111827" stroke="#1f293d"/>
     <rect x="48" y="204" width="4" height="104" rx="2" fill="#f59e0b"/>
@@ -39,7 +39,7 @@
   <rect x="404" y="70" width="392" height="420" rx="16" fill="#0d1320" stroke="#2e3e5c"/>
   <rect x="428" y="94" width="344" height="58" rx="10" fill="#111827" stroke="#1f293d"/>
   <text x="446" y="119" font-size="15" font-weight="700" fill="#f8fafc">Sessions</text>
-  <text x="446" y="139" font-size="12" fill="#94a3b8">One Claude session per Slack thread</text>
+  <text x="446" y="139" font-size="12" fill="#94a3b8">One Claude session per dashboard thread</text>
 
   <rect x="428" y="162" width="344" height="58" rx="10" fill="#111827" stroke="#1f293d"/>
   <text x="446" y="187" font-size="15" font-weight="700" fill="#f8fafc">Scheduler</text>
@@ -88,5 +88,5 @@
   </g>
 
   <!-- Footer -->
-  <text x="48" y="524" font-size="13" fill="#94a3b8">Slack connects over Socket Mode, so the server needs no public URL. Claude never sees your Slack tokens or other secrets.</text>
+  <text x="48" y="524" font-size="13" fill="#94a3b8">The dashboard stays on your private network and installs as an app. Claude never sees your tokens or other secrets.</text>
 </svg>

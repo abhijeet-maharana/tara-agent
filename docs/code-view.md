@@ -15,7 +15,7 @@ See what changed in your repos from a phone: each repo's uncommitted changes, th
 
 The same paths answer JSON (`Accept: application/json`) for tools. `GET /code` returns every repo's status.
 
-**Ask.** A diff or file page has a box to ask about it, and a repo's page one to ask about all its changes (Claude gets the list of changed files and reads the diffs itself, read-only). It posts the question as a new thread in the project's Slack channel and starts a conversation there, as if the project `owner` had asked; Claude also gets the diff. Asking needs the browser unlocked on `/unlock` (the approvals key), like deciding approvals.
+**Ask.** A diff or file page has a box to ask about it, and a repo's page one to ask about all its changes (Claude gets the list of changed files and reads the diffs itself, read-only). It opens a new `Run` thread on the dashboard in the repo's project and starts a conversation there, then takes you to its page; Claude also gets the diff. Asking needs the browser unlocked on `/unlock` (the approvals key), like deciding approvals.
 
 ## Configuration
 
@@ -27,7 +27,7 @@ code:
   repos:                        # default: the projects
     - path: ~/Projects/shop
     - path: ~/Projects/tara-agent
-      askIn: shop               # a repo that isn't a project: whose channel "Ask" uses
+      askIn: shop               # a repo that isn't a project: the project "Ask" starts its thread in
       title: tara-agent
     - path: ~/Projects/site
       gitDir: ~/git-copies/site.git   # git data somewhere else (see below)
@@ -60,5 +60,5 @@ A repo that is a project takes its name and title from `.tara/config.json`; othe
 
 - `src/code/repo.ts`: `RepoReader` (status, files, tree, read, diff, search with `git grep --untracked`), path checks, `codeReaders()` from the host config
 - `src/http/code.ts`: the pages
-- `src/http/routes/code.ts`: the API, and `POST /code/<repo>/ask`; `src/http/routes/pages.ts`: the page routes; `src/agent.ts` wires Ask to Slack and the session manager
+- `src/http/routes/code.ts`: the API, and `POST /code/<repo>/ask`; `src/http/routes/pages.ts`: the page routes; `src/agent.ts` wires Ask to a new dashboard thread and the session manager
 - Tests: `test/code.test.ts` (a real temp repo: every change kind, ignored and excluded files, traversal, a symlink out, a copied git dir left untouched, search, pages, Ask)

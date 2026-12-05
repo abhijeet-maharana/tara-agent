@@ -225,21 +225,15 @@ export function serverContext(options: HttpOptions) {
   };
 
   /**
-   * The task working in a session's thread now, else the latest finished one there (newest first). A
-   * reply under a dashboard run's Slack summary (or a card's copy) runs in this session but its task names
-   * the Slack thread, so those aliases count as this session's thread too.
+   * The task working in a session's thread now, else the latest finished one there (newest first).
    */
   const liveTask = (sessionId: string) => {
     const key = options.store.sessionsOverview({ sessionId, limit: 1 })[0]?.threadKey;
     if (!key) return undefined;
-    const keys = new Set([key, ...options.store.aliasesOf(key)]);
     return options.activity
       ?.tasks()
-      .find((t) => t.thread && keys.has(threadKey(t.thread.channel, t.thread.ts)));
+      .find((t) => t.thread && threadKey(t.thread.channel, t.thread.ts) === key);
   };
-
-  /** The owner of an item's project: who a dashboard decision is recorded as. */
-  const owner = (itemId: string) => project(options.store.getItem(itemId)?.project)?.config.owner;
 
   /**
    * Decisions need a person: the browser's approvals cookie, from another device. The agent runs on
@@ -322,7 +316,6 @@ export function serverContext(options: HttpOptions) {
       projects: dash.projects,
       timeZone: dash.timeZone,
       agentName: dash.agentName,
-      slackUrl: dash.slackUrl?.(),
       hostName: dash.hostName,
       // Notices only tell: they aren't waiting for a decision.
       waiting: options.approvals
@@ -377,7 +370,6 @@ export function serverContext(options: HttpOptions) {
     dayPlan,
     liveJobSession,
     liveTask,
-    owner,
     human,
     canDecide,
     adminHeader,

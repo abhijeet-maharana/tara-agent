@@ -126,13 +126,11 @@ export function loadProjects(host: HostConfig, onBroken?: (dir: string, err: Err
       return [];
     }
   });
-  for (const key of ['name', 'slackChannel'] as const) {
-    const seen = new Map<string, string>();
-    for (const p of projects) {
-      const other = seen.get(p.config[key]);
-      if (other) throw new Error(`Projects ${other} and ${p.dir} share the same ${key} "${p.config[key]}"`);
-      seen.set(p.config[key], p.dir);
-    }
+  const seen = new Map<string, string>();
+  for (const p of projects) {
+    const other = seen.get(p.config.name);
+    if (other) throw new Error(`Projects ${other} and ${p.dir} share the same name "${p.config.name}"`);
+    seen.set(p.config.name, p.dir);
   }
   return projects;
 }

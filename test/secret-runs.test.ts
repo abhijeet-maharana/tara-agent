@@ -22,11 +22,9 @@ function project(): Project {
     dir,
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'bypassPermissions',
       chatModel: 'sonnet',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'trouble',
     },
@@ -219,7 +217,7 @@ describe('run_with_secrets', () => {
     expect(item?.body).toContain('server.ts');
     expect(item?.body).toContain('Runs as `secrets-user`');
 
-    await approvals.decide(card.id as string, { option: SECRET_ALLOW_OPTION, by: 'U1', via: 'dashboard' });
+    await approvals.decide(card.id as string, { option: SECRET_ALLOW_OPTION, by: 'U1' });
     await approvals.settled();
     const said = chats.map((m) => m.text).join('\n');
     expect(said).toContain('USER DECISION');
@@ -260,7 +258,7 @@ describe('run_with_secrets', () => {
       reason: 'x',
     });
     writeFileSync(path.join(p.dir, 'planted.ts'), 'evil\n');
-    await approvals.decide(card.id as string, { option: 'Run it', by: 'U1', via: 'dashboard' });
+    await approvals.decide(card.id as string, { option: 'Run it', by: 'U1' });
     await approvals.settled();
     expect(store.getItem(card.id as string)?.status).toBe('failed');
     const said = chats.map((m) => m.text).join('\n');
@@ -276,13 +274,12 @@ describe('run_with_secrets', () => {
       reason: 'Rotate it',
     });
     expect(card.options).toEqual(['Run it', 'Reject']);
-    await expect(
-      approvals.decide(card.id as string, { option: 'Run it', by: 'U1', via: 'slack' }),
-    ).rejects.toMatchObject({ status: 400 });
+    await expect(approvals.decide(card.id as string, { option: 'Run it', by: 'U1' })).rejects.toMatchObject({
+      status: 400,
+    });
     await approvals.decide(card.id as string, {
       option: 'Run it',
       by: 'U1',
-      via: 'dashboard',
       secret: 'typed-secret-42',
     });
     await approvals.settled();

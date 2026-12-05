@@ -46,14 +46,26 @@ import {
   type SecretRuns,
   secretRunNote,
 } from '../secrets/secret-runs.js';
-import type { ChatPort, IncomingMessage, Logger, SlackBlock } from '../sessions/manager.js';
+import type { Block, ChatPort, IncomingMessage, Logger } from '../sessions/manager.js';
 import { threadKey } from '../sessions/manager.js';
-import type { ButtonTap } from '../slack/app.js';
 import { ITEM_STATUSES, type ItemStatus, type Store } from '../store/store.js';
 import type { SignInResult } from '../vault/sign-in.js';
 import { type Vault, VaultError } from '../vault/vault.js';
 
 /** One Claude run that may call tara's MCP tools: where its thread is and what it may ask for. */
+
+/** A press of a `tara:` button on a message in a dashboard thread (`POST /buttons`). */
+export interface ButtonTap {
+  actionId: string;
+  value: string;
+  /** Who pressed it (`dashboard`: an unlocked browser). */
+  user: string;
+  channel: string;
+  messageTs: string;
+  /** Thread the button message sits in. */
+  threadTs?: string;
+}
+
 export interface RunContext {
   project: Project;
   channel: string;
@@ -127,7 +139,7 @@ export const REMINDER_TOOLS_PROMPT = `Later and on a schedule (tara MCP server):
 export const JOB_TOOLS_PROMPT = `- To run one of this channel's scheduled jobs now, call \`run_job\` (\`list_jobs\` shows them). The job runs in its own message in the channel; tell the person it started, don't wait for it.`;
 
 /** Appended to the system prompt of every run that has tara's MCP tools. */
-export const BRIDGE_PROMPT = `Slack tools (tara MCP server):
+export const BRIDGE_PROMPT = `tara tools (tara MCP server):
 - Everything that needs a person goes through \`request_approval\`: a card on the Approvals page and in this thread. There is no other task list. Raise a card for:
   - a decision, before you act (spending money; changing prices, listings, ads, orders or data; publishing; sending messages to other people): the exact proposal and numbers. End your turn without acting.
   - a suggestion worth acting on: approving it means you do it.
@@ -180,8 +192,8 @@ export interface BridgeDeps {
 }
 
 /**
- * Connects Claude runs to Slack beyond plain text: approval buttons (a tap resumes the thread's
- * session with the decision), Allow/Deny permission prompts, and file uploads. Claude reaches it
+ * Connects Claude runs to the dashboard beyond plain text: approval cards (a decision resumes the
+ * thread's session), Allow/Deny permission prompts, and file uploads. Claude reaches it
  * through tara's MCP server, which calls the local API with a per-run token.
  */
 export class Bridge {
@@ -771,7 +783,7 @@ export class Bridge {
     const id = this.newId();
     const title = describeTool(input.tool_name, input.input);
     const preview = JSON.stringify(input.input, null, 1).slice(0, 1_200);
-    const blocks: SlackBlock[] = [
+    const blocks: Block[] = [
       {
         type: 'section',
         text: { type: 'mrkdwn', text: `*🔐 Claude wants to run:* ${title}\n\`\`\`${preview}\`\`\`` },
@@ -824,10 +836,15 @@ export class Bridge {
   }
 
   /** Permission prompts nobody has answered yet. */
-  pendingPermissions(): Array<{ project: string; title: string; at: number }> {
+  pendingPermissions(): Array<{ project: string; title: string; at: number; url: string }> {
     return [...this.permissions.values()]
       .filter((p) => !p.result)
-      .map((p) => ({ project: p.ctx.project.config.name, title: p.title, at: p.at }));
+      .map((p) => ({
+        project: p.ctx.project.config.name,
+        title: p.title,
+        at: p.at,
+        url: `/t/${p.ctx.channel}/${p.ctx.threadTs}`,
+      }));
   }
 
   /** Resolves with the decision, or undefined if none arrived within `waitMs` (callers poll again). */
@@ -853,17 +870,19 @@ export class Bridge {
     });
   }
 
-  /** Handles a tap on any `tara:` button. */
+  /** Handles a tap on a permission prompt's Allow or Deny (approval cards are decided on the Approvals page). */
   async handleButton(tap: ButtonTap): Promise<void> {
-    if (tap.actionId.startsWith('tara:approval:')) return this.approvalTapped(tap);
-    if (tap.actionId === 'tara:perm:allow' || tap.actionId === 'tara:perm:deny')
-      return this.permissionTapped(tap);
-  }
-
-  private allowed(projectName: string, user: string): boolean {
-    const project = this.deps.projects.find((p) => p.config.name === projectName);
-    const users = project?.config.allowedUsers ?? [];
-    return users.length === 0 || users.includes(user);
+    if (tap.actionId !== 'tara:perm:allow' && tap.actionId !== 'tara:perm:deny') return;
+    const pending = this.permissions.get(tap.value);
+    if (!pending || pending.result) return;
+    const allow = tap.actionId === 'tara:perm:allow';
+    await this.decidePermission(
+      tap.value,
+      allow
+        ? { behavior: 'allow', updatedInput: pending.input }
+        : { behavior: 'deny', message: 'Denied by the user.' },
+      `${allow ? '✅ Allowed' : '❌ Denied'} at ${this.time()}`,
+    );
   }
 
   private time(): string {
@@ -872,39 +891,6 @@ export class Bridge {
       hour: '2-digit',
       minute: '2-digit',
     });
-  }
-
-  private async approvalTapped(tap: ButtonTap): Promise<void> {
-    const item = this.deps.store.getItem(tap.value);
-    // `tara:approval:<option>[:<new|continue>]`: the button says where the decision is acted on.
-    const [, , index, mode] = tap.actionId.split(':');
-    const option = item?.options[Number(index)];
-    if (!item || !option) return;
-    const session = mode === 'new' || mode === 'continue' ? mode : undefined;
-    if (!this.allowed(item.project, tap.user)) {
-      this.deps.log.warn(`[${item.project}] approval tap by ${tap.user} ignored (not in allowedUsers)`);
-      return;
-    }
-    await this.deps.approvals
-      .decide(item.id, { option, by: tap.user, via: 'slack', session })
-      .catch((err: Error) => {
-        // Already decided (a double tap, or the dashboard first): nothing to do.
-        if (!(err instanceof ApprovalError && err.status === 409)) throw err;
-      });
-  }
-
-  private async permissionTapped(tap: ButtonTap): Promise<void> {
-    const pending = this.permissions.get(tap.value);
-    if (!pending || pending.result) return;
-    if (!this.allowed(pending.ctx.project.config.name, tap.user)) return;
-    const allow = tap.actionId === 'tara:perm:allow';
-    await this.decidePermission(
-      tap.value,
-      allow
-        ? { behavior: 'allow', updatedInput: pending.input }
-        : { behavior: 'deny', message: `Denied by the user in Slack.` },
-      `${allow ? '✅ Allowed' : '❌ Denied'} by <@${tap.user}> at ${this.time()}`,
-    );
   }
 
   private async decidePermission(id: string, result: PermissionResult, note: string): Promise<void> {
@@ -934,7 +920,7 @@ function asBridgeError(err: unknown): never {
  * Reads a file for `send_file` so that what is uploaded is what was checked. The run's user can change
  * its own folders at any moment: checking a path and reading it later would let it swap a folder for a
  * symlink in between and have tara-agent upload a file only tara-agent can read (its own environment,
- * with the Slack tokens). So the file is opened once (never following a final symlink, never blocking on
+ * with its secrets). So the file is opened once (never following a final symlink, never blocking on
  * a FIFO), the open file is checked (Linux: the path the kernel opened, through /proc/self/fd; elsewhere:
  * the same file still at a path inside the roots), and the upload reads from that same open file.
  */

@@ -67,13 +67,21 @@ export interface PullRequest {
 export interface AttentionSources {
   /** Pending approval items. */
   approvals: () => Item[];
-  permissions?: () => Array<{ project: string; title: string; at: number }>;
+  /** Permission prompts a run waits on: urgent (pushed), since the run is stopped until answered. */
+  permissions?: () => Array<{ project: string; title: string; at: number; url?: string }>;
   jobs: () => AttentionJob[];
   repos?: RepoReader[];
   pullRequests?: () => Promise<PullRequest[]>;
   urgent?: UrgentRule[];
-  /** Red Health checks other than jobs (jobs come from `jobs`). */
-  health?: () => Array<{ key: string; project?: string; name: string; detail: string; since: number }>;
+  /** Confirmed red Health checks other than jobs (jobs come from `jobs`); those not `quiet` are urgent (pushed). */
+  health?: () => Array<{
+    key: string;
+    project?: string;
+    name: string;
+    detail: string;
+    since: number;
+    quiet?: boolean;
+  }>;
 }
 
 const TIER_ORDER: Record<Tier, number> = { urgent: 0, waiting: 1, later: 2 };
@@ -113,10 +121,11 @@ export async function gatherAttention(src: AttentionSources): Promise<Attention>
   for (const p of src.permissions?.() ?? [])
     items.push({
       key: `permission:${p.project}:${p.at}`,
-      tier: 'waiting',
+      tier: 'urgent',
       kind: 'permission',
       project: p.project,
       title: `Permission prompt: ${p.title}`,
+      ...(p.url && { url: p.url }),
       at: p.at,
     });
 
@@ -148,7 +157,7 @@ export async function gatherAttention(src: AttentionSources): Promise<Attention>
   for (const h of src.health?.() ?? [])
     items.push({
       key: `health:${h.key}:${h.since}`,
-      tier: 'waiting',
+      tier: h.quiet ? 'waiting' : 'urgent',
       kind: 'health',
       ...(h.project && { project: h.project }),
       title: `${h.name} has a problem`,

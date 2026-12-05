@@ -59,7 +59,7 @@ describe('transcripts', () => {
     const entries = parseTranscript(jsonl);
     expect(entries.map((e) => e.kind)).toEqual(['user', 'tool', 'assistant']);
     expect(entries[1]).toMatchObject({ summary: 'Bash: curl /health', result: 'ok: true', isError: false });
-    expect(firstPrompt(entries)).toBe('check the <b>redis</b> health');
+    expect(promptTitle(firstPrompt(entries))).toBe('check the <b>redis</b> health');
   });
 
   it('finds the file the way Claude Code names it', () => {
@@ -127,11 +127,9 @@ describe('dashboard pages', () => {
     dir: repo,
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'default',
       chatModel: 'opus',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'trouble',
       title: 'Shop',
@@ -205,7 +203,6 @@ describe('dashboard pages', () => {
         projects: [project],
         timeZone: 'UTC',
         agentName: 'Jarvis',
-        slackUrl: () => 'https://acme.slack.com/',
       },
     });
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -255,11 +252,10 @@ describe('dashboard pages', () => {
     expect(missing.body).toContain('Not found');
   });
 
-  it('shows a transcript with tool calls folded and a Slack thread link', async () => {
+  it('shows a transcript with tool calls folded', async () => {
     const r = await html(`/sessions/${SID}`);
     expect(r.body).toContain('🔧 Bash: curl /health');
     expect(r.body).toContain('Redis is <b>healthy</b>.');
-    expect(r.body).toContain('href="https://acme.slack.com/archives/C1/p1001"');
     expect(r.body).not.toContain('sub-agent chatter');
   });
 
@@ -434,11 +430,9 @@ describe('project tabs', () => {
             dir: '/srv/shop',
             config: {
               name: 'shop',
-              slackChannel: 'C1',
               permissionMode: 'default',
               chatModel: 'opus',
               allowedTools: [],
-              allowedUsers: [],
               billing: 'subscription',
               selfImprove: 'trouble',
               dashboardUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
@@ -511,11 +505,9 @@ describe('project tabs', () => {
       dir: `/srv/${name}`,
       config: {
         name,
-        slackChannel: 'C1',
         permissionMode: 'default',
         chatModel: 'opus',
         allowedTools: [],
-        allowedUsers: [],
         billing: 'subscription',
         selfImprove: 'trouble',
         ...extra,
@@ -781,7 +773,7 @@ describe('models section', () => {
       {
         purpose: 'Voice notes',
         model: 'gemini-a → gemini-b',
-        used: "speech-to-text when Slack didn't transcribe, tried in order",
+        used: 'speech-to-text for voice notes, tried in order',
       },
     ]);
   });
@@ -832,10 +824,9 @@ describe('a running session', () => {
     stepCount: 1,
     text: 'Checking the portal',
   };
-  // A reply under a dashboard run's Slack summary: it runs in the dashboard thread's session, but its
-  // task names the Slack thread.
+  // A reply in a dashboard thread: its task names that thread.
   const WEB_SESSION = '33333333-3333-4333-8444-555555555555';
-  const reply = { ...task, id: 't2', kind: 'chat' as const, thread: { channel: 'C1', ts: '400.1' } };
+  const reply = { ...task, id: 't2', kind: 'chat' as const, thread: { channel: 'web-shop', ts: '300.1' } };
   const stopped: string[] = [];
   let base = '';
   let close = () => {};
@@ -848,7 +839,6 @@ describe('a running session', () => {
       model: 'opus',
       started: true,
     });
-    store.saveThreadAlias('C1:400.1', 'web-shop:300.1');
     store.saveSession({
       threadKey: 'C1:200.1',
       project: 'shop',
@@ -929,7 +919,7 @@ describe('a running session', () => {
     expect(idle).toContain("'/live'");
   });
 
-  it('shows a reply from the Slack summary thread as running on the dashboard session', async () => {
+  it('shows a reply in a dashboard thread as running on its session', async () => {
     const live = (await fetch(`${base}/sessions/${WEB_SESSION}/live`).then((r) => r.json())) as {
       running: boolean;
       task: { id: string };
@@ -1352,7 +1342,7 @@ describe('sessions page', () => {
       '⏱ Form Prep</span>\n<span class="meta"><span class="tag dim">Shop</span><span class="tag">● running</span>',
     );
     expect(page).not.toContain('Project memory');
-    expect(page).toContain('⏱ audit</span><span class="line">Last: a reply in its Slack thread</span>');
+    expect(page).toContain('⏱ audit</span><span class="line">Last: a reply in its thread</span>');
   });
 
   it('groups by day, marks running sessions and can be searched', () => {

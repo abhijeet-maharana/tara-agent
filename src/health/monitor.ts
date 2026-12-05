@@ -1,4 +1,3 @@
-import { openRunThread } from '../scheduler/slack-trigger.js';
 import type { Logger } from '../sessions/manager.js';
 import type { HealthEvent, HealthState, HealthStatus, Store } from '../store/store.js';
 
@@ -10,7 +9,7 @@ export type { HealthStatus };
  */
 export interface Check {
   key: string;
-  /** Whose channel hears about it; unset = tara-agent itself (host `health.alertProject`). */
+  /** The project it is about; unset = tara-agent itself. */
   project?: string;
   /** The section it shows under, e.g. "tara-agent", "Jobs", "Services". */
   group: string;
@@ -19,7 +18,7 @@ export interface Check {
   /** One plain line: what is wrong, or what was seen when fine. */
   detail: string;
   link?: string;
-  /** Never posted to Slack (it already has its own message there, e.g. a job's ❌ reply). */
+  /** Shown on the pages only, never pushed (a slow problem, or one told elsewhere, e.g. a failed job). */
   quiet?: boolean;
 }
 
@@ -28,7 +27,7 @@ export interface CheckView extends Check {
   since: number;
   /** Times it turned red in the last 7 days. */
   outages: number;
-  /** Red, but not yet confirmed (a second check in a row makes it count and alerts). */
+  /** Red, but not yet confirmed (a second check in a row makes it count). */
   unconfirmed?: boolean;
 }
 
@@ -55,39 +54,16 @@ export interface HealthSnapshot {
   counts: Record<HealthStatus, number>;
 }
 
-/** Where alerts about a project (or, with undefined, about tara-agent) go. */
-export interface AlertTarget {
-  /** Project name: the day's `Run Health Alert` thread is the project's. */
-  name: string;
-  title: string;
-  channel: string;
-  owner?: string;
-}
-
 export interface MonitorDeps {
   sources: () => HealthSource[];
-  store: Pick<
-    Store,
-    'healthStates' | 'saveHealthState' | 'dropHealthState' | 'healthEvents' | 'dayThread' | 'saveDayThread'
-  >;
-  chat?: { post(channel: string, threadTs: string | undefined, text: string): Promise<string> };
-  /** Undefined: alerts about that project go nowhere. */
-  target: (project: string | undefined) => AlertTarget | undefined;
-  alerts: boolean;
-  timeZone: string;
+  store: Pick<Store, 'healthStates' | 'saveHealthState' | 'dropHealthState' | 'healthEvents'>;
   log: Logger;
   intervalMs: number;
   now?: () => number;
-  /** Red this many checks in a row before it counts (and alerts). Default 2: one blip says nothing. */
+  /** Red this many checks in a row before it counts. Default 2: one blip says nothing. */
   confirmAfter?: number;
   /** Each source gets this long. */
   timeoutMs?: number;
-  /**
-   * The check that says this machine can reach the internet. While it is red (and one check after),
-   * it is the only alert posted: the others would only repeat it. Those held back are posted later
-   * if they are still red once the internet is back, like any alert that couldn't be posted.
-   */
-  offlineKey?: string;
 }
 
 const WEEK_MS = 7 * 86_400_000;
@@ -152,8 +128,8 @@ export function parseProjectChecks(body: unknown, sourceId: string, project: str
 /**
  * Runs every source on an interval and keeps the latest answers for the page. A check counts as red
  * only after `confirmAfter` red checks in a row; that change, and its recovery, are stored (the history
- * on the page) and posted once in Slack. The confirmed state lives in the database, so a restart
- * neither repeats an alert nor misses a recovery.
+ * on the page). The confirmed state lives in the database, so a restart keeps it. A confirmed red check
+ * is on the Inbox (src/http/attention.ts), pushed unless `quiet`.
  */
 export class HealthMonitor {
   private latest: HealthSnapshot | undefined;
@@ -164,13 +140,7 @@ export class HealthMonitor {
   private readonly redStreak = new Map<string, number>();
   /** When those checks first turned red: a confirmed outage dates from its first red check. */
   private readonly firstRed = new Map<string, number>();
-  /** Day threads being opened, so two alerts at once share one. */
-  private readonly opening = new Map<string, Promise<string>>();
   private readonly now: () => number;
-  /** The internet check (`offlineKey`) was red on the last check. */
-  private wasOffline = false;
-  /** Alerts other than the internet check's wait for this check (offline now or just back). */
-  private holding = false;
 
   constructor(private readonly deps: MonitorDeps) {
     this.now = deps.now ?? Date.now;
@@ -259,10 +229,6 @@ export class HealthMonitor {
         seen.add(c.key);
         checks.push(c);
       }
-    // Offline now or on the last check: everything else is held back (see `offlineKey`).
-    const offline = checks.some((c) => c.key === this.deps.offlineKey && c.status === 'bad');
-    this.holding = offline || this.wasOffline;
-    this.wasOffline = offline;
     // A red check that a source no longer lists (a job that recovered, a removed probe) is fine again,
     // but only if that source answered: one that couldn't be read says nothing about its checks.
     const answered = results.filter((r) => !r.failed).map((r) => `${r.source.id}:`);
@@ -271,7 +237,7 @@ export class HealthMonitor {
         if (state.status !== 'ok') {
           const source = results.find((r) => key.startsWith(`${r.source.id}:`))?.source;
           const name = state.label ?? key.slice(key.lastIndexOf(':') + 1);
-          await this.apply({ key, project: source?.project, group: '', name, status: 'ok', detail: '' }, at);
+          this.apply({ key, project: source?.project, group: '', name, status: 'ok', detail: '' }, at);
         }
         this.states.delete(key);
         this.deps.store.dropHealthState(key);
@@ -283,7 +249,7 @@ export class HealthMonitor {
 
     const views: CheckView[] = [];
     for (const c of checks) {
-      const unconfirmed = await this.apply(c, at);
+      const unconfirmed = this.apply(c, at);
       const state = this.states.get(c.key);
       views.push({
         ...c,
@@ -300,7 +266,7 @@ export class HealthMonitor {
   }
 
   /** Moves a check's confirmed state; returns true when it is red but not confirmed yet. */
-  private async apply(c: Check, at: number): Promise<boolean> {
+  private apply(c: Check, at: number): boolean {
     const prev = this.states.get(c.key);
     let since = at;
     if (c.status === 'bad' && prev?.status !== 'bad') {
@@ -314,107 +280,18 @@ export class HealthMonitor {
     this.firstRed.delete(c.key);
     const label = c.group ? `${c.name} (${c.group})` : c.name;
     if (prev?.status === c.status) {
-      // Red but never posted (Slack or the internet was down, or it was held back): try again.
-      const retried =
-        c.status === 'bad' &&
-        !prev.alerted &&
-        this.mayAlert(c) &&
-        (await this.alert(c, 'bad', prev.since, at, true));
-      if (retried || prev.detail !== c.detail || prev.label !== label) {
+      if (prev.detail !== c.detail || prev.label !== label) {
         prev.detail = c.detail;
         prev.label = label;
-        if (retried) prev.alerted = true;
         this.deps.store.saveHealthState(c.key, prev, false);
       }
       return false;
     }
     // First sight of a check that is fine: remembered quietly, not an event.
-    const next: HealthState = { status: c.status, since, detail: c.detail, label, alerted: false };
-    if (!prev && c.status !== 'bad') {
-      this.states.set(c.key, next);
-      this.deps.store.saveHealthState(c.key, next, false);
-      return false;
-    }
-    if (c.status === 'bad' && this.mayAlert(c)) next.alerted = await this.alert(c, 'bad', since, at);
-    // The internet check's red alert can rarely be posted (no internet), so its recovery says it instead.
-    if (prev?.status === 'bad' && (prev.alerted || c.key === this.deps.offlineKey))
-      await this.alert(c, 'recovered', prev.since, at);
+    const next: HealthState = { status: c.status, since, detail: c.detail, label };
     this.states.set(c.key, next);
-    this.deps.store.saveHealthState(c.key, next, true);
+    this.deps.store.saveHealthState(c.key, next, Boolean(prev) || c.status === 'bad');
     return false;
-  }
-
-  /** "01:53" in the monitor's time zone, with the day ("Thu 27 Nov 22:58") when not on `ref`'s day. */
-  private clock(t: number, ref: number): string {
-    const timeZone = this.deps.timeZone;
-    const day = (x: number) => new Intl.DateTimeFormat('en-CA', { timeZone }).format(x);
-    const hm = new Intl.DateTimeFormat('en-GB', {
-      timeZone,
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).format(t);
-    if (day(t) === day(ref)) return hm;
-    return `${new Intl.DateTimeFormat('en-GB', { timeZone, weekday: 'short', day: 'numeric', month: 'short' }).format(t)} ${hm}`;
-  }
-
-  /** A red check may be posted now: not quiet, and not held back while offline. */
-  private mayAlert(c: Check): boolean {
-    return !c.quiet && (!this.holding || c.key === this.deps.offlineKey);
-  }
-
-  /**
-   * `since`: when it turned red. A `bad` alert says since when (and for how long when `late`: posted after
-   * an outage or a failed post); a recovery says from when to when.
-   */
-  private async alert(
-    c: Check,
-    kind: 'bad' | 'recovered',
-    since: number,
-    at: number,
-    late = false,
-  ): Promise<boolean> {
-    const { chat, alerts } = this.deps;
-    const target = this.deps.target(c.project);
-    if (!alerts || !chat || !target) return false;
-    const what = c.group ? `*${c.name}* (${c.group})` : `*${c.name}*`;
-    const text =
-      kind === 'bad'
-        ? `${target.owner ? `<@${target.owner}> ` : ''}❌ ${what}: ${c.detail} (${late ? 'red ' : ''}since ${this.clock(since, at)}${late ? `, ${ago(at - since)}` : ''})`
-        : `✅ ${what} is fine again after ${ago(at - since)} (${this.clock(since, at)}–${this.clock(at, at)})${c.detail ? `: ${c.detail}` : ''}`;
-    try {
-      const ts = await this.dayThread(target);
-      await chat.post(target.channel, ts, text);
-      return true;
-    } catch (err) {
-      this.deps.log.warn(`Health alert not posted for ${c.key}: ${(err as Error).message}`);
-      return false;
-    }
-  }
-
-  /**
-   * The day's `Run Health Alert` thread in the target's channel, opened by its first alert: like every
-   * message tara starts in a channel, a `Run <Name>` one, with the alerts and recoveries in its thread.
-   */
-  private async dayThread(target: AlertTarget): Promise<string> {
-    const at = new Date(this.now());
-    const day = new Intl.DateTimeFormat('en-CA', { timeZone: this.deps.timeZone }).format(at);
-    // Not `:health:` (the old `📌 Health` threads), so today's alerts move to the new thread at once.
-    const key = `${target.name}:health-alert:${day}`;
-    const known = this.deps.store.dayThread(key);
-    if (known && known.channel === target.channel) return known.ts;
-    let opening = this.opening.get(key);
-    if (!opening) {
-      const chat = this.deps.chat as NonNullable<MonitorDeps['chat']>;
-      opening = openRunThread(chat, target.channel, 'Health Alert')
-        .then((ts) => {
-          this.deps.store.saveDayThread(key, target.channel, ts);
-          return ts;
-        })
-        .finally(() => this.opening.delete(key));
-      this.opening.set(key, opening);
-    }
-    return opening;
   }
 
   /** A check's name for the history: as last shown, or as remembered for a check no longer listed. */

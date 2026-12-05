@@ -5,7 +5,7 @@
 #   sudo systemctl daemon-reload && sudo systemctl enable --now tara-agent
 #   journalctl -u tara-agent -f
 [Unit]
-Description=tara-agent (Slack threads and schedules for Claude Code)
+Description=tara-agent (dashboard threads and schedules for Claude Code)
 After=network-online.target
 Wants=network-online.target
 
@@ -17,7 +17,7 @@ Group=tara
 UMask=0002
 # Where the tara-agent checkout lives (tara needs read access only).
 WorkingDirectory=/opt/tara-agent
-# SLACK_BOT_TOKEN, SLACK_APP_TOKEN, optional ANTHROPIC_API_KEY / TARA_HTTP_TOKEN.
+# TARA_HTTP_TOKEN, TARA_ADMIN_TOKEN, optional ANTHROPIC_API_KEY.
 # Root-only (chmod 600): systemd reads it before switching to tara.
 EnvironmentFile=/etc/tara-agent.env
 Environment=PATH=/home/tara/.local/bin:/usr/local/bin:/usr/bin:/bin

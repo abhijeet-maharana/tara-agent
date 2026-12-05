@@ -33,7 +33,7 @@ import { startHttpServer } from '../src/http/server.js';
 import type { Task } from '../src/runner/activity.js';
 import type { JobInfo, Scheduler } from '../src/scheduler/scheduler.js';
 import { Store, type StoredRun } from '../src/store/store.js';
-import { FakeChat, testHost } from './fakes.js';
+import { testHost } from './fakes.js';
 
 const quiet = { info() {}, warn() {}, error() {} };
 const project = (over: Record<string, unknown> = {}): Project => ({
@@ -41,7 +41,6 @@ const project = (over: Record<string, unknown> = {}): Project => ({
   config: projectConfigSchema.parse({
     name: 'shop',
     title: 'Shop',
-    slackChannel: 'C0SHOP',
     owner: 'U0OWNER',
     ...over,
   }),
@@ -87,10 +86,9 @@ describe('parseProjectChecks', () => {
 });
 
 describe('HealthMonitor', () => {
-  const setup = (opts: { store?: Store; alerts?: boolean; t?: { now: number } } = {}) => {
+  const setup = (opts: { store?: Store; t?: { now: number } } = {}) => {
     const t = opts.t ?? { now: Date.parse('2026-11-13T09:00:00Z') };
     const store = opts.store ?? new Store(':memory:', () => t.now);
-    const chat = new FakeChat();
     let checks: Check[] = [];
     let fail: string | undefined;
     const source: HealthSource = {
@@ -105,11 +103,6 @@ describe('HealthMonitor', () => {
     const deps: MonitorDeps = {
       sources: () => [source],
       store,
-      chat,
-      target: (p) =>
-        p === 'shop' || !p ? { name: 'shop', title: 'Shop', channel: 'C0SHOP', owner: 'U0OWNER' } : undefined,
-      alerts: opts.alerts ?? true,
-      timeZone: 'UTC',
       log: quiet,
       intervalMs: 60_000,
       now: () => t.now,
@@ -131,7 +124,6 @@ describe('HealthMonitor', () => {
     return {
       t,
       store,
-      chat,
       monitor,
       set,
       clear: () => {
@@ -147,36 +139,27 @@ describe('HealthMonitor', () => {
     };
   };
 
-  it("alerts once after two red checks in a row, in the day's Run Health Alert thread, and once when fixed", async () => {
+  it('confirms a red check after two in a row, dated from the first, and records it and the recovery', async () => {
     const h = setup();
     h.set('ok', 'WORKING');
     await h.tick();
     h.set('bad', 'session FAILED');
     const first = await h.tick();
     expect(first.checks[0]).toMatchObject({ status: 'bad', unconfirmed: true });
-    expect(h.chat.posts).toEqual([]);
     expect(first.counts.bad).toBe(1);
+    expect(h.monitor.history()).toEqual([]);
 
-    await h.tick();
-    await h.tick();
-    expect(h.chat.texts()).toEqual([
-      'Run Health Alert',
-      '<@U0OWNER> ❌ *WhatsApp* (Services): session FAILED (since 09:10)',
-    ]);
-    expect(h.chat.posts[1]?.thread).toBe(h.chat.posts[0]?.ts);
+    const second = await h.tick();
+    expect(second.checks[0]).toMatchObject({ status: 'bad', since: Date.parse('2026-11-13T09:10:00Z') });
+    expect(second.checks[0]?.unconfirmed).toBeUndefined();
 
     h.set('ok', 'WORKING');
     await h.tick();
-    expect(h.chat.texts().at(-1)).toBe(
-      '✅ *WhatsApp* (Services) is fine again after 15m (09:10–09:25): WORKING',
-    );
-    // One root message for the day, in the channel's `Run <Name>` format; everything else in its thread.
-    expect(h.chat.posts.filter((p) => p.thread === '').map((p) => p.text)).toEqual(['Run Health Alert']);
     expect(h.monitor.history().map((e) => e.status)).toEqual(['ok', 'bad']);
     expect(h.monitor.label('project:shop:Services:WhatsApp')).toBe('WhatsApp (Services)');
   });
 
-  it('does not alert for one blip, for quiet checks, or when alerts are off', async () => {
+  it('does not count one blip', async () => {
     const h = setup();
     h.set('ok');
     await h.tick();
@@ -184,37 +167,23 @@ describe('HealthMonitor', () => {
     await h.tick();
     h.set('ok');
     await h.tick();
-    h.set('bad', 'known', { quiet: true });
-    await h.tick();
-    await h.tick();
-    expect((await h.tick()).checks[0]).toMatchObject({ status: 'bad' });
-    expect(h.chat.posts).toEqual([]);
-
-    const off = setup({ alerts: false });
-    off.set('bad');
-    await off.tick();
-    await off.tick();
-    expect(off.chat.posts).toEqual([]);
+    expect(h.monitor.history()).toEqual([]);
   });
 
-  it('remembers across a restart: no second alert, and the recovery still comes', async () => {
+  it('remembers across a restart: a confirmed red check stays red from when it began', async () => {
     const h = setup();
     h.set('bad', 'down');
     await h.tick();
     await h.tick();
-    expect(h.chat.posts).toHaveLength(2);
 
     const again = setup({ store: h.store, t: h.t });
     again.set('bad', 'down');
-    await again.tick();
-    await again.tick();
-    expect(again.chat.posts).toEqual([]);
+    const view = await again.tick();
+    expect(view.checks[0]).toMatchObject({ status: 'bad', since: Date.parse('2026-11-13T09:05:00Z') });
+    expect(view.checks[0]?.unconfirmed).toBeUndefined();
     again.set('ok', 'up');
     await again.tick();
-    // Same day: the thread opened before the restart is reused.
-    expect(again.chat.posts.map((p) => [p.thread, p.text])).toEqual([
-      [h.chat.posts[0]?.ts, '✅ *WhatsApp* (Services) is fine again after 20m (09:05–09:25): up'],
-    ]);
+    expect(again.monitor.history().map((e) => e.status)).toEqual(['ok', 'bad']);
   });
 
   it("treats a check its source stops listing as fixed, but not when the source can't be read", async () => {
@@ -226,12 +195,12 @@ describe('HealthMonitor', () => {
     const unreachable = await h.tick();
     expect(unreachable.sources[0]?.error).toBe('ECONNREFUSED');
     expect(unreachable.checks.map((c) => c.key)).toEqual(['project:shop:unreachable']);
-    expect(h.chat.texts().some((t) => t.includes('fine again'))).toBe(false);
+    expect(h.store.healthStates().get('project:shop:Services:WhatsApp')?.status).toBe('bad');
 
     h.failWith(undefined);
     h.clear();
     await h.tick();
-    expect(h.chat.texts().at(-1)).toBe('✅ *WhatsApp (Services)* is fine again after 15m (09:05–09:20)');
+    expect(h.monitor.history()[0]).toMatchObject({ key: 'project:shop:Services:WhatsApp', status: 'ok' });
     expect(h.store.healthStates().has('project:shop:Services:WhatsApp')).toBe(false);
   });
 
@@ -239,9 +208,6 @@ describe('HealthMonitor', () => {
     const monitor = new HealthMonitor({
       sources: () => [{ id: 'slow', title: 'Slow', run: () => new Promise(() => {}) }],
       store: new Store(':memory:'),
-      target: () => undefined,
-      alerts: false,
-      timeZone: 'UTC',
       log: quiet,
       intervalMs: 60_000,
       timeoutMs: 20,
@@ -252,137 +218,6 @@ describe('HealthMonitor', () => {
       status: 'bad',
       detail: 'Could not check: no answer in 0s',
     });
-  });
-
-  it('names the day when an outage began on another day', async () => {
-    const h = setup({ t: { now: Date.parse('2026-11-12T23:50:00Z') } });
-    h.set('bad', 'down');
-    await h.tick();
-    await h.tick();
-    expect(h.chat.texts().at(-1)).toBe('<@U0OWNER> ❌ *WhatsApp* (Services): down (since Thu 12 Nov 23:55)');
-    h.set('ok', 'up');
-    await h.tick();
-    expect(h.chat.texts().at(-1)).toBe(
-      '✅ *WhatsApp* (Services) is fine again after 10m (Thu 12 Nov 23:55–00:05): up',
-    );
-  });
-
-  it("posts an alert that couldn't be posted on a later check, with how long it has been red", async () => {
-    const h = setup();
-    const post = h.chat.post.bind(h.chat);
-    h.chat.post = async () => {
-      throw new Error('getaddrinfo EAI_AGAIN slack.com');
-    };
-    h.set('bad', 'backup failed');
-    await h.tick();
-    await h.tick();
-    expect(h.chat.posts).toEqual([]);
-    expect(h.store.healthStates().get('project:shop:Services:WhatsApp')?.alerted).toBe(false);
-
-    h.chat.post = post;
-    await h.tick();
-    await h.tick();
-    expect(h.chat.texts()).toEqual([
-      'Run Health Alert',
-      '<@U0OWNER> ❌ *WhatsApp* (Services): backup failed (red since 09:05, 10m)',
-    ]);
-    h.set('ok', 'fine');
-    await h.tick();
-    expect(h.chat.texts().at(-1)).toBe(
-      '✅ *WhatsApp* (Services) is fine again after 20m (09:05–09:25): fine',
-    );
-  });
-
-  it('while offline posts only the internet check; what is still red once back follows', async () => {
-    const t = { now: Date.parse('2026-11-13T09:00:00Z') };
-    const chat = new FakeChat();
-    const status: Record<string, Check['status']> = { internet: 'ok', cert: 'ok', waha: 'ok' };
-    const monitor = new HealthMonitor({
-      sources: () => [
-        {
-          id: 'tara',
-          title: 'tara',
-          run: async () =>
-            Object.entries(status).map(([name, s]) => ({
-              key: `tara:${name}`,
-              group: 'tara',
-              name,
-              status: s,
-              detail: s === 'ok' ? 'fine' : 'down',
-            })),
-        },
-      ],
-      store: new Store(':memory:', () => t.now),
-      chat,
-      target: () => ({ name: 'shop', title: 'Shop', channel: 'C0SHOP' }),
-      alerts: true,
-      timeZone: 'UTC',
-      log: quiet,
-      intervalMs: 60_000,
-      now: () => t.now,
-      offlineKey: 'tara:internet',
-    });
-    const tick = async () => {
-      t.now += 300_000;
-      await monitor.check();
-    };
-    await tick();
-    Object.assign(status, { internet: 'bad', cert: 'bad', waha: 'bad' });
-    await tick();
-    await tick();
-    expect(chat.texts()).toEqual(['Run Health Alert', '❌ *internet* (tara): down (since 09:10)']);
-
-    // Back online: the cert check recovers with it, WhatsApp stays down. One check's grace, then WhatsApp.
-    Object.assign(status, { internet: 'ok', cert: 'ok' });
-    await tick();
-    expect(chat.texts().slice(2)).toEqual([
-      '✅ *internet* (tara) is fine again after 10m (09:10–09:20): fine',
-    ]);
-    await tick();
-    expect(chat.texts().slice(3)).toEqual(['❌ *waha* (tara): down (red since 09:10, 15m)']);
-  });
-
-  it("says the internet is back even when its red alert couldn't be posted", async () => {
-    const h = setup();
-    const post = h.chat.post.bind(h.chat);
-    let online = false;
-    h.chat.post = (...a) => (online ? post(...a) : Promise.reject(new Error('EAI_AGAIN')));
-    const monitor = new HealthMonitor({
-      sources: () => [
-        {
-          id: 'tara',
-          title: 'tara',
-          run: async () => [
-            {
-              key: 'tara:internet',
-              group: 'tara',
-              name: 'Internet',
-              status: online ? 'ok' : 'bad',
-              detail: '',
-            },
-          ],
-        },
-      ],
-      store: h.store,
-      chat: h.chat,
-      target: () => ({ name: 'shop', title: 'Shop', channel: 'C0SHOP' }),
-      alerts: true,
-      timeZone: 'UTC',
-      log: quiet,
-      intervalMs: 60_000,
-      now: () => h.t.now,
-      offlineKey: 'tara:internet',
-    });
-    await monitor.check();
-    h.t.now += 300_000;
-    await monitor.check();
-    h.t.now += 1_800_000;
-    online = true;
-    await monitor.check();
-    expect(h.chat.texts()).toEqual([
-      'Run Health Alert',
-      '✅ *Internet* (tara) is fine again after 35m (09:00–09:35)',
-    ]);
   });
 });
 
@@ -584,9 +419,8 @@ describe('jobChecks', () => {
 describe('agentChecks', () => {
   const now = Date.parse('2026-11-13T09:00:00Z');
   const deps = (over: Partial<AgentDeps> = {}): AgentDeps => ({
-    agentName: 'Jarvis',
+    agentName: 'Agent',
     host: testHost(),
-    slack: () => ({ state: 'connected', since: now - 3_600_000, lastEventAt: now - 120_000 }),
     tasks: () => [],
     usage: () => ({ status: 'allowed', utilization: 0.42 }),
     runsSince: () => [],
@@ -599,7 +433,6 @@ describe('agentChecks', () => {
 
   it('is all green on a quiet, healthy host', async () => {
     expect(byName(await agentChecks(deps()))).toEqual({
-      Slack: ['ok', 'Connected for 1h · last message 2m ago'],
       'Claude runs': ['ok', 'No runs in the last 6h'],
       'Usage limit': ['ok', '42% of the window used'],
       'Running now': ['ok', 'Nothing running'],
@@ -633,7 +466,7 @@ describe('agentChecks', () => {
     expect(failed['Database backup']).toEqual(['bad', 'The last copy failed: disk I/O error']);
   });
 
-  it('turns red for a lost Slack link, failing CLI, usage limit, stuck runs and a full disk', async () => {
+  it('turns red for a failing CLI, usage limit, stuck runs and a full disk', async () => {
     const stuck = {
       id: 't',
       project: 'shop',
@@ -647,7 +480,6 @@ describe('agentChecks', () => {
     const c = byName(
       await agentChecks(
         deps({
-          slack: () => ({ state: 'reconnecting', since: now - 600_000 }),
           runsSince: () => [
             run('error', now, { error: 'Not logged in' }),
             run('error', now - 1),
@@ -659,7 +491,6 @@ describe('agentChecks', () => {
         }),
       ),
     );
-    expect(c.Slack).toEqual(['bad', 'Reconnecting for 10m']);
     // Two errors in a row (then a limit) isn't the CLI failing yet; the limit is its own row.
     expect(c['Claude runs']).toEqual(['ok', '4 in the last 6h, 3 errors']);
     expect(c['Usage limit']?.[0]).toBe('bad');
@@ -676,7 +507,7 @@ describe('agentChecks', () => {
     expect((await mac('critical'))?.[0]).toBe('bad');
   });
 
-  it('shows the Claude login amber three days before it ends, red once it ended, never alerting', async () => {
+  it('shows the Claude login amber three days before it ends, red (pushed) once it ended', async () => {
     const login = (over: Partial<ClaudeLogin>) => async (): Promise<ClaudeLogin> => ({
       loggedIn: true,
       user: 'tara',
@@ -699,7 +530,7 @@ describe('agentChecks', () => {
     ]);
     // Slack hears about it from the daily reminder, never from a health alert.
     const rows = await agentChecks(deps({ claudeLogin: login({ endsAt: now - 1 }) }));
-    expect(rows.find((c) => c.name === 'Claude login')?.quiet).toBe(true);
+    expect(rows.find((c) => c.name === 'Claude login')?.quiet).toBeUndefined();
     expect(await check({ endsAt: now - 3_600_000 })).toEqual([
       'bad',
       'Ended 1h ago (Fri 13 Nov, 08:00) · log in again as tara: claude auth login',
@@ -827,18 +658,18 @@ describe('internetProbe', () => {
     const urls: string[] = [];
     const fetcher = (async (url: string) => {
       urls.push(url);
-      if (url.includes('slack')) throw dnsDown;
+      if (url.includes('github')) throw dnsDown;
       return new Response(null, { status: 404 });
     }) as unknown as typeof fetch;
     expect(await internetProbe(fetcher)).toBeUndefined();
-    expect(urls).toEqual(['https://slack.com', 'https://api.anthropic.com']);
+    expect(urls).toEqual(['https://api.anthropic.com', 'https://github.com']);
   });
 
   it('says why when neither answers', async () => {
     const fetcher = (async () => {
       throw dnsDown;
     }) as unknown as typeof fetch;
-    expect(await internetProbe(fetcher)).toBe('slack.com: EAI_AGAIN · api.anthropic.com: EAI_AGAIN');
+    expect(await internetProbe(fetcher)).toBe('api.anthropic.com: EAI_AGAIN · github.com: EAI_AGAIN');
   });
 });
 
@@ -867,7 +698,7 @@ describe('projectChecks and sources', () => {
       agent: async () => [],
       projects: [
         project({ healthUrl: 'http://127.0.0.1:1/c' }),
-        { dir: '/b', config: projectConfigSchema.parse({ name: 'blog', slackChannel: 'C0BLOG' }) },
+        { dir: '/b', config: projectConfigSchema.parse({ name: 'blog' }) },
       ],
       jobs: () => [],
     });
@@ -898,9 +729,6 @@ describe('Health in the dashboard', () => {
         },
       ],
       store,
-      target: () => undefined,
-      alerts: false,
-      timeZone: 'UTC',
       log: quiet,
       intervalMs: 60_000,
       confirmAfter: 1,
@@ -955,7 +783,7 @@ describe('Health in the dashboard', () => {
     expect(items).toEqual([
       expect.objectContaining({
         kind: 'health',
-        tier: 'waiting',
+        tier: 'urgent',
         title: 'WhatsApp has a problem',
         url: '/health',
       }),

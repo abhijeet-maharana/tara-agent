@@ -19,7 +19,7 @@ import { type VmHostSample, vmHostChecks } from './vmhost.js';
 const FAILED = ['failed', 'error', 'timeout', 'limit', 'blocked', 'over-budget'];
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-/** Days before the Claude login ends that it shows amber (the Slack reminder starts then too). */
+/** Days before the Claude login ends that it shows amber. */
 const LOGIN_WARN_DAYS = 3;
 /** The same for a year-long `claude setup-token` token. */
 const TOKEN_WARN_DAYS = 30;
@@ -44,19 +44,11 @@ const firstLine = (s: string | undefined, max = 160) => {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 };
 
-export interface SlackLink {
-  state: string;
-  since: number;
-  /** When the last Slack event arrived. */
-  lastEventAt?: number;
-}
-
 export interface AgentDeps {
   agentName: string;
   host: Pick<HostConfig, 'concurrency' | 'jobConcurrency' | 'stateDir' | 'browsers'> & {
     health: Pick<HostConfig['health'], 'stuckMinutes' | 'diskWarnPercent' | 'diskBadPercent'>;
   };
-  slack?: () => SlackLink;
   tasks: () => Task[];
   usage: () => RateLimit | undefined;
   runsSince: (since: number) => RunStat[];
@@ -161,11 +153,8 @@ export function machine(stateDir: string | undefined, dbFile?: string): MachineN
   };
 }
 
-/** tara-agent itself: Slack, Claude runs, usage, stuck runs, the machine, browsers. */
-/** The internet check's key: the monitor's `offlineKey`, so one outage is one alert, not one per check. */
-export const INTERNET_KEY = 'tara:internet';
-/** What tara-agent can't work without: Slack and the Claude API. Any HTTP answer means online. */
-const INTERNET_URLS = ['https://slack.com', 'https://api.anthropic.com'];
+/** What tara-agent can't work without: the Claude API (and GitHub, a second opinion). Any HTTP answer means online. */
+const INTERNET_URLS = ['https://api.anthropic.com', 'https://github.com'];
 
 /** Undefined when one of `INTERNET_URLS` answers (any status); else why none did, e.g. `EAI_AGAIN`. */
 export async function internetProbe(
@@ -186,6 +175,7 @@ export async function internetProbe(
   return errors.includes(undefined) ? undefined : errors.join(' · ');
 }
 
+/** tara-agent itself: the internet, Claude runs, usage, stuck runs, the machine, browsers. */
 export async function agentChecks(d: AgentDeps): Promise<Check[]> {
   const at = d.now();
   const group = d.agentName;
@@ -199,21 +189,8 @@ export async function agentChecks(d: AgentDeps): Promise<Check[]> {
       'internet',
       'Internet',
       error ? 'bad' : 'ok',
-      error ? `Can't reach Slack or the Claude API: ${error}` : 'Slack and the Claude API answer',
+      error ? `Can't reach the Claude API or GitHub: ${error}` : 'The Claude API and GitHub answer',
     );
-  }
-
-  if (d.slack) {
-    const s = d.slack();
-    const last = s.lastEventAt ? ` · last message ${ago(at - s.lastEventAt)} ago` : '';
-    if (s.state === 'connected') add('slack', 'Slack', 'ok', `Connected for ${ago(at - s.since)}${last}`);
-    else
-      add(
-        'slack',
-        'Slack',
-        'bad',
-        `${s.state[0]?.toUpperCase()}${s.state.slice(1)} for ${ago(at - s.since)}${last}`,
-      );
   }
 
   const skipped = d.skippedProjects?.() ?? [];
@@ -301,7 +278,7 @@ export async function agentChecks(d: AgentDeps): Promise<Check[]> {
   else add('usage', 'Usage limit', 'ok', 'No limit reported lately');
 
   // Claude login: it renews itself until a hard end about 30 days after logging in, then every run fails.
-  // Shown here only (`quiet`): Slack hears about it from the daily reminder (health/login-reminder.ts).
+  // Red pushes a notification (src/http/attention.ts): every run fails until it is fixed.
   const login = await d.claudeLogin?.();
   if (login) {
     const user = login.user ?? 'the run user';
@@ -309,7 +286,7 @@ export async function agentChecks(d: AgentDeps): Promise<Check[]> {
       ? `make a new one as ${user} (claude setup-token) and write it to the token file (TARA_CLAUDE_OAUTH_TOKEN_FILE)`
       : `log in again as ${user}: claude auth login`;
     const add = (status: HealthStatus, detail: string) =>
-      out.push({ key: 'tara:login', group, name: 'Claude login', status, detail, quiet: true });
+      out.push({ key: 'tara:login', group, name: 'Claude login', status, detail });
     if (login.error) add('warn', `Can't read the login file: ${login.error}`);
     else if (!login.loggedIn) add('bad', `Not logged in · ${fix}`);
     else if (login.endsAt === undefined) add('ok', 'Logged in');
@@ -459,7 +436,7 @@ export function jobChecks(d: JobsDeps): Check[] {
       name: 'Jobs file',
       status: 'bad',
       detail: `.tara/jobs.json didn't load (the previous jobs keep running): ${firstLine(fileError.message, 300)}`,
-      quiet: true, // in the logs and on the dashboard; nothing goes to Slack for it
+      quiet: true, // in the logs and on the dashboard; not pushed
     });
 
   let failing = 0;
@@ -478,7 +455,7 @@ export function jobChecks(d: JobsDeps): Check[] {
       name: job.name,
       status: streak >= d.failingAfter ? 'bad' : 'warn',
       detail: `${streak === 1 ? 'Failed its last run' : `Failed ${streak} runs in a row`} (${ago(at - last.endedAt)} ago)${why ? `: ${why}` : ''}`,
-      // One failure already has its ❌ reply in the job's thread; a streak is worth its own alert.
+      // The Inbox already lists a failed job (attention's `job-failing`); this only adds the streak.
       quiet: streak < d.failingAfter,
     });
   }
@@ -528,7 +505,7 @@ export function jobChecks(d: JobsDeps): Check[] {
       name: 'Skill size',
       status: 'warn',
       detail: `${long.length} ${long.length === 1 ? 'skill is' : 'skills are'} over ${k(SKILL_MAX_CHARS)} characters, and every run reads all of it: ${shown.join(', ')}${long.length > 5 ? `, +${long.length - 5} more` : ''}. Tidy it: rules in place, detail in references/`,
-      quiet: true, // a slow problem: the page shows it, Slack doesn't need to
+      quiet: true, // a slow problem: the page shows it, no push
     });
   }
 

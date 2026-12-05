@@ -165,7 +165,7 @@ describe('RepoReader', () => {
 describe('Code pages and API', () => {
   const project = {
     dir: repo,
-    config: { name: 'shop', title: 'Shop', slackChannel: 'C1', allowedUsers: [] },
+    config: { name: 'shop', title: 'Shop', allowedUsers: [] },
   } as unknown as Project;
   let base = '';
   let close = () => {};

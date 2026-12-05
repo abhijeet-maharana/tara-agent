@@ -1,4 +1,4 @@
-/** Speech-to-text: dashboard voice notes (`POST /voice`) and Slack voice notes Slack has no transcript for. */
+/** Speech-to-text: dashboard voice notes (`POST /voice`). */
 export interface VoiceOptions {
   /** An OpenAI-compatible chat completions URL whose models take `input_audio` (e.g. Gemini). */
   url: string;

@@ -17,12 +17,10 @@ export const harnesses = ['claude', 'agy'] as const;
 
 /**
  * Project settings that decide what tara-agent itself does with its own rights (where it sends approved
- * items and card events, which billing and permission mode runs get, who the owner is, what it proxies
+ * items and card events, which billing and permission mode runs get, what it proxies
  * and reads). Host `trusted` can pin them, so a run editing `.tara/config.json` can't change them.
  */
 export const PINNED_PROJECT_KEYS = [
-  'slackChannel',
-  'owner',
   'permissionMode',
   'billing',
   'systemPromptFile',
@@ -64,7 +62,7 @@ export type McpServer = z.infer<typeof mcpServerSchema>;
 
 /**
  * One step of a job: a fresh session of the job's harness and model that runs before the main prompt,
- * with the job's MCP servers but no Slack tools. Its reply goes into the main prompt. What it does is
+ * with the job's MCP servers but no chat tools. Its reply goes into the main prompt. What it does is
  * the `### Step: <name>` part of the job's section in its skill.
  */
 export const jobStepSchema = z.object({
@@ -97,10 +95,7 @@ const DISK_WARN_PERCENT = process.platform === 'darwin' ? 80 : 85;
 
 /** `~/.config/tara-agent/config.yaml`: host-level settings. Never committed; secrets come from env. */
 export const hostConfigSchema = z.object({
-  /**
-   * What the agent calls itself: told to Claude in every run and shown on the dashboard. The name
-   * people see on its Slack messages is the Slack app's bot name, set in the app's settings.
-   */
+  /** What the agent calls itself: told to Claude in every run and shown on the dashboard. */
   agentName: z.string().min(1).default('tara'),
   /** Project repo paths. Each repo describes itself in `.tara/config.json`. */
   projects: z.array(z.string().min(1)).min(1),
@@ -260,14 +255,9 @@ export const hostConfigSchema = z.object({
     })
     .default({ keep: 7 }),
   /**
-   * Stream replies into Slack threads as Claude writes them, with a live task card (needs the Slack
-   * app's "Agents & AI Apps" feature; falls back to an edited status message without it).
-   */
-  streaming: z.boolean().default(true),
-  /**
-   * Speech-to-text for Slack voice notes that Slack didn't transcribe: an OpenAI-compatible chat
+   * Speech-to-text for the dashboard's mic buttons (`POST /voice`): an OpenAI-compatible chat
    * completions URL whose models take audio (e.g. Gemini), tried in order. The key comes from
-   * TARA_VOICE_API_KEY. Unset = Slack's own transcript only.
+   * TARA_VOICE_API_KEY. Unset: no mic.
    */
   voice: z
     .object({
@@ -300,13 +290,6 @@ export const hostConfigSchema = z.object({
       message: 'each browser needs its own lock',
     })
     .default([{ lock: 'chrome', cdpUrl: 'http://127.0.0.1:9222', closeTabs: true, staleMinutes: 30 }]),
-  /**
-   * Where runs that nobody started from Slack happen (scheduled jobs, catch-ups, Run now, queues,
-   * decisions, scheduled tasks). `summary`: on the dashboard (live steps, the whole
-   * conversation, a box to reply), with one summary message in Slack when the run ends (nothing for a
-   * run with nothing to report). `thread`: a `Run <name>` thread in Slack, as before. Projects and jobs
-   * can override it (`delivery`).
-   */
   /** Saved website logins (src/vault/). */
   vault: z
     .object({
@@ -319,9 +302,8 @@ export const hostConfigSchema = z.object({
       maxSignInsPerHour: z.number().int().min(1).max(100).default(4),
     })
     .default({ retryAfterFailureMinutes: 30, maxSignInsPerHour: 4 }),
-  delivery: z.enum(['summary', 'thread']).default('summary'),
   /**
-   * The dashboard's address as the owner opens it, for the "Open the run" links in Slack summaries.
+   * The dashboard's address as the owner opens it, for links to runs (e.g. in pull requests).
    * Unset: `http://<this machine's name>:<http.port>` (e.g. http://jarvis:4000 over Tailscale).
    */
   dashboardUrl: z.string().url().optional(),
@@ -331,7 +313,7 @@ export const hostConfigSchema = z.object({
   jobConcurrency: z.number().int().min(1).max(8).default(1),
   /** After downtime, run a job's most recent missed slot if it is at most this old. 0 disables catch-up. */
   catchUpHours: z.number().min(0).default(6),
-  /** Default timezone for job schedules and for times shown in Slack. Defaults to the host's. */
+  /** Default timezone for job schedules and the times shown. Defaults to the host's. */
   timezone: z.string().default(Intl.DateTimeFormat().resolvedOptions().timeZone),
   /** Local control API (jobs, runs, health). Set TARA_HTTP_TOKEN to require a bearer token. */
   http: z
@@ -458,17 +440,12 @@ export const hostConfigSchema = z.object({
     .optional(),
   /**
    * The Health page (`/health` in a browser): tara-agent's own checks, every project's jobs, and each
-   * project's `healthUrl`, checked every `intervalMinutes`. A check that turns red (twice in a row) or
-   * recovers is posted once in the day's `Run Health Alert` thread of its project's channel.
+   * project's `healthUrl`, checked every `intervalMinutes`. Red checks show on the Inbox (`/attention`).
    */
   health: z
     .object({
       enabled: z.boolean().default(true),
       intervalMinutes: z.number().min(1).max(60).default(5),
-      /** Post problems and recoveries in Slack. */
-      alerts: z.boolean().default(true),
-      /** The project whose channel gets alerts about tara-agent itself. Defaults to the first project. */
-      alertProject: z.string().optional(),
       /** A run going this long is reported as stuck. */
       stuckMinutes: z.number().positive().default(180),
       /** A job failing this many times in a row is red (once is amber). */
@@ -488,7 +465,6 @@ export const hostConfigSchema = z.object({
     .default({
       enabled: true,
       intervalMinutes: 5,
-      alerts: true,
       stuckMinutes: 180,
       failingAfter: 3,
       diskWarnPercent: DISK_WARN_PERCENT,
@@ -509,25 +485,12 @@ export const projectConfigSchema = z.object({
     .regex(/^[a-z0-9][a-z0-9-]*$/, 'lowercase letters, digits and dashes'),
   /** How the dashboard names the project ("Online Shop" for `shop`). Defaults to `name`. */
   title: z.string().min(1).max(40).optional(),
-  slackChannel: z.string().regex(/^[CG][A-Z0-9]+$/, 'a Slack channel ID such as C0123456789'),
   permissionMode: z.enum(permissionModes).default('default'),
   chatModel: z.string().min(1).default('sonnet'),
   /** Tools allowed without asking, in Claude Code `--allowedTools` syntax. */
   allowedTools: z.array(z.string()).default([]),
   /** Extra system prompt appended to every session, relative to the repo root. */
   systemPromptFile: z.string().optional(),
-  /**
-   * Slack user who owns this project: scheduled, queue, API and dashboard job runs address their live
-   * thread stream to this person (jobs started from Slack stream to whoever asked).
-   */
-  owner: z
-    .string()
-    .regex(/^[UW][A-Z0-9]+$/, 'a Slack user ID such as U0123456789')
-    .optional(),
-  /** Slack user IDs allowed to talk to the bot. Empty = every member of the channel. */
-  allowedUsers: z.array(z.string()).default([]),
-  /** Overrides the host's `delivery` for this project's runs (`summary` or `thread`). */
-  delivery: z.enum(['summary', 'thread']).optional(),
   /** `api` runs the CLI with ANTHROPIC_API_KEY instead of the host's Claude login. */
   billing: z.enum(['subscription', 'api']).default('subscription'),
   /**
@@ -576,7 +539,7 @@ export const projectConfigSchema = z.object({
     .object({
       /**
        * Where a reminder set with `notify` is also sent: POST {id, text}. E.g. the project's own endpoint
-       * that posts to a WhatsApp group. Without it, reminders go to Slack only.
+       * that posts to a WhatsApp group. Without it, reminders come as push notifications (host `push`).
        */
       hookUrl: z.string().url().optional(),
       /** What the hook sends to, as the Reminders page names it (e.g. "Ops WhatsApp"). Default "hook". */
@@ -719,13 +682,6 @@ export const jobSchema = z
     catchUp: z.boolean().default(true),
     /** Overrides the project's `selfImprove` for this job, e.g. `trouble` for a job that runs every few minutes. */
     selfImprove: selfImproveSchema.optional(),
-    /** Slack channel for this job's threads (or summaries). Defaults to the project channel. */
-    channel: z.string().optional(),
-    /**
-     * Overrides the project's `delivery` for this job: `thread` keeps its whole run in a Slack thread,
-     * `summary` runs it on the dashboard and posts only the result in Slack.
-     */
-    delivery: z.enum(['summary', 'thread']).optional(),
     /** Extra environment for the CLI (and the scripts it runs). `~/` is expanded. */
     env: z.record(z.string(), z.string()).default({}),
     allowedTools: z.array(z.string()).optional(),
@@ -734,7 +690,7 @@ export const jobSchema = z
      * A command tara-agent runs (`sh -c`, in the repo, as the run user, with the job's environment)
      * before a scheduled, catch-up or Run now run starts the model. Exit 0 with no output (or only one
      * line starting `Skipping`, the reason): nothing to do, the run ends `skipped` without a model
-     * session (and without a Slack message when scheduled). It gets the job's `timeoutMinutes`.
+     * session (and without a thread when scheduled). It gets the job's `timeoutMinutes`.
      * Any output, or a non-zero exit, starts the run as usual with what it printed in the prompt
      * (`## Gate output`), so the skill works from it instead of running the check again.
      */
@@ -742,7 +698,7 @@ export const jobSchema = z
     /**
      * Services the job needs, as URLs that must answer (any status below 500) before a run starts,
      * e.g. a browser's `http://127.0.0.1:9222/json/version` or a project server's `/health`. When one
-     * doesn't, the run ends `blocked` without a model session; Slack hears once per streak, and a
+     * doesn't, the run ends `blocked` without a model session (a Health check turns red), and a
      * queue's items go back to wait for the next try.
      */
     requires: z.array(z.string().url()).optional(),
@@ -816,12 +772,6 @@ export const queueSchema = z
     reorder: z.boolean().optional(),
     /** Minutes between two runs of this queue. */
     gapMinutes: z.number().nonnegative().default(0),
-    /**
-     * Post each card in the project's Slack channel too, as its own thread (no buttons: decisions
-     * stay on the Approvals page). The message shows the decision, and a Revise and the run that
-     * executes the card reply in its thread.
-     */
-    slack: z.boolean().optional(),
     /** Timezone for slots, window defaults and the cap day. Defaults to the jobs file `tz`, then the host. */
     tz: timeZoneString.optional(),
   })

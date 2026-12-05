@@ -64,7 +64,7 @@ async function projectService(): Promise<string> {
 async function dashboard(dataUrl: string | undefined) {
   const project = {
     dir: '/tmp',
-    config: { name: 'shop', title: 'Shop', slackChannel: 'C1', dataUrl },
+    config: { name: 'shop', title: 'Shop', dataUrl },
   } as unknown as Project;
   const server = await startHttpServer({
     bind: '127.0.0.1',

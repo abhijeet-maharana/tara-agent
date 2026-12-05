@@ -1,14 +1,14 @@
 # Security
 
-tara-agent lets people in Slack, and scheduled prompts, make Claude act on a machine. Treat a mapped channel like a shell on that machine.
+tara-agent lets people on its dashboard, and scheduled prompts, make Claude act on a machine. Treat an unlocked dashboard browser like a shell on that machine.
 
 ## Threat model
 
 | Risk | Mitigation |
 |---|---|
-| Someone in a mapped channel asks Claude to do damage | Keep channels private; set `allowedUsers`; prefer `permissionMode: default` with a tight `allowedTools`, so anything else asks for Allow/Deny in the thread |
-| A job reads hostile text (web pages, chat channels, email) that tells Claude to do something else (prompt injection) | Run tara-agent as a **dedicated unprivileged user** (below); keep mutations behind `request_approval`; jobs never get permission prompts, so in non-bypass modes an unexpected tool is simply denied |
-| Claude reads secrets | The CLI's environment has no Slack tokens or credentials (only `ANTHROPIC_API_KEY` for projects on API billing); with a dedicated user, repo `.env` files and the owner's home are unreadable |
+| Someone who can chat on the dashboard asks Claude to do damage | Keep the dashboard on a private network; keep `TARA_HTTP_TOKEN` and `TARA_ADMIN_TOKEN` secret (chat and decisions need a browser unlocked with the admin token); prefer `permissionMode: default` with a tight `allowedTools`, so anything else asks for Allow/Deny in the thread |
+| A job reads hostile text (web pages, chats, email) that tells Claude to do something else (prompt injection) | Run tara-agent as a **dedicated unprivileged user** (below); keep mutations behind `request_approval`; jobs never get permission prompts, so in non-bypass modes an unexpected tool is simply denied |
+| Claude reads secrets | The CLI's environment has no dashboard tokens or credentials (only `ANTHROPIC_API_KEY` for projects on API billing); with a dedicated user, repo `.env` files and the owner's home are unreadable |
 | Claude edits tara-agent itself or its config | Dedicated user with read-only access to the checkout; config and env file outside its reach |
 | A run needs root (a permission it lacks, a service restart) | It never gets sudo: it asks for a **privileged action** from a root-owned allowlist (below); anything not marked `auto` waits for a person's approval |
 | Claude approves its own drafts (forges a decision) | **Split users** (below): decisions on the dashboard need a cookie key Claude can't read and must come from another device; approved items are sealed with a key Claude can't read, and executors in other processes check the seal. The unlock cookie holds a key derived from `TARA_ADMIN_TOKEN`, never the token (browsers send a host's cookies to every port on it) |
@@ -17,8 +17,7 @@ tara-agent lets people in Slack, and scheduled prompts, make Claude act on a mac
 | A website open in your browser drives the local API (CSRF, DNS rebinding) | Writes whose `Origin` is another host are refused; a server bound to loopback answers only to `localhost`/`127.x`/`[::1]` Host names |
 | A run changes a card after you looked at it | The dashboard sends the card version it showed; a card re-proposed since then is refused ("changed since you opened it") |
 | A card links to a script (`javascript:` media) | Card media must be `http(s)` URLs or `/` paths, on input and when rendered |
-| Model output pings the whole channel | `<!channel>`, `<!here>`, `<!everyone>` and group mentions in replies are posted as plain text |
-| A learning turn edits code | Its tool calls are checked: an edit to a non-`.md` file or a shell/MCP call is listed with a ⚠️ in its Slack note |
+| A learning turn edits code | Its tool calls are checked: an edit to a non-`.md` file or a shell/MCP call is listed with a ⚠️ in its note in the run's thread |
 
 ## Run as a dedicated user
 
@@ -27,7 +26,7 @@ The recommended setup on an always-on machine. Scheduled jobs often read untrust
 1. `sudo useradd --create-home --user-group tara` (no sudo, no docker group), then install Claude Code and log in as that user: `sudo -iu tara`, install, `claude`, `/login`.
 2. Give it the project repos and nothing else: a shared group with ACLs on the repo directories (`setfacl -m g:tara:rwx,d:g:tara:rwx` on every directory, default ACLs included). If you sync code with Mutagen, create the session with `--default-group-beta=tara`.
 3. Keep secrets out: remove the group's access to `.env` files and session/key files in the repos, and keep your home closed (`setfacl -m u:tara:--x ~` lets it pass through to the repos only).
-4. Put the Slack tokens in a root-only `/etc/tara-agent.env` and install `deploy/systemd/tara-agent-dedicated-user.service` as a system unit.
+4. Put the dashboard tokens in a root-only `/etc/tara-agent.env` and install `deploy/systemd/tara-agent-dedicated-user.service` as a system unit.
 
 These steps are for Linux. On macOS there is no single-user plist: go straight to [split users](#split-users-approvals), where `deploy/split-users.sh` makes both users and their ACLs.
 
@@ -48,7 +47,7 @@ With approval cards (the Approvals page), a run must never be able to approve it
 - **tara-agent runs as its own user** (`tara-agent`). Its database lives in `/var/lib/tara-agent` (mode 700), its config in `/etc/tara-agent/` (root:tara-agent 640), and `TARA_ADMIN_TOKEN` and `APPROVAL_SEAL_KEY` in the root-only env file.
 - **Claude and pre-run scripts run as the run user** (`tara`), started through sudo (host `claude.runAs`). The sudoers rule allows tara-agent to become that user only, with `!use_pty` so stopping a run's process group stops Claude too, and `closefrom_override` so a Claude token file (`TARA_CLAUDE_OAUTH_TOKEN_FILE`) is read by tara-agent and written to the CLI's fd 3 through a pipe (`sudo -C 4`), never into the environment or command line. Child environments never carry the two keys or the token.
 - **No prompts on command lines.** The system prompt goes to Claude in a file (`--append-system-prompt-file`, in a temp dir only tara-agent and the run user's group can read, removed after the run), so it never fills sudo's log (sudo-rs has no setting to quiet it) or shows in `ps`.
-- **Decisions need a person.** Dashboard decisions need the `tara_admin` cookie, set once per browser on `/unlock` with `TARA_ADMIN_TOKEN`, and are refused from any address of the machine itself (where the agent runs). Slack taps by `allowedUsers` are the other way to decide.
+- **Decisions need a person.** Dashboard decisions need the `tara_admin` cookie, set once per browser on `/unlock` with `TARA_ADMIN_TOKEN`, and are refused from any address of the machine itself (where the agent runs).
 - **Approved items are sealed** (HMAC of kind, id, title and the approved field values with `APPROVAL_SEAL_KEY`). A job executor only ever gets items from tara-agent itself; a URL executor in another process (say a project server sending email) verifies the seal with the same key from its own root-only env file before it acts. (Or, simpler, it reads the item back with `GET /items/<id>` and acts only on what tara-agent holds.)
 - **What a run can still do** through the local API: propose drafts (`POST /items`) and ask a question (`POST /items/ask`), both harmless: a person still decides and report items of an `external` queue (`POST /items/<id>/report`). A false report only changes what the page shows; the project acts on its own sealed records, so nothing goes out that a person did not approve.
 - tara-agent joins the run user's group, so it still reads transcripts, edits `.tara/jobs.json` (pause, resume, durations) and removes old scratch folders.
@@ -64,7 +63,7 @@ Some drafts need no person once a project's own server has checked them (an appl
 - **The host config holds the rule.** It sits in `/etc/tara-agent/` with the other settings a run can't read or change. The repo's `.tara/config.json` can't add one or point it somewhere else.
 - **The project's server decides, tara-agent records.** A card proposed over `POST /items` with `autoApprove: true` and a matching rule is sent to `url` (`POST {kind, key, fields}`). Only `{approve: true}` approves it: an error, a timeout or anything else leaves it waiting. The answer's `reason` is kept on the card.
 - **Only a key's first card, and only with no checks.** The first card is asked again each time it is refreshed or revised while still pending (a person supplied a missing answer, say). A key that ever had a decided or closed card (approved, failed, rejected, expired, withdrawn) and any card with a check, blocking or not, waits for a person, so a failed send never retries on its own.
-- **It is a normal approval otherwise**: sealed, decided by `auto`, shown on the Approvals page and in Slack ("Auto-approved: …"), told to the project's hook, and run by its queue.
+- **It is a normal approval otherwise**: sealed, decided by `auto`, shown on the Approvals page and in its run's thread on the dashboard ("Auto-approved: …"), told to the project's hook, and run by its queue.
 - A run can ask too (`propose_item` with `autoApprove: true`, or `POST /items`), but the project's server answers for what it would propose, so the server must say yes only to content it built (compare the fields with its own draft) and only when nothing needs a person. For a kind whose content only a run writes (a comment, say), the server can only lint it: turn that on only for content the owner is willing to let a run publish.
 
 ## Pull requests
@@ -100,7 +99,7 @@ Runs have no sudo, yet some failures need root: a file a sync wrote with a tight
   sudo chmod 440 /etc/sudoers.d/tara-agent-priv && sudo visudo -c
   ```
   Then set host `privileged: {}` (the default command is `sudo -n /usr/local/sbin/tara-priv`) and restart. The helper reads its allowlist from that fixed path when it runs as root, whatever the environment says.
-- **Approval by default.** An action runs only after a person approves its card (Slack `allowedUsers`, or the dashboard with the unlock cookie from another device), the same rules as any decision. The card shows the exact command; its action and arguments are read-only, and the helper checks them again when it runs. Mark an action `auto` only when it is harmless whatever the arguments (re-applying a permission policy, reading a status).
+- **Approval by default.** An action runs only after a person approves its card (on the dashboard, with the unlock cookie from another device), the same rules as any decision. The card shows the exact command; its action and arguments are read-only, and the helper checks them again when it runs. Mark an action `auto` only when it is harmless whatever the arguments (re-applying a permission policy, reading a status).
 - **Never put in the allowlist** a command that runs code the run user can change as root: a script in a repo it can write, a shell, an editor, a package manager. Restarting a service whose code the run user can edit runs its edits as that service's user, so keep such restarts behind approval (never `auto`) and read what the run changed before you approve.
 - **Everything is recorded**: each root action is a card that ends done or failed with its exit code and output, and sudo logs every call.
 - Without `privileged`, `request_privileged` still works with a `command`: a card asks a person to run it, and **I ran it, continue** resumes the run.
@@ -114,7 +113,7 @@ Some work needs production secrets, like a dev server that talks to the real dat
 - **Commands run as a separate user** (`secretRuns.user`), through sudo, never as the run user. The values reach the command on a pipe (fd 3), never on a command line, which `ps` shows to every user. A small `node -e` helper reads the pipe, closes it and starts the command with the values in its environment.
 - **A person approves each run.** The card shows the exact command, which values it gets, and the files changed since the last commit: the command runs that code with the secrets, so read what a run changed before approving. The card also keeps a fingerprint of HEAD and every changed file's content; it is taken again on approval, and if anything changed since (this run or another one, a job, say), nothing runs. **Run it, and allow it again this session** lets the same chat thread start the same command again at once while the code stays exactly as approved (until tara-agent restarts, at most 12 hours); any change needs a new card. Each of those runs is still kept as a finished card.
 - **Don't use watch mode.** A dev server that reloads on file changes would run any later edit (from any run) with the secrets. Start it without watch and restart it through a new run.
-- **A value a person types** (a command with `input`): the card gets a password box on the Approvals page only (never Slack, so the value never passes through a chat message). The value goes with the decision straight to the command as one env variable; it is not stored on the card, logged or sent back. Such a card can't be allowed for the session.
+- **A value a person types** (a command with `input`): the card gets a password box on the Approvals page only (never in a thread, so the value never passes through a chat message). The value goes with the decision straight to the command as one env variable; it is not stored on the card, logged or sent back. Such a card can't be allowed for the session.
 - **Output is masked.** Every value the command got, and its base64 and URL-encoded forms, shows as `[NAME]` in what the run reads back (values under 4 characters are left as they are). A command that prints a value in another form (hex, split across lines) would still leak it, so allow only commands you trust not to print secrets.
 - **Chat runs only.** Scheduled jobs (and runs in a job's thread) never get the tools, and nobody can make a card of this kind by hand (`request_approval`, `propose_item` and project servers are refused).
 - **Background commands** (`background: true`, a dev server) return once they started and keep running until `secret_run_stop` or tara-agent stops; one at a time per command. Others are stopped after `timeoutMinutes`, and a project's foreground commands run **one at a time**: cards approved close together wait for each other, so two commands that edit the same file or restart the same server never overlap.
@@ -152,7 +151,7 @@ The Code page (`/code`) shows source code, so it is only as private as the dashb
 
 ## Pinned project settings
 
-Runs can edit their repo, `.tara/config.json` included, and some of its settings decide what tara-agent does with its own rights: where approved items and card events go (`approvals`, `reminders`, queue URL executors), the billing and permission mode runs get, who the owner is, which file it reads as the system prompt, what it proxies (`dashboardUrl`). Host `trusted` pins them per repo path, in `/etc/tara-agent/` where runs can't write:
+Runs can edit their repo, `.tara/config.json` included, and some of its settings decide what tara-agent does with its own rights: where approved items and card events go (`approvals`, `reminders`, queue URL executors), the billing and permission mode runs get, which file it reads as the system prompt, what it proxies (`dashboardUrl`). Host `trusted` pins them per repo path, in `/etc/tara-agent/` where runs can't write:
 
 - For a listed project, those keys come from the host entry only; whatever the repo says is ignored (and the Health page lists the keys the repo tried to change). A key the entry leaves out is unset, not taken from the repo.
 - It is keyed by repo path, so renaming the project in its config doesn't get around it.

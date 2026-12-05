@@ -54,10 +54,7 @@ describe('loadHostConfig', () => {
 
 describe('loadProject', () => {
   it('reads config with defaults and the system prompt file', () => {
-    const dir = makeProject(
-      { name: 'shop', slackChannel: 'C0123ABC', systemPromptFile: 'prompt.md' },
-      { 'prompt.md': 'Be nice.' },
-    );
+    const dir = makeProject({ name: 'shop', systemPromptFile: 'prompt.md' }, { 'prompt.md': 'Be nice.' });
     const project = loadProject(dir);
     expect(project.config).toMatchObject({
       name: 'shop',
@@ -65,20 +62,19 @@ describe('loadProject', () => {
       chatModel: 'sonnet',
       billing: 'subscription',
       allowedTools: [],
-      allowedUsers: [],
       selfImprove: 'always',
     });
     expect(project.systemPrompt).toBe('Be nice.');
   });
 
-  it('rejects a bad channel id and name', () => {
-    const dir = makeProject({ name: 'Shop!', slackChannel: '#general' });
-    expect(() => loadProject(dir)).toThrow(/name[\s\S]*slackChannel/);
+  it('rejects a bad name', () => {
+    const dir = makeProject({ name: 'Shop!' });
+    expect(() => loadProject(dir)).toThrow(/name/);
   });
 
-  it('rejects duplicate channels across projects', () => {
-    const a = makeProject({ name: 'a', slackChannel: 'C1' });
-    const b = makeProject({ name: 'b', slackChannel: 'C1' });
+  it('rejects two projects with the same name', () => {
+    const a = makeProject({ name: 'a' });
+    const b = makeProject({ name: 'a' });
     const host = loadHostConfig(
       (() => {
         const f = path.join(tempDir(), 'c.yaml');
@@ -86,34 +82,30 @@ describe('loadProject', () => {
         return f;
       })(),
     );
-    expect(() => loadProjects(host)).toThrow(/same slackChannel/);
+    expect(() => loadProjects(host)).toThrow(/same name/);
   });
 
   it('reads a system prompt file only from inside the repo', () => {
     const outside = path.join(tempDir(), 'secret.txt');
     writeFileSync(outside, 'TOKEN=x');
-    const ok = makeProject(
-      { name: 'a', slackChannel: 'C1', systemPromptFile: 'prompt.md' },
-      { 'prompt.md': 'Hi' },
-    );
+    const ok = makeProject({ name: 'a', systemPromptFile: 'prompt.md' }, { 'prompt.md': 'Hi' });
     expect(loadProject(ok).systemPrompt).toBe('Hi');
-    const up = makeProject({ name: 'a', slackChannel: 'C1' });
+    const up = makeProject({ name: 'a' });
     writeFileSync(
       path.join(up, '.tara', 'config.json'),
-      JSON.stringify({ name: 'a', slackChannel: 'C1', systemPromptFile: path.relative(up, outside) }),
+      JSON.stringify({ name: 'a', systemPromptFile: path.relative(up, outside) }),
     );
     expect(() => loadProject(up)).toThrow(/systemPromptFile .* must be a file inside/);
-    const linked = makeProject({ name: 'a', slackChannel: 'C1', systemPromptFile: 'link.md' });
+    const linked = makeProject({ name: 'a', systemPromptFile: 'link.md' });
     symlinkSync(outside, path.join(linked, 'link.md'));
     expect(() => loadProject(linked)).toThrow(/must be a file inside/);
-    const proc = makeProject({ name: 'a', slackChannel: 'C1', systemPromptFile: '/proc/self/environ' });
+    const proc = makeProject({ name: 'a', systemPromptFile: '/proc/self/environ' });
     expect(() => loadProject(proc)).toThrow(/must be a file inside|Cannot read/);
   });
 
   it('takes pinned settings from the host config only, keyed by repo path', () => {
     const dir = makeProject({
       name: 'renamed',
-      slackChannel: 'C9',
       billing: 'api',
       approvals: { hookUrl: 'http://127.0.0.1:9999/steal' },
       chatModel: 'opus',
@@ -121,19 +113,16 @@ describe('loadProject', () => {
     const f = path.join(tempDir(), 'c.yaml');
     writeFileSync(
       f,
-      `projects:\n  - ${dir}\ntrusted:\n  ${dir}:\n    slackChannel: C1\n    billing: subscription\n    approvals: { hookUrl: "http://127.0.0.1:4001/hook" }\n    executorUrls: ["http://127.0.0.1:4001/send"]\n`,
+      `projects:\n  - ${dir}\ntrusted:\n  ${dir}:\n    billing: subscription\n    approvals: { hookUrl: "http://127.0.0.1:4001/hook" }\n    executorUrls: ["http://127.0.0.1:4001/send"]\n`,
     );
     const [project] = loadProjects(loadHostConfig(f));
     expect(project?.config).toMatchObject({
       name: 'renamed',
-      slackChannel: 'C1',
       billing: 'subscription',
       approvals: { hookUrl: 'http://127.0.0.1:4001/hook' },
       chatModel: 'opus',
     });
-    // A pinned key the host leaves out isn't taken from the repo either.
-    expect(project?.config.owner).toBeUndefined();
-    expect(project?.pinDrift).toEqual(['slackChannel', 'billing', 'approvals']);
+    expect(project?.pinDrift).toEqual(['billing', 'approvals']);
     expect(project?.trusted).toEqual({ executorUrls: ['http://127.0.0.1:4001/send'] });
 
     const queue = (url: string) =>
@@ -157,7 +146,7 @@ describe('loadProject', () => {
   });
 
   it('leaves out a project whose config does not load, when asked to', () => {
-    const good = makeProject({ name: 'a', slackChannel: 'C1' });
+    const good = makeProject({ name: 'a' });
     const bad = tempDir();
     mkdirSync(path.join(bad, '.tara'));
     writeFileSync(path.join(bad, '.tara', 'config.json'), '{ not json');
@@ -174,8 +163,7 @@ describe('loadProject', () => {
 
 describe('selfImprove', () => {
   it('defaults to always and takes only the named modes', () => {
-    const parse = (v?: unknown) =>
-      projectConfigSchema.parse({ name: 'shop', slackChannel: 'C0123ABC', selfImprove: v }).selfImprove;
+    const parse = (v?: unknown) => projectConfigSchema.parse({ name: 'shop', selfImprove: v }).selfImprove;
     expect(parse()).toBe('always');
     expect(parse('trouble')).toBe('trouble');
     expect(() => parse(true)).toThrow();
@@ -201,7 +189,6 @@ describe('loadJobs', () => {
   it('reads a job as its one skill: the id, the name (from words) and no locks', () => {
     const dir = makeProject({
       name: 'shop',
-      slackChannel: 'C0123ABC',
       words: { linkedin: 'LinkedIn', sla: 'SLA' },
     });
     writeFileSync(
@@ -229,7 +216,7 @@ describe('loadJobs', () => {
   });
 
   it('refuses id, name, skills or locks next to skill, and a skill scheduled twice', () => {
-    const dir = makeProject({ name: 'shop', slackChannel: 'C0123ABC' });
+    const dir = makeProject({ name: 'shop' });
     const file = path.join(dir, '.tara', 'jobs.json');
     writeFileSync(file, JSON.stringify({ jobs: [{ skill: 'a', name: 'A' }] }));
     expect(() => loadJobs(loadProject(dir))).toThrow(/jobs\.0\.name: a job with "skill" has no "name"/);
@@ -240,7 +227,7 @@ describe('loadJobs', () => {
   });
 
   it('uses the file tz unless a job sets its own', () => {
-    const dir = makeProject({ name: 'shop', slackChannel: 'C0123ABC' });
+    const dir = makeProject({ name: 'shop' });
     writeFileSync(
       path.join(dir, '.tara', 'jobs.json'),
       JSON.stringify({
@@ -257,7 +244,7 @@ describe('loadJobs', () => {
   });
 
   it("gives every job the file's defaults unless it sets its own", () => {
-    const dir = makeProject({ name: 'shop', slackChannel: 'C0123ABC' });
+    const dir = makeProject({ name: 'shop' });
     writeFileSync(
       path.join(dir, '.tara', 'jobs.json'),
       JSON.stringify({
@@ -274,7 +261,7 @@ describe('loadJobs', () => {
   });
 
   it("takes an effort from the file's defaults, a job's own effort winning", () => {
-    const dir = makeProject({ name: 'shop', slackChannel: 'C0123ABC' });
+    const dir = makeProject({ name: 'shop' });
     writeFileSync(
       path.join(dir, '.tara', 'jobs.json'),
       JSON.stringify({
@@ -291,7 +278,7 @@ describe('loadJobs', () => {
   });
 
   it('refuses an unknown default, and points a bad job at its index', () => {
-    const dir = makeProject({ name: 'shop', slackChannel: 'C0123ABC' });
+    const dir = makeProject({ name: 'shop' });
     const file = path.join(dir, '.tara', 'jobs.json');
     writeFileSync(file, JSON.stringify({ defaults: { modle: 'opus' }, jobs: [] }));
     expect(() => loadJobs(loadProject(dir))).toThrow(/modle/);
@@ -335,13 +322,13 @@ describe('Store', () => {
     const db = new DatabaseSync(file);
     const { user_version: v } = db.prepare('PRAGMA user_version').get() as { user_version: number };
     // The database as it was before the upgrade: totals in cost_usd, no session_cost_usd.
-    // (twenty-one migrations back: the cost one, day_threads, the health tables, samples and logs, item priority, reminders,
+    // (twenty-five migrations back: the cost one, day_threads, the health tables, samples and logs, item priority, reminders,
     // reminder tasks, item handoff notes, phone devices, phone battery, dashboard threads, VM host samples, dropping the
-    // phone tables, the capacity columns, card chats, decided keys, item run starts, heartbeat, context size and session choice (which drops the card chats again), the chat inbox, the vault, web push; dropping the reminders table undoes reminders and reminder tasks, dropping the
+    // phone tables, the capacity columns, card chats, decided keys, item run starts, heartbeat, context size and session choice (which drops the card chats again), the chat inbox, the vault, web push, dropping Slack's tables (so day_threads, web_mirrors and thread_aliases are gone already, and detail_ts comes back); dropping the reminders table undoes reminders and reminder tasks, dropping the
     // sample tables undoes the capacity columns, and the phone tables are gone already)
     db.exec(
-      `DROP TABLE vmhost_samples; DROP TABLE thread_aliases; DROP TABLE web_mirrors; DROP TABLE web_messages; ALTER TABLE items DROP COLUMN handoff; DROP TABLE reminders; ALTER TABLE items DROP COLUMN priority; DROP TABLE log_events; DROP TABLE host_samples; DROP TABLE health_events;
-       DROP TABLE health_state; DROP TABLE day_threads; ALTER TABLE runs DROP COLUMN session_cost_usd; DROP TABLE IF EXISTS item_chat; DROP TRIGGER items_decided_key; DROP TABLE decided_keys; ALTER TABLE items DROP COLUMN run_started_at; DROP TABLE heartbeat; ALTER TABLE runs DROP COLUMN context_tokens; ALTER TABLE items DROP COLUMN session_mode; DROP TABLE inbox; DROP TABLE vault_logins; DROP TABLE vault_uses; DROP TABLE vault_meta; DROP TABLE push_subscriptions; DROP TABLE push_sent; PRAGMA user_version = ${v - 24};`,
+      `DROP TABLE vmhost_samples; DROP TABLE web_messages; ALTER TABLE items DROP COLUMN handoff; DROP TABLE reminders; ALTER TABLE items DROP COLUMN priority; DROP TABLE log_events; DROP TABLE host_samples; DROP TABLE health_events;
+       DROP TABLE health_state; ALTER TABLE items ADD COLUMN detail_ts TEXT; ALTER TABLE runs DROP COLUMN session_cost_usd; DROP TABLE IF EXISTS item_chat; DROP TRIGGER items_decided_key; DROP TABLE decided_keys; ALTER TABLE items DROP COLUMN run_started_at; DROP TABLE heartbeat; ALTER TABLE runs DROP COLUMN context_tokens; ALTER TABLE items DROP COLUMN session_mode; DROP TABLE inbox; DROP TABLE vault_logins; DROP TABLE vault_uses; DROP TABLE vault_meta; DROP TABLE push_subscriptions; DROP TABLE push_sent; PRAGMA user_version = ${v - 25};`,
     );
     const add = db.prepare(
       `INSERT INTO runs (kind, project, session_id, started_at, ended_at, status, cost_usd) VALUES ('chat', 'p', ?, ?, ?, 'ok', ?)`,

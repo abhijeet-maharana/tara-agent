@@ -205,8 +205,8 @@ describe('buildChildEnv', () => {
     CLAUDE_CODE_OAUTH_TOKEN: 'oauth',
     ANTHROPIC_API_KEY: 'key',
     ANTHROPIC_AUTH_TOKEN: 'auth',
-    SLACK_BOT_TOKEN: 'xoxb',
-    SLACK_APP_TOKEN: 'xapp',
+    TARA_HTTP_TOKEN: 'http',
+    TARA_ADMIN_TOKEN: 'admin',
     CLAUDECODE: '1',
   };
 

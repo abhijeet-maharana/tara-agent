@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
-import path from 'node:path';
-import { type Bridge, JOB_TOOLS_PROMPT, type RunContext, wantsPermissionPrompts } from '../bridge/bridge.js';
+import {
+  type Bridge,
+  type ButtonTap,
+  JOB_TOOLS_PROMPT,
+  type RunContext,
+  wantsPermissionPrompts,
+} from '../bridge/bridge.js';
 import type { HostConfig, Project } from '../config/schema.js';
 import { memoryBlock } from '../memory/memory.js';
 import { buildAgyArgs } from '../runner/agy.js';
@@ -12,37 +16,23 @@ import { sessionScratch } from '../runner/workspace.js';
 import { limitResetAt } from '../scheduler/limits.js';
 import { foldersNote, identityPrompt } from '../scheduler/prompt.js';
 import type { JobControl, JobInfo } from '../scheduler/scheduler.js';
-import { findRunJob, parseScheduledRun, SCHEDULE_BY } from '../scheduler/slack-trigger.js';
-import type { ButtonTap } from '../slack/app.js';
-import { formatDuration } from '../slack/format.js';
-import { EditReply, type StreamPort, StreamReply, type TurnReply } from '../slack/reply.js';
 import type { SessionRow, Store } from '../store/store.js';
 import { Semaphore } from '../util/concurrency.js';
-import { isWebChannel, streamFor, webChannel, webOf } from '../web/chat.js';
-import { postSummary } from '../web/summary.js';
+import { webChannel } from '../web/chat.js';
+import { formatDuration } from '../web/format.js';
+import { type StreamPort, StreamReply, type TurnReply } from '../web/reply.js';
 import { matchJob } from './job-match.js';
 import { learnFromRun, learnReasons } from './learn.js';
 import { Threads } from './threads.js';
 
-/** The chat platform as the session manager sees it. Slack implements it; tests fake it. */
+/** Where conversations happen: dashboard threads (src/web/chat.ts); tests fake it. */
 export interface ChatPort {
   /** Posts into a thread (or top-level when `threadTs` is undefined) and returns the new message's ts. */
   post(channel: string, threadTs: string | undefined, text: string): Promise<string>;
-  /**
-   * Posts as a person (a user token): scheduled-run triggers (top-level) and messages from the Approvals
-   * page that start a chat in a card's thread. Unset: they are posted as the bot.
-   */
-  postAsUser?(channel: string, text: string, threadTs?: string): Promise<string>;
   delete(channel: string, ts: string): Promise<void>;
-  update(channel: string, ts: string, text: string, blocks?: SlackBlock[]): Promise<void>;
-  /** Posts a Block Kit message (text is the notification/fallback text), top-level without `threadTs`. */
-  postBlocks(
-    channel: string,
-    threadTs: string | undefined,
-    text: string,
-    blocks: SlackBlock[],
-  ): Promise<string>;
-  /** Uploads a local file into a thread. */
+  update(channel: string, ts: string, text: string, blocks?: Block[]): Promise<void>;
+  /** Posts a message with blocks (text, buttons; `text` is its plain version), top-level without `threadTs`. */
+  postBlocks(channel: string, threadTs: string | undefined, text: string, blocks: Block[]): Promise<string>;
   /** Uploads bytes already read (see bridge `readChecked`), never a path read later. */
   uploadFile(
     channel: string,
@@ -50,16 +40,15 @@ export interface ChatPort {
     file: { name: string; data: Buffer },
     comment?: string,
   ): Promise<void>;
-  /** Native message streaming, when the platform has it. */
-  stream?: StreamPort;
-  /** The stream for one channel (the router: the dashboard always streams, Slack when it can). */
-  streamFor?(channel: string): StreamPort | undefined;
-  react(channel: string, ts: string, emoji: string): Promise<void>;
-  unreact(channel: string, ts: string, emoji: string): Promise<void>;
+  /** Live replies: the text and task list grow as Claude writes. */
+  stream: StreamPort;
 }
 
-/** A Slack Block Kit block, kept loose on purpose: only the bridge builds them. */
-export type SlackBlock = { type: string; block_id?: string; [key: string]: unknown };
+/** A message block (Block Kit's shape: `section`, `context`, `actions` with `tara:` buttons), kept loose. */
+/** Comes before the message in a chat prompt, after its context (memory, cards). */
+export const MESSAGE_HEADING = '## Message\n\n';
+
+export type Block = { type: string; block_id?: string; [key: string]: unknown };
 
 export interface IncomingMessage {
   channel: string;
@@ -68,26 +57,6 @@ export interface IncomingMessage {
   ts: string;
   user: string;
   text: string;
-  /** Files posted with the message (photos, PDFs), saved to the session's scratch folder for Claude. */
-  attachments?: Attachment[];
-  /** Posted by the bot itself: only its scheduled-run trigger messages get this far. */
-  fromSelf?: boolean;
-  /**
-   * A Slack user id to mention in a new message once the turn has answered (whoever sent a note from
-   * the Approvals page, not `user`, which may be the user token's account), so they get a notification:
-   * Slack doesn't notify on a streamed or edited answer.
-   */
-  mentionWhenDone?: string;
-  /**
-   * A run nobody is watching (a scheduled task, a voice request, a card's decision) in a dashboard
-   * thread: its result is posted in Slack under this name (Slack mrkdwn) when the turn ends.
-   */
-  summary?: string;
-}
-
-export interface Attachment {
-  name: string;
-  fetch(): Promise<Buffer>;
 }
 
 export interface Logger {
@@ -112,16 +81,11 @@ export interface ManagerDeps {
   log?: Logger;
   newSessionId?: () => string;
   now?: () => number;
-  /** A thread's link: a Slack thread's, or a dashboard thread's page (for chat summaries). */
-  threadUrl?: (channel: string, ts: string) => string | undefined;
-  /** The Approvals page, linked from a chat summary whose turn left cards there. */
-  approvalsUrl?: string;
 }
 
-const BASE_PROMPT = `You are running headless for a Slack thread, through tara-agent.
-- People read your replies in Slack, often on a phone: lead with the answer, keep it short, use a markdown table whenever the content fits one, bullets otherwise.
-- Your text appears in the thread as you write it, including notes between tool calls, so keep those to a word or two and put the answer at the end.
-- Each message starts with the sender's Slack mention, e.g. "<@U123>: ...". Several people may share a thread.
+const BASE_PROMPT = `You are running headless for a conversation on tara-agent's dashboard.
+- The owner reads your replies on the dashboard, often on a phone: lead with the answer, keep it short, use a markdown table whenever the content fits one, bullets otherwise.
+- Your text appears in the conversation as you write it, including notes between tool calls, so keep those to a word or two and put the answer at the end.
 - You cannot ask questions mid-turn. If you need input, end your turn with the question.
 - Messages sent while you work reach you as the next turn, after this one ends; one that follows a stopped turn may change the plan.
 - Temporary files go in $TARA_SCRATCH (this conversation's own folder, deleted automatically later), never in the repo.`;
@@ -157,13 +121,7 @@ export class SessionManager {
   private readonly now: () => number;
 
   constructor(private readonly deps: ManagerDeps) {
-    this.byChannel = new Map(
-      deps.projects.flatMap((p) => [
-        [p.config.slackChannel, p] as const,
-        // Dashboard threads: messages typed on a session page, and runs started there.
-        [webChannel(p.config.name), p] as const,
-      ]),
-    );
+    this.byChannel = new Map(deps.projects.map((p) => [webChannel(p.config.name), p] as const));
     this.threads = deps.threads ?? new Threads();
     this.slots = new Semaphore(deps.host.concurrency);
     this.env = deps.env ?? process.env;
@@ -176,26 +134,9 @@ export class SessionManager {
   async handle(msg: IncomingMessage): Promise<void> {
     const project = this.byChannel.get(msg.channel);
     if (!project) return;
-    if (msg.fromSelf) {
-      await this.scheduledRun(project, msg);
-      return;
-    }
-    const onDashboard = isWebChannel(msg.channel);
-    const { allowedUsers } = project.config;
-    // A dashboard message comes from someone who unlocked the dashboard, not a Slack member.
-    if (!onDashboard && allowedUsers.length > 0 && !allowedUsers.includes(msg.user)) {
-      this.log.warn(`[${project.config.name}] ignored message from ${msg.user} (not in allowedUsers)`);
-      return;
-    }
     const text = msg.text.trim();
-    if (!text && !msg.attachments?.length) return;
-    // "Run <id>" at the top level: the scheduler's trigger when a slot of that job is waiting for it,
-    // otherwise a person's own request, handled as "run <job name>" below.
-    if (msg.threadTs === msg.ts && parseScheduledRun(text) && (await this.scheduledRun(project, msg))) return;
-    // A reply under a dashboard run's Slack summary (or a copy of its card) continues that run's session:
-    // the answer comes in this Slack thread, the session and its lock are the dashboard thread's.
-    const own = threadKey(msg.channel, msg.threadTs);
-    const key = (!onDashboard && msg.threadTs !== msg.ts && this.deps.store.threadAlias(own)) || own;
+    if (!text) return;
+    const key = threadKey(msg.channel, msg.threadTs);
     const reply = (text: string) => this.deps.chat.post(msg.channel, msg.threadTs, text);
 
     // "stop" stops whatever runs in this thread (a chat turn or a job) right away.
@@ -214,9 +155,6 @@ export class SessionManager {
       ts: msg.ts,
       user: msg.user,
       text: msg.text,
-      summary: msg.summary,
-      mention: msg.mentionWhenDone,
-      files: msg.attachments?.length ?? 0,
     });
     try {
       // The running turn can't read new messages; this one goes next, once it has finished.
@@ -256,10 +194,8 @@ export class SessionManager {
         );
         continue;
       }
-      if (m.files > 0 || now - m.receivedAt > RECOVER_MAX_MS) {
-        await note(
-          `⚠️ Your message ${said} was lost in a restart${m.files ? ' with its files' : ''}. Send it again if it still matters.`,
-        );
+      if (now - m.receivedAt > RECOVER_MAX_MS) {
+        await note(`⚠️ Your message ${said} was lost in a restart. Send it again if it still matters.`);
         continue;
       }
       await note(`↩️ Picking up your message ${said}: it was waiting when tara-agent restarted.`);
@@ -270,8 +206,6 @@ export class SessionManager {
           ts: m.ts,
           user: m.user,
           text: m.text,
-          ...(m.summary && { summary: m.summary }),
-          ...(m.mention && { mentionWhenDone: m.mention }),
         }).catch((err: Error) => this.log.error(`recovered message: ${err.message}`)),
       );
     }
@@ -305,46 +239,15 @@ export class SessionManager {
     return true;
   }
 
-  /**
-   * A trigger message for a scheduled slot: the run happens in its thread. False when no slot of that
-   * job is waiting (a person typed "Run <id>", or Slack redelivered an old trigger).
-   */
-  private async scheduledRun(project: Project, msg: IncomingMessage): Promise<boolean> {
-    const said = parseScheduledRun(msg.text);
-    const job =
-      said && this.deps.jobs ? findRunJob(this.deps.jobs.list(project.config.name), said) : undefined;
-    if (!job || msg.threadTs !== msg.ts || !this.deps.jobs) return false;
-    // The bot's own "Run <id>" that opened a thread for a run already going (a queue, Run now): nothing to start.
-    if (!job.enabled && msg.fromSelf) return true;
-    // A trigger that can't run says why inside its own thread (never at the channel's top level) and
-    // gets a reaction, so the channel's list of runs shows it didn't run.
-    if (!job.enabled) {
-      await this.startJob(project, job, SCHEDULE_BY, msg.channel, msg.ts, true); // says it's paused
-      await this.deps.chat.react(msg.channel, msg.ts, 'double_vertical_bar').catch(() => {});
-      return true;
-    }
-    const result = this.deps.jobs.trigger(project.config.name, job.id, SCHEDULE_BY, {
-      channel: msg.channel,
-      ts: msg.ts,
-    });
-    if (result === 'running') {
-      await this.deps.chat.post(msg.channel, msg.ts, `🔄 *${job.name}* is already running.`);
-      await this.deps.chat.react(msg.channel, msg.ts, 'repeat').catch(() => {});
-    }
-    return result !== 'unknown';
-  }
-
   /** A tap on one of the "Which job should I run?" buttons. */
   async runButton(tap: ButtonTap): Promise<void> {
     const project = this.byChannel.get(tap.channel);
     const [id = '', own] = tap.value.split('|');
     const job = project && this.deps.jobs?.list(project.config.name).find((j) => j.id === id);
     if (!project || !job) return;
-    const { allowedUsers } = project.config;
-    if (allowedUsers.length > 0 && !allowedUsers.includes(tap.user)) return;
     await this.deps.chat
       .update(tap.channel, tap.messageTs, `▶️ ${job.name}`, [
-        { type: 'section', text: { type: 'mrkdwn', text: `▶️ *${job.name}*, picked by <@${tap.user}>` } },
+        { type: 'section', text: { type: 'mrkdwn', text: `▶️ *${job.name}*` } },
       ])
       .catch(() => {});
     await this.startJob(project, job, tap.user, tap.channel, tap.threadTs ?? tap.messageTs, own === '1');
@@ -365,22 +268,15 @@ export class SessionManager {
       );
       return;
     }
-    // Asked for as a reply in a Slack thread (a run's summary, a chat): a dashboard run answers there.
-    const answersHere = !ownThread && !isWebChannel(channel) && job.delivery !== 'thread';
     const result = this.deps.jobs?.trigger(
       project.config.name,
       job.id,
       user,
       ownThread ? { channel, ts: threadTs } : undefined,
-      answersHere ? { replyIn: { channel, ts: threadTs } } : undefined,
     );
     if (result === 'running') await reply(`🔄 *${job.name}* is already running.`);
     else if (result === 'started' && !ownThread)
-      await reply(
-        answersHere
-          ? `▶️ Started *${job.name}*. Its result comes in this thread; the run itself is on the dashboard.`
-          : `▶️ Started *${job.name}*. It posts its own message in this channel.`,
-      );
+      await reply(`▶️ Started *${job.name}*. It runs in a conversation of its own (Sessions, or the Inbox).`);
   }
 
   /** Stops every running turn (used on shutdown). */
@@ -398,25 +294,6 @@ export class SessionManager {
     };
   }
 
-  /** Saves the message's files to `<scratch>/slack/` and returns the prompt lines naming them ('' if none). */
-  private async saveAttachments(scratch: string, msg: IncomingMessage): Promise<string> {
-    if (!msg.attachments?.length) return '';
-    const dir = path.join(scratch, 'slack');
-    await mkdir(dir, { recursive: true });
-    const lines: string[] = [];
-    for (const [i, file] of msg.attachments.entries()) {
-      const target = path.join(dir, `${msg.ts}-${i + 1}-${file.name.replace(/[^\w.-]+/g, '_')}`);
-      try {
-        await writeFile(target, await file.fetch());
-        lines.push(`- ${target}`);
-      } catch (err) {
-        this.log.warn(`attachment ${file.name} not saved: ${(err as Error).message}`);
-        lines.push(`- ${file.name} (could not be downloaded)`);
-      }
-    }
-    return `\n\nAttached files (read them with the Read tool):\n${lines.join('\n')}`;
-  }
-
   private async turn(
     project: Project,
     key: string,
@@ -428,19 +305,13 @@ export class SessionManager {
     const { chat, store, host } = this.deps;
     const name = project.config.name;
     const intervalMs = host.statusIntervalSeconds * 1000;
-    const streaming = streamFor(chat, msg.channel);
-    const reply: TurnReply = streaming
-      ? new StreamReply(
-          chat,
-          streaming,
-          msg.channel,
-          msg.threadTs,
-          msg.user,
-          this.slots.busy,
-          Math.min(intervalMs, 1000),
-        )
-      : new EditReply(chat, msg.channel, msg.threadTs, this.slots.busy, intervalMs);
-    await chat.react(msg.channel, msg.ts, 'eyes').catch(() => {});
+    const reply: TurnReply = new StreamReply(
+      chat.stream,
+      msg.channel,
+      msg.threadTs,
+      this.slots.busy,
+      Math.min(intervalMs, 1000),
+    );
     let session = store.getSession(key) ?? this.freshSession(project, key);
     store.saveSession(session);
     const permissionPrompts = wantsPermissionPrompts(project.config.permissionMode);
@@ -485,14 +356,14 @@ export class SessionManager {
         TARA_SCRATCH: scratch,
         TARA_THREAD: key,
       };
-      const files = await this.saveAttachments(scratch, msg);
       // The first message of a session says where the folder is (the Write tool needs absolute paths).
       const cards = session.started ? '' : threadCards(store, msg.channel, msg.threadTs);
       // A new conversation starts from the project memory; a continued one has it already.
       const memory = session.started
         ? ''
         : memoryBlock(project, store, { now: this.now(), timeZone: host.timezone });
-      const prompt = `${memory ? `${memory}\n\n` : ''}${cards}<@${msg.user}>: ${msg.text}${files}${session.started ? '' : `\n\n${foldersNote({ scratch })}`}`;
+      // Context first; the message after a `## Message` heading, so pages can show it alone.
+      const prompt = `${memory ? `${memory}\n\n` : ''}${cards}${MESSAGE_HEADING}${msg.text}${session.started ? '' : `\n\n${foldersNote({ scratch })}`}`;
       // A reply in the thread of a job that ran on agy continues that agy conversation, under the job's
       // own rules. Without them (the job is gone or has none) only tara's tools are allowed: a reply must
       // never get more than the run had, so it never skips agy's checks.
@@ -525,7 +396,7 @@ export class SessionManager {
             allowedTools: project.config.allowedTools,
             mcpConfig: bridged?.mcpConfigPath,
             permissionPrompts,
-            partialMessages: Boolean(streaming),
+            partialMessages: true,
           }),
         agy: agy && { mcpConfig: bridged?.mcpConfigPath, settings: agy.settings },
         cwd: project.dir,
@@ -571,7 +442,7 @@ export class SessionManager {
     }
 
     try {
-      await this.report(project, key, msg, reply, outcome);
+      await this.report(project, key, reply, outcome);
     } catch (err) {
       this.log.error(`[${name}] failed to post result: ${(err as Error).message}`);
     }
@@ -633,8 +504,8 @@ export class SessionManager {
     }
   }
 
-  private async report(project: Project, key: string, msg: IncomingMessage, reply: TurnReply, o: RunOutcome) {
-    const { chat, store } = this.deps;
+  private async report(project: Project, key: string, reply: TurnReply, o: RunOutcome) {
+    const { store } = this.deps;
     const meta = [
       formatDuration(o.durationMs),
       `${o.toolCalls} ${o.toolCalls === 1 ? 'step' : 'steps'}`,
@@ -646,11 +517,9 @@ export class SessionManager {
       project.config.billing === 'api' && o.costUsd !== undefined ? ` · $${o.costUsd.toFixed(2)}` : '';
 
     let summary: string;
-    let reaction: string;
     switch (o.status) {
       case 'ok':
         summary = `✅ Done · ${meta}${cost}`;
-        reaction = 'white_check_mark';
         break;
       case 'limit': {
         const resetAt = limitResetAt(o, this.deps.host.timezone, this.now());
@@ -663,16 +532,13 @@ export class SessionManager {
           minute: '2-digit',
         }).format(resetAt)}.`;
         summary = `⏸ Claude usage limit reached.${resets} Reply again later to continue.`;
-        reaction = 'double_vertical_bar';
         break;
       }
       case 'timeout':
         summary = `⌛ Timed out after ${formatDuration(o.durationMs)}. The session is kept; reply to continue.`;
-        reaction = 'hourglass';
         break;
       case 'aborted':
         summary = `⏹ Stopped after ${formatDuration(o.durationMs)}.`;
-        reaction = 'black_square_for_stop';
         break;
       default: {
         if (/no conversation found/i.test(o.error ?? '')) {
@@ -682,7 +548,6 @@ export class SessionManager {
         } else {
           summary = `❌ Failed: ${(o.error ?? 'unknown error').slice(0, 800)}`;
         }
-        reaction = 'x';
       }
     }
 
@@ -696,44 +561,6 @@ export class SessionManager {
           ]
         : [];
     await reply.finish({ summary, ok: o.status === 'ok', answer: o.text, notes });
-    // A run nobody watches, in a dashboard thread: its result goes to Slack. Stopped or silent: nothing.
-    const web = webOf(chat);
-    if (msg.summary && web && isWebChannel(msg.channel) && o.status !== 'aborted') {
-      // The summary says how many cards wait; they follow in its Slack thread (`postSummary`).
-      const since = this.now() - o.durationMs - 60_000;
-      const cards = store
-        .itemsInThread(msg.channel, msg.threadTs, 200)
-        .filter((i) => i.status === 'pending' && i.createdAt >= since).length;
-      const said =
-        (o.status === 'ok' ? o.text : summary).trim() ||
-        (cards ? `Left ${cards} ${cards === 1 ? 'card' : 'cards'} for you` : '');
-      if (said)
-        await postSummary({
-          chat,
-          store,
-          web,
-          log: this.log,
-          slackChannel: project.config.slackChannel,
-          thread: { channel: msg.channel, ts: msg.threadTs },
-          title: msg.summary,
-          text: said,
-          meta: formatDuration(o.durationMs),
-          link: this.deps.threadUrl?.(msg.channel, msg.threadTs),
-          since,
-          cards,
-          approvalsUrl: this.deps.approvalsUrl,
-        });
-    }
-    if (msg.mentionWhenDone && !isWebChannel(msg.channel))
-      await chat
-        .post(
-          msg.channel,
-          msg.threadTs,
-          `<@${msg.mentionWhenDone}> ↑ answered your note from the Approvals page.`,
-        )
-        .catch((err: Error) => this.log.warn(`could not mention ${msg.mentionWhenDone}: ${err.message}`));
-    await chat.unreact(msg.channel, msg.ts, 'eyes').catch(() => {});
-    await chat.react(msg.channel, msg.ts, reaction).catch(() => {});
   }
 }
 
@@ -748,5 +575,5 @@ export function threadCards(store: Pick<Store, 'itemsInThread'>, channel: string
     const detail = (i.body ?? '').replace(/\s+/g, ' ').trim().slice(0, 400);
     return `- ${i.title} (item ${i.id}, ${i.kind}, ${i.status}${i.decision ? `: ${i.decision}` : ''})${detail ? `: ${detail}` : ''}`;
   });
-  return `## Cards in this thread\nThese cards were posted in this Slack thread (oldest first). The message below is most likely about them.\n${lines.join('\n')}\n\n`;
+  return `## Cards in this thread\nThese cards were raised in this conversation (oldest first). The message below is most likely about them.\n${lines.join('\n')}\n\n`;
 }

@@ -11,7 +11,6 @@ import { PullRequests } from './github/pull-requests.js';
 import {
   agentChecks,
   healthSources,
-  INTERNET_KEY,
   internetProbe,
   jobChecks,
   machine,
@@ -19,7 +18,6 @@ import {
 } from './health/checks.js';
 import { claudeLoginReader } from './health/claude-login.js';
 import { readLogFiles } from './health/journal.js';
-import { LoginReminder } from './health/login-reminder.js';
 import { HealthMonitor } from './health/monitor.js';
 import { Observability } from './health/observability.js';
 import { readOffsiteStatus } from './health/offsite.js';
@@ -37,17 +35,16 @@ import { type Runner, runClaude } from './runner/run.js';
 import { sweepScratch } from './runner/workspace.js';
 import { gateRunner } from './scheduler/gate.js';
 import { QueueWorker } from './scheduler/queues.js';
+import { openRunThread } from './scheduler/run-trigger.js';
 import { Scheduler } from './scheduler/scheduler.js';
-import { openRunThread } from './scheduler/slack-trigger.js';
 import { SecretRuns } from './secrets/secret-runs.js';
 import { type Logger, SessionManager } from './sessions/manager.js';
 import { Threads } from './sessions/threads.js';
-import { createSlackGateway, type SlackGateway, type SlackOptions } from './slack/app.js';
 import { backupDaily } from './store/backup.js';
 import { Store } from './store/store.js';
 import { zonedClock } from './util/time.js';
 import { Vault } from './vault/vault.js';
-import { deliveryOf, isWebChannel, RoutedChat, WebChat, webChannel, webProject } from './web/chat.js';
+import { WebChat, webChannel } from './web/chat.js';
 import { Push } from './web/push.js';
 import { transcribeAudio } from './web/voice.js';
 
@@ -57,8 +54,6 @@ export interface AgentOptions {
   log: Logger;
   /** Where secrets and settings are read from (default `process.env`). */
   env?: NodeJS.ProcessEnv;
-  /** Makes the Slack connection (tests pass a fake). */
-  slack?: (options: SlackOptions) => SlackGateway;
   /** Called once the state database is open (index.ts keeps warnings and errors in it). */
   onStore?: (store: Store) => void;
 }
@@ -89,17 +84,12 @@ export function loadAll(configFlag: string | undefined, onBroken?: (dir: string,
 }
 
 /**
- * Starts everything `tara-agent` runs: Slack, the HTTP server and dashboard, the scheduler, queues,
+ * Starts everything `tara-agent` runs: the HTTP server and dashboard, the scheduler, queues,
  * reminders, health checks and the housekeeping timers.
  */
 export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const { log } = opts;
   const env = opts.env ?? process.env;
-  const need = (name: string): string => {
-    const value = env[name];
-    if (!value) throw new Error(`${name} is not set (see .env.example)`);
-    return value;
-  };
   // Housekeeping timers, cleared by `stop`.
   const timers: NodeJS.Timeout[] = [];
   const every = (fn: () => void, ms: number) => void timers.push(setInterval(fn, ms).unref());
@@ -119,13 +109,10 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       );
   log.info(`Claude Code: ${claudeVersion(host.claude.bin, host.claude.runAs)}`);
   for (const p of projects) {
-    const { name, slackChannel, permissionMode, chatModel, billing } = p.config;
-    log.info(`Project ${name}: ${p.dir} → ${slackChannel} (${permissionMode}, ${chatModel}, ${billing})`);
-    if (permissionMode === 'bypassPermissions') {
-      log.warn(
-        `⚠️  ${name} runs with bypassPermissions: anyone who can post in its channel can run any command.`,
-      );
-    }
+    const { name, permissionMode, chatModel, billing } = p.config;
+    log.info(`Project ${name}: ${p.dir} (${permissionMode}, ${chatModel}, ${billing})`);
+    if (permissionMode === 'bypassPermissions')
+      log.warn(`⚠️  ${name} runs with bypassPermissions: its runs can run any command without asking.`);
   }
 
   const store = new Store(path.join(host.stateDir as string, 'tara.db'));
@@ -137,15 +124,10 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const dashboardUrl = (
     host.dashboardUrl ?? (host.http.enabled ? `http://${hostname()}:${host.http.port}` : '')
   ).replace(/\/$/, '');
-  // A thread's link: a dashboard thread's page, or the Slack thread.
-  const threadUrl = (channel: string, ts: string) => {
-    if (isWebChannel(channel)) return dashboardUrl ? `${dashboardUrl}/t/${channel}/${ts}` : undefined;
-    const base = slack.workspaceUrl();
-    return base && `${base}archives/${channel}/p${ts.replace('.', '')}`;
-  };
-  /** Where a project's unattended runs happen: its dashboard channel (`delivery: summary`) or Slack. */
-  const runChannel = (p: (typeof projects)[number]) =>
-    deliveryOf(host, p) === 'summary' ? webChannel(p.config.name) : p.config.slackChannel;
+  // A thread's page on the dashboard: its path, and its link.
+  const threadPath = (channel: string, ts: string) => `/t/${channel}/${ts}`;
+  const threadUrl = (channel: string, ts: string) =>
+    dashboardUrl ? `${dashboardUrl}${threadPath(channel, ts)}` : undefined;
   // Every labelled run, live, for a running session's page (its steps and Stop).
   const activity = new Activity({ threadUrl });
   // Each run goes through the CLI it names (`harness`): Claude Code, or agy for agy jobs.
@@ -161,37 +143,9 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   });
   let manager: SessionManager | undefined;
   let bridge: Bridge | undefined;
-  const slack = (opts.slack ?? createSlackGateway)({
-    botToken: need('SLACK_BOT_TOKEN'),
-    appToken: need('SLACK_APP_TOKEN'),
-    userToken: env.SLACK_USER_TOKEN || undefined,
-    log,
-    onMessage: (msg) => {
-      // A message Approvals posted as the person arrived (see Approvals.toThread); a note's answer mentions them.
-      const mine = approvals.delivered(msg);
-      if (mine) {
-        msg.text = mine.text; // Slack shows a short line; Jarvis gets the full text
-        msg.mentionWhenDone = mine.mention;
-      }
-      return manager?.handle(msg) ?? Promise.resolve();
-    },
-    onButton: (tap) =>
-      tap.actionId.startsWith('tara:runjob:')
-        ? (manager?.runButton(tap) ?? Promise.resolve())
-        : (bridge?.handleButton(tap) ?? Promise.resolve()),
-    streaming: host.streaming,
-    voice: host.voice && { ...host.voice, apiKey: env.TARA_VOICE_API_KEY || undefined },
-  });
-  // Everything posts through this: Slack channels to Slack, dashboard threads (`web-<project>`) to the
-  // dashboard, with cards copied to Slack (src/web/chat.ts).
+  // Every thread is a dashboard thread (`web-<project>`, src/web/chat.ts).
   const web = new WebChat(store, host.stateDir as string);
-  const chat = new RoutedChat(slack.chat, web, {
-    store,
-    log,
-    slackChannelFor: (channel) =>
-      projects.find((p) => p.config.name === webProject(channel))?.config.slackChannel,
-    link: threadUrl,
-  });
+  const chat = web;
   // Root actions: the helper's allowlist is the source of truth; without it runs can only ask a person.
   const privileged = host.privileged ? new Privileged(host.privileged.command) : undefined;
   await privileged
@@ -218,7 +172,6 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const approvals = new Approvals({
     store,
     chat,
-    runChannel,
     log,
     projects,
     timeZone: host.timezone,
@@ -279,7 +232,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   } else {
     log.warn('http is disabled: approval buttons, permission prompts and send_file are off');
   }
-  // Chat turns and job runs share threads: one Claude session at a time per Slack thread.
+  // Chat turns and job runs share threads: one Claude session at a time per thread.
   const threads = new Threads();
   const scheduler = new Scheduler({
     projects,
@@ -291,7 +244,6 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     threads,
     log,
     threadUrl,
-    approvalsUrl: dashboardUrl ? `${dashboardUrl}/approvals` : undefined,
     gate: gateRunner(runAs),
     unfinished: (u) => approvals.unfinished(u),
   });
@@ -305,16 +257,15 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     threads,
     bridge,
     log,
-    threadUrl,
-    approvalsUrl: dashboardUrl ? `${dashboardUrl}/approvals` : undefined,
   });
   const reminders = new Reminders({
     store,
     chat,
-    runChannel,
     projects,
     timeZone: host.timezone,
     log,
+    notify: (payload) => push?.send(payload) ?? Promise.resolve(),
+    threadPath,
     startRun: (msg) => (manager as SessionManager).handle(msg),
     catchUpMs: host.catchUpHours * 3_600_000,
   });
@@ -334,26 +285,14 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     timeZone: host.timezone,
     onFinished: (item) => approvals.finished(item),
   });
-  /**
-   * A new "Run <what>" thread, as if the project's owner had asked: on the dashboard with the answer
-   * posted in Slack (`delivery: summary`), or in the project's channel. Returns its link. The title is
-   * the thread's first reply.
-   */
+  /** A new "Run <what>" thread in the project, its title the first reply, then a run on `prompt`. */
   const startThread = async (name: string | undefined, what: string, title: string, prompt: string) => {
     const project = projects.find((p) => p.config.name === name);
     if (!project) throw new Error(`No project "${name}" to ask in`);
-    const channel = runChannel(project);
+    const channel = webChannel(project.config.name);
     const ts = await openRunThread(chat, channel, what, project.config.words);
     await chat.post(channel, ts, title);
-    const user = project.config.owner ?? project.config.allowedUsers[0] ?? 'dashboard';
-    void (manager as SessionManager).handle({
-      channel,
-      threadTs: ts,
-      ts,
-      user,
-      text: prompt,
-      summary: `*${title.slice(0, 120)}*`,
-    });
+    void (manager as SessionManager).handle({ channel, threadTs: ts, ts, user: 'dashboard', text: prompt });
     return { url: threadUrl(channel, ts), thread: { channel, ts } };
   };
   const readers = codeReaders(host, projects);
@@ -373,7 +312,14 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     health: () =>
       (health?.snapshot()?.checks ?? [])
         .filter((c) => c.status === 'bad' && !c.unconfirmed && !c.key.startsWith('jobs:'))
-        .map((c) => ({ key: c.key, project: c.project, name: c.name, detail: c.detail, since: c.since })),
+        .map((c) => ({
+          key: c.key,
+          project: c.project,
+          name: c.name,
+          detail: c.detail,
+          since: c.since,
+          quiet: c.quiet,
+        })),
   } satisfies AttentionSources;
   const attention = () => gatherAttention(attentionSources);
   // Push for urgent items only (src/web/push.ts). Git and GitHub items are never urgent, so they aren't read.
@@ -391,12 +337,12 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         })
       : undefined;
   const voice = host.voice && { ...host.voice, apiKey: env.TARA_VOICE_API_KEY || undefined };
-  /** A conversation started from the Inbox: a dashboard thread in the project, as its owner. */
+  /** A conversation started from the Inbox: a dashboard thread in the project. */
   const startChat = async (name: string, text: string) => {
     const project = projects.find((p) => p.config.name === name);
     if (!project) throw new Error(`No project "${name}"`);
     const channel = webChannel(name);
-    const user = project.config.owner ?? project.config.allowedUsers[0] ?? 'dashboard';
+    const user = 'dashboard';
     const ts = await web.post(channel, undefined, text, user);
     void (manager as SessionManager).handle({ channel, threadTs: ts, ts, user, text });
     return { channel, ts };
@@ -419,7 +365,6 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
               agentChecks({
                 agentName: host.agentName,
                 host,
-                slack: () => slack.link(),
                 internet: () => internetProbe(),
                 tasks: () => activity.tasks(),
                 usage: () => activity.usage(),
@@ -462,25 +407,8 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
             },
           }),
         store,
-        chat: slack.chat,
-        target: (name) => {
-          const p =
-            projects.find((x) => x.config.name === (name ?? host.health.alertProject)) ??
-            (name ? undefined : projects[0]);
-          return (
-            p && {
-              name: p.config.name,
-              title: p.config.title ?? p.config.name,
-              channel: p.config.slackChannel,
-              owner: p.config.owner,
-            }
-          );
-        },
-        alerts: host.health.alerts,
-        timeZone: host.timezone,
         log,
         intervalMs: host.health.intervalMinutes * 60_000,
-        offlineKey: INTERNET_KEY,
       })
     : undefined;
   const observe = host.health.enabled
@@ -528,6 +456,11 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         adminToken: env.TARA_ADMIN_TOKEN || undefined,
         readAs: runAs?.user,
         continueThread: (msg) => (manager as SessionManager).handle(msg),
+        // A tap on a thread's button: "Which job?" choices, a permission prompt's Allow or Deny.
+        button: (tap) =>
+          tap.actionId.startsWith('tara:runjob:')
+            ? (manager as SessionManager).runButton(tap)
+            : (bridge?.handleButton(tap) ?? Promise.resolve()),
         web,
         attention,
         push,
@@ -539,7 +472,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         code: readers.length
           ? {
               readers,
-              // A new thread in the project's channel, as if its owner had asked there.
+              // A new thread in the project, its answer on the dashboard.
               ask: (repo, title, prompt) => startThread(repo.askIn, 'code-question', title, prompt),
             }
           : undefined,
@@ -549,7 +482,6 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
           projects,
           timeZone: host.timezone,
           agentName: host.agentName,
-          slackUrl: slack.workspaceUrl,
           hostName: hostname(),
           models: {
             effort: host.claude.effort,
@@ -559,29 +491,11 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         log,
       })
     : undefined;
-  await slack.start();
   scheduler.start();
   queues.start();
   reminders.start();
   // Chat messages a crash left unanswered: answered now, or their thread is told (SessionManager.recover).
   void manager.recover().catch((err: Error) => log.error(`recovering chat messages: ${err.message}`));
-  // The runs' Claude login: a Slack reminder with the steps, daily from 3 days before it ends.
-  const loginReminder = new LoginReminder({
-    login: claudeLogin,
-    store,
-    chat: slack.chat,
-    target: () => {
-      const p = projects.find((x) => x.config.name === host.health.alertProject) ?? projects[0];
-      return p && { channel: p.config.slackChannel, owner: p.config.owner };
-    },
-    host: hostname(),
-    timeZone: host.timezone,
-    log,
-  });
-  const remindLogin = () =>
-    void loginReminder.tick().catch((err: Error) => log.warn(`Login reminder: ${err.message}`));
-  remindLogin();
-  every(remindLogin, 15 * 60_000);
   if (push) {
     log.info(`Push: ${push.count} subscribed browser(s); urgent items only`);
     every(() => void push.tick().catch((err: Error) => log.warn(`push: ${err.message}`)), 60_000);
@@ -650,7 +564,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   };
   backup();
   every(backup, 3_600_000);
-  // After Slack, the scheduler and the first backup, so the first checks see them (not "No copy yet").
+  // After the scheduler and the first backup, so the first checks see them (not "No copy yet").
   health?.start();
 
   // Stale browser tabs: runs share each Chrome without locks and close their own tabs; this closes
@@ -696,7 +610,6 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       health?.stop();
       secretRuns?.stopAll();
       http?.close();
-      await slack.stop().catch(() => {});
       queues.stop();
       reminders.stop();
       await scheduler.stop().catch(() => {});

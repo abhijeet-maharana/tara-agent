@@ -9,7 +9,7 @@ import type { HttpOptions } from '../server.js';
  *   GET  /code                         each repo's branch, last commit and uncommitted changes
  *   GET  /code/<repo>                  one repo's changes; /diff?path=, /file?path=, /files?path= (a folder)
  *   GET  /code?q=, /code/<repo>?q=     search file names and text (every repo, or one)
- *   POST /code/<repo>/ask              {path, question} asks in Slack; needs the unlocked browser
+ *   POST /code/<repo>/ask              {path, question} starts a conversation; needs the unlocked browser
  */
 export function codeRoutes(c: ServerContext, code: NonNullable<HttpOptions['code']>): Route<unknown>[] {
   const reader = (r: RouteRequest) => c.codeReader(r.params.repo);

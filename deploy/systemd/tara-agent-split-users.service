@@ -2,7 +2,7 @@
 # can't read tara-agent's database or the approvals keys (docs/security.md "Split users").
 # Set up by deploy/split-users.sh, which also writes the sudoers rule this needs.
 [Unit]
-Description=tara-agent (Slack threads and schedules for Claude Code)
+Description=tara-agent (dashboard threads and schedules for Claude Code)
 After=network-online.target
 Wants=network-online.target
 
@@ -15,7 +15,7 @@ SupplementaryGroups=tara
 UMask=0002
 # split-users.sh sets this to the checkout it runs from.
 WorkingDirectory=/path/to/tara-agent
-# SLACK_BOT_TOKEN, SLACK_APP_TOKEN, TARA_ADMIN_TOKEN, APPROVAL_SEAL_KEY (root-only file).
+# TARA_HTTP_TOKEN, TARA_ADMIN_TOKEN, APPROVAL_SEAL_KEY (root-only file).
 EnvironmentFile=/etc/tara-agent.env
 Environment=PATH=/home/tara/.local/bin:/usr/local/bin:/usr/bin:/bin
 # Transcripts are read from the run user's Claude folder (the dashboard's session pages).

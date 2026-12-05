@@ -193,14 +193,19 @@ const CONTEXT_HEADINGS = /^## (Project memory|Cards in this thread)\b/;
 const TITLE_MAX = 80;
 
 /**
+ * Where a chat's message starts in its prompt: after the `## Message` heading that follows the project
+ * memory and the thread's cards (or, in older sessions, after the asker's `<@U1>: ` mention).
+ */
+const MESSAGE_START = /^(?:## Message\n\n|<@[^>\s]+>:[ \t]*)/m;
+
+/**
  * What a session is called: the first line of the message its first prompt carries, without what
- * tara-agent puts around it. A chat's message follows the asker's mention (`<@U1>: …`), after the
- * project memory and the thread's cards; any other prompt is used from its first line, unless it opens
- * with that context (the message can't be told apart then: undefined, and the caller names it).
+ * tara-agent puts around it. Any other prompt is used from its first line, unless it opens with that
+ * context (the message can't be told apart then: undefined, and the caller names it).
  */
 export function promptTitle(prompt: string | undefined): string | undefined {
   if (!prompt) return undefined;
-  const mention = /^<@[^>\s]+>:[ \t]*/m.exec(prompt);
+  const mention = MESSAGE_START.exec(prompt);
   const message = mention ? prompt.slice(mention.index + mention[0].length) : prompt;
   if (!mention && CONTEXT_HEADINGS.test(message.trimStart())) return undefined;
   const line = message
@@ -211,8 +216,14 @@ export function promptTitle(prompt: string | undefined): string | undefined {
   return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1)}…` : line;
 }
 
-/** The first thing someone asked in a session, without the leading Slack mention. */
+/** The first prompt of a session (with the context before its message, which `promptTitle` skips). */
 export function firstPrompt(entries: TranscriptEntry[]): string | undefined {
-  const first = entries.find((e) => e.kind === 'user');
-  return first?.text.replace(/^<@[A-Z0-9]+>:\s*/, '');
+  return entries.find((e) => e.kind === 'user')?.text;
+}
+
+/** A chat prompt split at its message: the context before it, and the message; undefined when not one. */
+export function splitMessage(prompt: string): { context: string; message: string } | undefined {
+  const m = MESSAGE_START.exec(prompt);
+  if (!m) return undefined;
+  return { context: prompt.slice(0, m.index).trim(), message: prompt.slice(m.index + m[0].length) };
 }

@@ -1,20 +1,18 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { type HostConfig, hostConfigSchema } from '../src/config/schema.js';
-import type { ChatPort, SlackBlock } from '../src/sessions/manager.js';
-import { type StreamChunk, StreamError, type StreamPort } from '../src/slack/reply.js';
+import type { Block, ChatPort } from '../src/sessions/manager.js';
+import type { StreamChunk, StreamPort } from '../src/web/reply.js';
 
 /** In-memory ChatPort: records every call, both as structured lists and as one readable log. */
 export class FakeChat implements ChatPort {
   posts: { thread: string; text: string; ts: string }[] = [];
-  updates: { ts: string; text: string; blocks?: SlackBlock[] }[] = [];
-  blockPosts: { thread: string; text: string; ts: string; blocks: SlackBlock[] }[] = [];
+  updates: { ts: string; text: string; blocks?: Block[] }[] = [];
+  blockPosts: { thread: string; text: string; ts: string; blocks: Block[] }[] = [];
   uploads: { thread: string; file: string; data: string; comment?: string }[] = [];
-  reactions: string[] = [];
   deleted: string[] = [];
   log: string[] = [];
-  stream?: StreamPort;
-  postAsUser?: (channel: string, text: string, threadTs?: string) => Promise<string>;
+  stream = new FakeStream();
   private n = 0;
 
   /** `prefix` shapes the fake message ts: "bot." → bot.1, bot.2 … */
@@ -29,13 +27,13 @@ export class FakeChat implements ChatPort {
     this.log.push(`post ${thread ?? 'top'} ${ts}: ${text}`);
     return ts;
   }
-  async postBlocks(_c: string, thread: string | undefined, text: string, blocks: SlackBlock[]) {
+  async postBlocks(_c: string, thread: string | undefined, text: string, blocks: Block[]) {
     const ts = this.nextTs();
     this.blockPosts.push({ thread: thread ?? '', text, ts, blocks });
     this.log.push(`blocks ${thread ?? 'top'} ${ts}: ${text}`);
     return ts;
   }
-  async update(_c: string, ts: string, text: string, blocks?: SlackBlock[]) {
+  async update(_c: string, ts: string, text: string, blocks?: Block[]) {
     this.updates.push({ ts, text, blocks });
     this.log.push(`update ${ts}: ${text}`);
   }
@@ -46,12 +44,6 @@ export class FakeChat implements ChatPort {
   async uploadFile(_c: string, thread: string, file: { name: string; data: Buffer }, comment?: string) {
     this.uploads.push({ thread, file: file.name, data: file.data.toString(), comment });
     this.log.push(`upload ${thread}: ${file.name}`);
-  }
-  async react(_c: string, ts: string, emoji: string) {
-    this.reactions.push(`+${emoji}@${ts}`);
-  }
-  async unreact(_c: string, ts: string, emoji: string) {
-    this.reactions.push(`-${emoji}@${ts}`);
   }
   texts() {
     return this.posts.map((p) => p.text);
@@ -71,32 +63,18 @@ export function testHost(overrides: Partial<HostConfig> = {}): HostConfig {
   };
 }
 
-/** In-memory StreamPort that can fail the way Slack does. */
+/** In-memory StreamPort: records every call. */
 export class FakeStream implements StreamPort {
-  disabled = false;
   calls: string[] = [];
   appended: StreamChunk[][] = [];
-  /** Error code for every start() call. */
-  failStart?: string;
-  /** Error codes for the next append() calls, used one per call. */
-  failAppends: string[] = [];
-  /** What the reply reported (logged as warnings in the app). */
-  problems: string[] = [];
   private n = 0;
 
-  report(problem: string) {
-    this.problems.push(problem);
-  }
-
-  async start(_c: string, thread: string, user: string) {
-    if (this.failStart) throw new StreamError(this.failStart);
+  async start(_c: string, thread: string) {
     const ts = `s${++this.n}`;
-    this.calls.push(`start ${thread} for ${user} → ${ts}`);
+    this.calls.push(`start ${thread} → ${ts}`);
     return ts;
   }
   async append(_c: string, ts: string, chunks: StreamChunk[]) {
-    const fail = this.failAppends.shift();
-    if (fail) throw new StreamError(fail);
     this.appended.push(chunks);
     this.calls.push(`append ${ts}: ${chunks.map((c) => c.type).join(',')}`);
   }
@@ -109,6 +87,10 @@ export class FakeStream implements StreamPort {
       .flat()
       .map((c) => (c.type === 'markdown_text' ? c.text : ''))
       .join('');
+  }
+  /** Every title the card had, in order (the last of each turn is its outcome line). */
+  titles(): string[] {
+    return this.appended.flat().flatMap((c) => (c.type === 'plan_update' ? [c.title] : []));
   }
   /** Last title and each task's last status. */
   state(): { title?: string; tasks: Record<string, string> } {

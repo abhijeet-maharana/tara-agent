@@ -1,5 +1,4 @@
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { hostname } from 'node:os';
 import path from 'node:path';
 import { Cron } from 'croner';
 import type { Bridge } from '../bridge/bridge.js';
@@ -15,15 +14,13 @@ import type {
 import type { Runner } from '../runner/run.js';
 import type { ChatPort, Logger } from '../sessions/manager.js';
 import { Threads } from '../sessions/threads.js';
-import { Incidents } from '../slack/incidents.js';
 import type { Item, Store } from '../store/store.js';
 import { Locks, Semaphore } from '../util/concurrency.js';
-import { type Delivery, deliveryOf, webOf } from '../web/chat.js';
 import type { GateRunner } from './gate.js';
 import { type JobRunnerDeps, type JobStatus, type JobTrigger, type JobWait, runJob } from './job-runner.js';
 import { HELD_RETRY_MS, LimitHolds } from './limits.js';
 import type { DecidedCard } from './prompt.js';
-import { runName, SCHEDULE_BY, type ScheduledKind, scheduledRunText } from './slack-trigger.js';
+import { runName, type ScheduledKind } from './run-trigger.js';
 
 export interface JobInfo {
   id: string;
@@ -56,8 +53,6 @@ export interface JobInfo {
   durationMinutes?: number;
   /** Named locks it holds while running (e.g. a browser's). */
   locks?: string[];
-  /** Where its unattended runs happen: the dashboard with a Slack summary, or a Slack thread. */
-  delivery?: Delivery;
   nextRun?: Date;
   lastStatus?: string;
   lastRunAt?: Date;
@@ -68,16 +63,15 @@ export interface JobInfo {
 export interface JobControl {
   list(project: string): JobInfo[];
   /**
-   * Runs a job now; with `thread`, inside that chat message's thread. `by` = SCHEDULE_BY: the bot
-   * saw its own trigger message, and the run is that scheduled slot (once; 'unknown' otherwise).
-   * `replyIn`: the Slack thread it was asked for in, where its result summary then goes.
+   * Runs a job now; with `thread`, inside that chat message's thread. `note`: what the person asked
+   * for, given to the run with the job's instructions.
    */
   trigger(
     project: string,
     id: string,
     by: string,
     thread?: { channel: string; ts: string },
-    opts?: { replyIn?: { channel: string; ts: string }; note?: string },
+    opts?: { note?: string },
   ): 'started' | 'unknown' | 'running';
   /** A job's `agyPermissions`, for a thread reply that continues its agy session. */
   agyPermissions?(project: string, id: string): AgyPermissions | undefined;
@@ -102,9 +96,7 @@ export interface SchedulerDeps {
   now?: () => number;
   /** How often job files are checked for changes. */
   reloadIntervalMs?: number;
-  /** How long a posted trigger may wait for the bot before the scheduler starts it itself. */
-  pickupTimeoutMs?: number;
-  /** A Slack thread's link, once Slack is connected. */
+  /** A thread's page on the dashboard. */
   threadUrl?: (channel: string, ts: string) => string | undefined;
   /** The dashboard's Approvals page, linked from summaries of runs that left cards. */
   approvalsUrl?: string;
@@ -133,18 +125,12 @@ export class Scheduler implements JobControl {
   private readonly stages = new Map<string, { waitingFor?: JobWait; startedAt?: number }>();
   /** Cancels a launched run while it still waits for its locks or a slot (Pause). */
   private readonly waitCancels = new Map<string, AbortController>();
-  /** Slots whose trigger message is posted in Slack, waiting for the bot to pick it up. */
-  private readonly pending = new Map<string, { slot: number; kind: ScheduledKind; byPerson: boolean }>();
-  /** Watchdogs of posted triggers, cleared on stop. */
-  private readonly pickups = new Set<NodeJS.Timeout>();
   private readonly fileStamps = new Map<string, number>();
   /** A project's jobs file that failed to load (the old jobs keep running), until it loads again. */
   private readonly fileErrors = new Map<string, { message: string; at: number }>();
   private readonly slots: Semaphore;
   private readonly locks = new Locks();
   private readonly threads: Threads;
-  /** Usage limits and lost logins, one Slack message each for all the runs they fail. */
-  private readonly incidents: Incidents;
   /** CLIs at their usage limit: scheduled runs on them wait (slots kept as `held`) until it resets. */
   readonly holds: LimitHolds;
   /**
@@ -165,13 +151,6 @@ export class Scheduler implements JobControl {
     this.now = deps.now ?? Date.now;
     this.startedAt = this.now();
     this.holds = new LimitHolds(this.now);
-    this.incidents = new Incidents({
-      chat: deps.chat,
-      log: deps.log,
-      host: hostname(),
-      runAs: deps.host.claude.runAs,
-      now: this.now,
-    });
   }
 
   /** Loads every project's jobs, runs missed slots, and starts watching the job files. */
@@ -189,8 +168,6 @@ export class Scheduler implements JobControl {
     if (this.poller) clearInterval(this.poller);
     for (const entry of this.entries.values()) this.stopEntry(entry);
     this.entries.clear();
-    for (const timer of this.pickups) clearTimeout(timer);
-    this.pickups.clear();
     this.controller.abort();
     await Promise.allSettled([...this.inflight]);
   }
@@ -232,7 +209,7 @@ export class Scheduler implements JobControl {
   list(project: string): JobInfo[] {
     return [...this.entries.values()]
       .filter((e) => e.scheduled.project.config.name === project)
-      .map(({ scheduled: { job, project: owner }, cron }) => {
+      .map(({ scheduled: { job }, cron }) => {
         const last = this.deps.store.lastJobRun(project, job.id);
         const key = jobKey(project, job.id);
         const stage = this.running.has(key) ? this.stages.get(key) : undefined;
@@ -264,7 +241,6 @@ export class Scheduler implements JobControl {
           fallback: job.fallback,
           durationMinutes: job.durationMinutes,
           locks: job.locks,
-          delivery: deliveryOf(this.deps.host, owner, job),
           nextRun: cron?.nextRun() ?? undefined,
           lastStatus: last?.status,
           lastRunAt: last ? new Date(last.startedAt) : undefined,
@@ -394,33 +370,13 @@ export class Scheduler implements JobControl {
     id: string,
     by: string,
     thread?: { channel: string; ts: string },
-    opts: { replyIn?: { channel: string; ts: string }; note?: string } = {},
+    opts: { note?: string } = {},
   ): 'started' | 'unknown' | 'running' {
     const key = jobKey(project, id);
     const entry = this.entries.get(key);
-    if (by === SCHEDULE_BY) {
-      // Taken once: a redelivered Slack event (or an old trigger message) starts nothing.
-      const pending = this.pending.get(key);
-      this.pending.delete(key);
-      if (!entry || !pending) return 'unknown';
-      // Paused (Pause, or the project's emergency stop) between the trigger post and its pickup: the
-      // slot is skipped, never started by the pickup watchdog after all.
-      if (!entry.scheduled.job.enabled) {
-        this.deps.store.finishSlot(key, pending.slot, 'skipped');
-        return 'unknown';
-      }
-      if (this.running.has(key)) {
-        this.deps.store.finishSlot(key, pending.slot, 'skipped');
-        return 'running';
-      }
-      this.launch(entry.scheduled, { kind: pending.kind, thread, byPerson: pending.byPerson }, (status) =>
-        this.deps.store.finishSlot(key, pending.slot, status),
-      );
-      return 'started';
-    }
     if (!entry) return 'unknown';
     if (this.running.has(key)) return 'running';
-    this.launch(entry.scheduled, { kind: 'manual', by, note: opts.note, thread, replyIn: opts.replyIn });
+    this.launch(entry.scheduled, { kind: 'manual', by, note: opts.note, thread });
     return 'started';
   }
 
@@ -485,10 +441,8 @@ export class Scheduler implements JobControl {
   }
 
   /**
-   * A scheduled slot, once: claims it and posts its trigger message in the project channel. The bot
-   * picks that message up and starts the run in its thread (see `trigger`). Skipped when the job is
-   * still running or the slot was already claimed. A slot whose message never comes back stays
-   * claimed as `running`, so the next start catches it up.
+   * A scheduled slot, once: claims it and starts the run in a new dashboard thread. Skipped when the
+   * job is still running or the slot was already claimed.
    */
   private fire(scheduled: ScheduledJob, slot: number, kind: ScheduledKind, retakeHeld = false): boolean {
     const { project, job } = scheduled;
@@ -517,61 +471,8 @@ export class Scheduler implements JobControl {
     }
     if (!this.deps.store.claimSlot(key, slot, this.startedAt, retakeHeld ? ['held', 'limit'] : []))
       return false;
-    const { chat } = this.deps;
-    // `delivery: summary`: no trigger message; the run starts here, on the dashboard, and Slack gets
-    // only its result.
-    if (webOf(chat) && deliveryOf(this.deps.host, project, job) === 'summary') {
-      this.launch(scheduled, { kind }, (status) => this.deps.store.finishSlot(key, slot, status));
-      return true;
-    }
-    const channel = project.config.slackChannel;
-    const words = project.config.words;
-    const text = scheduledRunText(runName(job, this.jobsOf(project.config.name), words), words);
-    const asBot = () => {
-      // Set before posting: Slack can deliver the message event before the post call returns.
-      this.pending.set(key, { slot, kind, byPerson: false });
-      return chat.post(channel, undefined, text);
-    };
-    const asPerson = chat.postAsUser?.bind(chat);
-    const post = asPerson
-      ? (() => {
-          this.pending.set(key, { slot, kind, byPerson: true });
-          return asPerson(channel, text).catch((err: Error) => {
-            // e.g. not_in_channel: that person isn't in the channel. The bot posts it instead.
-            this.deps.log.warn(
-              `[${key}] trigger not posted as the user (${err.message}); posting as the bot`,
-            );
-            return asBot();
-          });
-        })()
-      : asBot();
-    post.then(
-      (ts) => this.watchPickup(key, slot, { channel, ts }),
-      (err: Error) => {
-        this.deps.log.error(`[${key}] trigger message not posted: ${err.message}`);
-        this.pending.delete(key);
-        // Aborted slots are claimed again on the next start.
-        this.deps.store.finishSlot(key, slot, 'aborted');
-      },
-    );
+    this.launch(scheduled, { kind }, (status) => this.deps.store.finishSlot(key, slot, status));
     return true;
-  }
-
-  /**
-   * Slack can drop a message event (a socket reconnect, an outage). A trigger the bot hasn't picked
-   * up in time is started by the scheduler itself, in the same thread, as if the bot had.
-   */
-  private watchPickup(key: string, slot: number, thread: { channel: string; ts: string }): void {
-    const timer = setTimeout(() => {
-      this.pickups.delete(timer);
-      if (this.pending.get(key)?.slot !== slot) return; // picked up already
-      const at = key.lastIndexOf(':'); // ids have no ':'
-      const [project, id] = [key.slice(0, at), key.slice(at + 1)];
-      this.deps.log.warn(`[${key}] trigger not picked up from Slack in time; starting it here`);
-      this.trigger(project, id, SCHEDULE_BY, thread);
-    }, this.deps.pickupTimeoutMs ?? 120_000);
-    timer.unref();
-    this.pickups.add(timer);
   }
 
   /**
@@ -583,7 +484,7 @@ export class Scheduler implements JobControl {
     id: string,
     r: { channel?: string; threadTs: string; text: string; by: string; card?: DecidedCard },
   ): Promise<JobStatus | 'unknown'> {
-    // A job with a handoff runs no model for a declined card: the card and its Slack message already
+    // A job with a handoff runs no model for a declined card: the card already
     // show the decision, and a turn would only say "skipped" (on the paid harness, after a handoff).
     if (r.card?.declined && this.entries.get(jobKey(project, id))?.scheduled.job.handoff) return 'silent';
     return this.whenFree(project, id, { kind: 'resume', ...r });
@@ -682,8 +583,6 @@ export class Scheduler implements JobControl {
         newSessionId: this.deps.newSessionId,
         now: this.deps.now,
         threadUrl: this.deps.threadUrl,
-        incidents: this.incidents,
-        approvalsUrl: this.deps.approvalsUrl,
         holds: this.holds,
         cancelWait: cancelWait.signal,
         gate: this.deps.gate,

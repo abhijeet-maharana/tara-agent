@@ -7,7 +7,7 @@ export interface ThreadHold {
 }
 
 /**
- * Who is working in which Slack thread. Chat turns and job runs share it, so a thread runs one
+ * Who is working in which thread. Chat turns and job runs share it, so a thread runs one
  * Claude session at a time (a reply waits for the run before it) and a stop reaches whichever runs.
  */
 export class Threads {

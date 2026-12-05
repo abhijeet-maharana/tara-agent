@@ -42,7 +42,7 @@ export function internalRoutes(bridge: Bridge): Route<unknown>[] {
   ) => route(`POST /internal/${path}`, async (r) => run(await readJson(r.req, limit), token(r)));
 
   return [
-    // Long details are split into several Slack messages, so they may be long here too.
+    // Long details are fine: the Approvals page shows them in full.
     post(
       'approval',
       (body, t) =>

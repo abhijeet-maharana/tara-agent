@@ -13,7 +13,7 @@ import {
 
 /**
  * The Reminders page: every project's reminders and scheduled tasks still to come, soonest first, each
- * with Cancel. They are set by asking in Slack (`set_reminder`, `schedule_task`); a reminder starts no run,
+ * with Cancel. They are set by asking in a chat (`set_reminder`, `schedule_task`); a reminder starts no run,
  * a task starts one run in a fresh thread at its time.
  */
 
@@ -82,14 +82,14 @@ export function remindersPage(
     const hookName = p.config.reminders?.hookUrl ? (p.config.reminders.label ?? 'hook') : undefined;
     const body = list.length
       ? `<div class="rem-list">${list.map((r) => row(ctx, r, data.now, hookName)).join('')}</div>`
-      : `<p class="empty">Nothing scheduled. Ask in its Slack channel, e.g. "remind me every Monday at 9 to check stock" or "check the PR's CI at 5pm".</p>`;
+      : `<p class="empty">Nothing scheduled. Ask in a chat, e.g. "remind me every Monday at 9 to check stock" or "check the PR's CI at 5pm".</p>`;
     return section(projectTitle(ctx, name), body, {
       sub: list.length ? `${list.length} to come` : undefined,
     });
   });
   const body = `${STYLE}${pageHead(
     'Reminders',
-    'Reminders are posted in the project\'s Slack channel at their time, with no Claude run. Tasks (▶️) start one run in a fresh thread at their time, then are gone. To add either, ask in Slack: "remind me on the 19th of every month to file GSTR-3B", "tomorrow at 9, post the weekly summary".',
+    'Reminders come as a push notification and a thread here at their time, with no Claude run. Tasks (▶️) start one run in a fresh thread at their time, then are gone. To add either, ask in a chat: "remind me on the 19th of every month to file GSTR-3B", "tomorrow at 9, post the weekly summary".',
   )}${sections.join('')}`;
   return layout(ctx, 'Reminders', 'Reminders', body, { refresh: true, script: SCRIPT });
 }

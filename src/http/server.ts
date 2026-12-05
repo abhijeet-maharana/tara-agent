@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import path from 'node:path';
 import { ApprovalError, type Approvals } from '../approvals/approvals.js';
-import { type Bridge, BridgeError } from '../bridge/bridge.js';
+import { type Bridge, BridgeError, type ButtonTap } from '../bridge/bridge.js';
 import { CodeError, type CodeRepo, type RepoReader } from '../code/repo.js';
 import type { HostConfig, Project, QueueConfig } from '../config/schema.js';
 import type { HealthMonitor } from '../health/monitor.js';
@@ -83,7 +83,7 @@ export interface HttpOptions {
   vault?: Vault;
   /**
    * TARA_ADMIN_TOKEN: the key a browser presents (as a cookie, set on /unlock) to decide approvals.
-   * Unset = dashboard decisions are off (Slack buttons still work).
+   * Unset = dashboard decisions are off.
    */
   adminToken?: string;
   /** Tests only: accept decisions from this machine too (normally refused, since the agent runs here). */
@@ -97,12 +97,14 @@ export interface HttpOptions {
   readAs?: string;
   /** Puts a message into a session's thread as if its owner had typed it (SessionManager.handle). */
   continueThread?: (msg: ChatMessage) => Promise<void>;
+  /** A tap on a `tara:` button in a dashboard thread (`POST /buttons`). */
+  button?: (tap: ButtonTap) => Promise<void>;
   /** Dashboard threads (src/web/): what a session page shows of one, and where a reply typed there goes. */
   web?: WebChat;
   /** The Code page: repos' uncommitted changes and files, read-only. */
   code?: {
     readers: RepoReader[];
-    /** Starts a Slack conversation in the repo's `askIn` project; returns the thread's link. */
+    /** Starts a conversation in the repo's `askIn` project; returns the thread's link. */
     ask?: (repo: CodeRepo, title: string, prompt: string) => Promise<{ url?: string }>;
   };
   /** What needs the owner (`GET /attention`). */
@@ -135,7 +137,6 @@ export interface HttpOptions {
     projects: Project[];
     timeZone: string;
     agentName: string;
-    slackUrl?: () => string | undefined;
     /** This machine's host name (see DashboardContext.hostName). */
     hostName?: string;
     /** Host-level models for the home page's Models section. */

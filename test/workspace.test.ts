@@ -10,11 +10,9 @@ function project(overrides: Partial<Project['config']> = {}): Project {
     dir: mkdtempSync(path.join(tmpdir(), 'tara-ws-repo-')),
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'default',
       chatModel: 'sonnet',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'trouble',
       ...overrides,

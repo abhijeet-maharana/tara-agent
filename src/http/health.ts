@@ -125,7 +125,7 @@ export function healthPage(ctx: DashboardContext, data: HealthPageData): string 
     ? section(
         'Needs you',
         `<div class="health-rows">${problems.map((c) => row(c, data.now, { source: `${sourceOf(c)}${c.group && c.group !== sourceOf(c) ? ` · ${c.group}` : ''}` })).join('')}</div>`,
-        { sub: 'red ones are posted in Slack once, and again when fixed' },
+        { sub: 'red ones (but slow problems) are pushed as urgent' },
       )
     : '';
 

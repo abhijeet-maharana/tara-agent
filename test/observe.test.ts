@@ -312,7 +312,7 @@ describe('Trends, Logs and /metrics in the dashboard', () => {
     store.addLog({ at: Date.now() - 30_000, level: 'error', message: 'http GET /x: boom 2' });
     const project = {
       dir: '/r',
-      config: projectConfigSchema.parse({ name: 'shop', title: 'Shop', slackChannel: 'C0SHOP' }),
+      config: projectConfigSchema.parse({ name: 'shop', title: 'Shop' }),
     };
     const job: JobInfo = {
       id: 'sync',
@@ -326,9 +326,6 @@ describe('Trends, Logs and /metrics in the dashboard', () => {
     const monitor = new HealthMonitor({
       sources: () => [],
       store,
-      target: () => undefined,
-      alerts: false,
-      timeZone: 'UTC',
       log: quiet,
       intervalMs: 60_000,
     });

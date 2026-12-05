@@ -17,11 +17,9 @@ function project(memory?: string): Project {
     dir,
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'bypassPermissions',
       chatModel: 'opus',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'always',
     },

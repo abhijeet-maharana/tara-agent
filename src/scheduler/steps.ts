@@ -106,7 +106,7 @@ export interface StepsResult {
 
 /**
  * Runs a job's steps one after the other, each a fresh session of the job's harness with the job's MCP
- * servers and no Slack tools, and collects their replies for the main prompt. A step that fails or times
+ * servers and no tara tools, and collects their replies for the main prompt. A step that fails or times
  * out is reported there and the next one still runs. Never rejects.
  */
 export async function runSteps(input: StepsInput): Promise<StepsResult> {

@@ -46,7 +46,7 @@ export interface RunLabel {
   kind: 'chat' | 'job' | 'ask' | 'learn';
   /** One short line: the message, the job's name, the question. */
   title: string;
-  /** The Slack thread it works in. */
+  /** The thread it works in. */
   thread?: { channel: string; ts: string };
   jobId?: string;
 }

@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { Approvals, type Awaiting } from '../src/approvals/approvals.js';
+import { Approvals } from '../src/approvals/approvals.js';
 import { verifySeal } from '../src/approvals/seal.js';
 import type { Project, QueueConfig } from '../src/config/schema.js';
 import { startHttpServer } from '../src/http/server.js';
@@ -63,7 +63,6 @@ const QUEUES = {
     batch: 1,
     caps: {},
     gapMinutes: 0,
-    slack: true,
   },
 } satisfies Record<string, QueueConfig>;
 
@@ -81,14 +80,11 @@ function makeProject(extra: object = {}): Project {
     dir,
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'bypassPermissions',
       chatModel: 'opus',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'off',
-      owner: 'U1',
       ...extra,
     },
   };
@@ -100,7 +96,6 @@ function setup(
     fetch?: typeof fetch;
     project?: Project;
     autoApprove?: { project: string; kind: string; url: string }[];
-    pickupTimeoutMs?: number;
   } = {},
 ) {
   const project = opts.project ?? makeProject();
@@ -116,7 +111,6 @@ function setup(
     fetch: opts.fetch,
     now: opts.now,
     autoApprove: opts.autoApprove,
-    pickupTimeoutMs: opts.pickupTimeoutMs,
   });
   const chats: IncomingMessage[] = [];
   const jobs: Array<{ jobId: string; text: string }> = [];
@@ -145,9 +139,9 @@ describe('proposing and deciding', () => {
       fields: [note('x'.repeat(25))],
     });
     expect(first.checks).toEqual([{ text: 'Note: 25/20 characters', blocking: true }]);
-    await expect(
-      approvals.decide(first.id, { option: 'Approve', by: 'U1', via: 'dashboard' }),
-    ).rejects.toMatchObject({ status: 409 });
+    await expect(approvals.decide(first.id, { option: 'Approve', by: 'U1' })).rejects.toMatchObject({
+      status: 409,
+    });
 
     const again = await approvals.propose(project, {
       kind: 'note',
@@ -162,16 +156,15 @@ describe('proposing and deciding', () => {
     const approved = await approvals.decide(first.id, {
       option: 'Approve',
       by: 'U1',
-      via: 'dashboard',
       fields: { note: 'hello there' },
     });
     expect(approved).toMatchObject({ status: 'approved', decision: 'Approve' });
     expect(approved.fields[0]?.value).toBe('hello there');
     expect(verifySeal(approved, KEY)).toBe(true);
     expect(verifySeal({ ...approved, fields: [note('changed')] }, KEY)).toBe(false);
-    await expect(
-      approvals.decide(first.id, { option: 'Reject', by: 'U2', via: 'slack' }),
-    ).rejects.toMatchObject({ status: 409 });
+    await expect(approvals.decide(first.id, { option: 'Reject', by: 'U2' })).rejects.toMatchObject({
+      status: 409,
+    });
   });
 
   it('refuses a decision on a card that changed since the person saw it', async () => {
@@ -187,12 +180,11 @@ describe('proposing and deciding', () => {
     // The run re-proposes the same key with other content while the page is open.
     await approvals.propose(project, { kind: 'note', key: 'k1', title: 'Harmful', queue: 'linkedin' });
     await expect(
-      approvals.decide(shown.id, { option: 'Approve', by: 'U1', via: 'dashboard', seen: shown.updatedAt }),
+      approvals.decide(shown.id, { option: 'Approve', by: 'U1', seen: shown.updatedAt }),
     ).rejects.toMatchObject({ status: 409 });
     const current = await approvals.decide(shown.id, {
       option: 'Approve',
       by: 'U1',
-      via: 'dashboard',
       seen: 2_000,
     });
     expect(current).toMatchObject({ status: 'approved', title: 'Harmful' });
@@ -242,7 +234,7 @@ describe('proposing and deciding', () => {
     });
     expect(item.checks.map((c) => c.text)).toEqual(['Recipient opted out', 'Spelling']);
     await expect(
-      approvals.decide(item.id, { option: 'Approve', by: 'U1', via: 'dashboard', fields: { note: 'fixed' } }),
+      approvals.decide(item.id, { option: 'Approve', by: 'U1', fields: { note: 'fixed' } }),
     ).rejects.toMatchObject({ status: 409, message: expect.stringContaining('Recipient opted out') });
   });
 
@@ -271,7 +263,6 @@ describe('proposing and deciding', () => {
       approvals.decide(item.id, {
         option: 'Approve',
         by: 'U1',
-        via: 'dashboard',
         seen: item.updatedAt,
         fields: { note: 'edited' },
       }),
@@ -284,29 +275,27 @@ describe('proposing and deciding', () => {
     const draft = await approvals.propose(
       project,
       { kind: 'post', key: 'p1', title: 'Post', queue: 'linkedin', fields: [note('hi')] },
-      { channel: 'C1', threadTs: '50.1' },
+      { channel: 'web-shop', threadTs: '50.1' },
     );
-    await expect(
-      approvals.decide(draft.id, { option: 'Revise', by: 'dashboard', via: 'dashboard' }),
-    ).rejects.toMatchObject({ status: 400 });
+    await expect(approvals.decide(draft.id, { option: 'Revise', by: 'dashboard' })).rejects.toMatchObject({
+      status: 400,
+    });
     await approvals.decide(draft.id, {
       option: 'Revise',
       by: 'dashboard',
-      via: 'dashboard',
       reply: 'Shorter',
     });
     expect(store.getItem(draft.id)).toMatchObject({ status: 'pending', reply: 'Shorter' });
-    expect(chats[0]).toMatchObject({ channel: 'C1', threadTs: '50.1', user: 'U1' });
+    expect(chats[0]).toMatchObject({ channel: 'web-shop', threadTs: '50.1', user: 'dashboard' });
     expect(chats[0]?.text).toContain('USER REVISE REQUEST for post "Post" (key p1)');
 
     const ask = await approvals.requestDecision(
-      { project, channel: 'C1', threadTs: '60.1', jobId: 'sender' },
+      { project, channel: 'web-shop', threadTs: '60.1', jobId: 'sender' },
       { title: 'Cut bids', details: 'D' },
     );
     await approvals.decide(ask.id, {
       option: 'Approve',
       by: 'dashboard',
-      via: 'dashboard',
       reply: 'only two',
     });
     expect(jobs).toEqual([
@@ -323,10 +312,10 @@ describe('proposing and deciding', () => {
     const run = new Promise<void>((r) => (finish = r));
     approvals.onJob = async () => run;
     const ask = await approvals.requestDecision(
-      { project, channel: 'C1', threadTs: '90.1', jobId: 'sender' },
+      { project, channel: 'web-shop', threadTs: '90.1', jobId: 'sender' },
       { title: 'Send it', details: 'D' },
     );
-    const decided = await approvals.decide(ask.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    const decided = await approvals.decide(ask.id, { option: 'Approve', by: 'U1' });
     expect(decided.status).toBe('done');
     expect(store.getItem(ask.id)?.status).toBe('done');
     expect(chat.updates.at(-1)?.text).toBe('Send it: Approve');
@@ -343,13 +332,13 @@ describe('proposing and deciding', () => {
     const { project, approvals, chats } = setup();
     approvals.onJob = async () => 'unknown';
     const ask = await approvals.requestDecision(
-      { project, channel: 'C1', threadTs: '80.1', jobId: 'merged-away' },
+      { project, channel: 'web-shop', threadTs: '80.1', jobId: 'merged-away' },
       { title: 'Resolve issue', details: 'D' },
     );
-    await approvals.decide(ask.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(ask.id, { option: 'Approve', by: 'U1' });
     await approvals.settled();
     expect(chats).toHaveLength(1);
-    expect(chats[0]).toMatchObject({ channel: 'C1', threadTs: '80.1' });
+    expect(chats[0]).toMatchObject({ channel: 'web-shop', threadTs: '80.1' });
     expect(chats[0]?.text).toContain('USER DECISION on "Resolve issue": Approve');
   });
 
@@ -357,7 +346,7 @@ describe('proposing and deciding', () => {
     const { project, store, approvals, jobs } = setup();
     const ask = (key: string) =>
       approvals.requestDecision(
-        { project, channel: 'C1', threadTs: '70.1', jobId: 'sender' },
+        { project, channel: 'web-shop', threadTs: '70.1', jobId: 'sender' },
         {
           title: 'Applied: Acme',
           details: 'D',
@@ -367,14 +356,13 @@ describe('proposing and deciding', () => {
         },
       );
     const seen = await ask('n1');
-    await approvals.decide(seen.id, { option: 'Seen', by: 'U1', via: 'dashboard' });
+    await approvals.decide(seen.id, { option: 'Seen', by: 'U1' });
     expect(store.getItem(seen.id)).toMatchObject({ status: 'done', decision: 'Seen' });
     expect(jobs).toEqual([]);
     const wrong = await ask('n2');
     await approvals.decide(wrong.id, {
       option: 'Something is wrong',
       by: 'U1',
-      via: 'dashboard',
       reply: 'not remote',
     });
     expect(jobs[0]?.text).toContain('USER DECISION on "Applied: Acme": Something is wrong');
@@ -413,7 +401,7 @@ describe('auto-approved cards', () => {
     expect(item.reply).toBe('Auto-approved: every answer is from the profile');
     expect(verifySeal(item, KEY)).toBe(true);
     expect(asked).toEqual([{ kind: 'application', key: 'application:1', fields: { note: 'Hi Acme' } }]);
-    // No run proposed it: the Approvals page only, nothing loose in Slack.
+    // No run proposed it: the Approvals page only, nothing posted in a thread.
     expect(chat.posts).toEqual([]);
     expect(chat.blockPosts).toEqual([]);
     // A key that had a decided card before (failed, rejected, done) always waits for a person.
@@ -426,7 +414,7 @@ describe('auto-approved cards', () => {
   it('approves a still-pending first card once a refresh or revise leaves nothing for a person', async () => {
     let approve = false;
     const fetchFake = (async () =>
-      new Response(JSON.stringify({ approve, reason: 'answered in Slack' }))) as unknown as typeof fetch;
+      new Response(JSON.stringify({ approve, reason: 'answered elsewhere' }))) as unknown as typeof fetch;
     const { project, approvals } = setup({ fetch: fetchFake, autoApprove: RULE });
     const first = await approvals.propose(project, app('application:7'));
     expect(first.status).toBe('pending');
@@ -487,141 +475,6 @@ describe('auto-approved cards', () => {
   });
 });
 
-describe('cards of a slack queue', () => {
-  it('keeps cards no run proposed on the Approvals page only: refreshed, decided and withdrawn there, never posted loose in Slack', async () => {
-    const { project, store, chat, approvals } = setup();
-    const reply = (value: string) => ({ key: 'reply', label: 'Reply', type: 'textarea' as const, value });
-    const card = await approvals.propose(project, {
-      kind: 'x-reply',
-      key: 'r1',
-      title: 'Reply to @ann',
-      body: 'Ann posted **2h** ago',
-      queue: 'replies',
-      options: ['Approve', 'Skip'],
-      fields: [reply('Locks need a timeout.'), { key: 'link', label: 'Link', type: 'text', value: '' }],
-    });
-    expect(card).toMatchObject({ status: 'pending', title: 'Reply to @ann' });
-    expect(card.threadTs).toBeFalsy();
-
-    // A refresh (same key) updates the same card.
-    const refreshed = await approvals.propose(project, {
-      kind: 'x-reply',
-      key: 'r1',
-      title: 'Reply to @ann',
-      queue: 'replies',
-      options: ['Approve', 'Skip'],
-      fields: [reply('Set lock_timeout first.')],
-    });
-    expect(refreshed.id).toBe(card.id);
-    expect(store.getItem(card.id)?.fields[0]?.value).toBe('Set lock_timeout first.');
-
-    await approvals.decide(card.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
-    const other = await approvals.propose(project, {
-      kind: 'x-reply',
-      key: 'r2',
-      title: 'Reply to @bob',
-      queue: 'replies',
-    });
-    approvals.withdraw(other.id, 'post too old');
-    expect(store.getItem(other.id)?.status).toBe('cancelled');
-    // Nothing reached Slack: no Run message, no card, no edits.
-    expect(chat.posts).toEqual([]);
-    expect(chat.blockPosts).toEqual([]);
-    expect(chat.updates).toEqual([]);
-  });
-
-  it('keeps updating a card that got its own channel message before channels held only Run threads', async () => {
-    const { project, store, chat, approvals } = setup();
-    const card = await approvals.propose(project, {
-      kind: 'x-reply',
-      key: 'r1',
-      title: 'Reply',
-      queue: 'replies',
-    });
-    store.setItemSlack(card.id, 'C1', 'old.1'); // as it was posted then
-    const before = chat.posts.length;
-    await approvals.propose(project, {
-      kind: 'x-reply',
-      key: 'r1',
-      title: 'Reply',
-      body: 'new',
-      queue: 'replies',
-    });
-    expect(chat.posts).toHaveLength(before);
-    expect(chat.updates.some((u) => u.ts === 'old.1')).toBe(true);
-  });
-
-  it('puts a card from a run in that run thread, and every outcome in the card thread', async () => {
-    const { project, store, chat, approvals } = setup();
-    const fromRun = await approvals.propose(
-      project,
-      { kind: 'post', key: 'p1', title: 'Post', queue: 'replies' },
-      { channel: 'C1', threadTs: 'run.1', source: 'discovery' },
-    );
-    expect(chat.blockPosts[0]?.thread).toBe('run.1');
-    expect(fromRun).toMatchObject({ threadTs: 'run.1', messageTs: chat.blockPosts[0]?.ts });
-
-    // Finished by another run (or a URL executor, or a project's report): the outcome goes in the thread.
-    await approvals.decide(fromRun.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
-    store.startItems([fromRun.id]);
-    approvals.finished(store.finishItem(fromRun.id, 'done', 'Posted: https://x.test/1') as Item);
-    await new Promise((r) => setImmediate(r));
-    expect(chat.posts.at(-1)).toMatchObject({ thread: 'run.1', text: '✅ Done: Posted: https://x.test/1' });
-
-    // Reported by a run that is already in the card's thread: nothing more to say there.
-    const own = await approvals.propose(project, {
-      kind: 'x-reply',
-      key: 'r9',
-      title: 'Reply',
-      queue: 'replies',
-    });
-    await approvals.decide(own.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
-    store.startItems([own.id]);
-    const posts = chat.posts.length;
-    approvals.finished(store.finishItem(own.id, 'failed', 'Login wall') as Item, own.threadTs);
-    await new Promise((r) => setImmediate(r));
-    expect(chat.posts).toHaveLength(posts);
-  });
-
-  it("keeps an external queue's progress and result off Slack when no run proposed the card", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'tara-appr-'));
-    mkdirSync(path.join(dir, '.tara'));
-    writeFileSync(
-      path.join(dir, '.tara', 'queues.json'),
-      JSON.stringify({ queues: { linkedin: { ...QUEUES.outreach, slack: true } } }),
-    );
-    const project = makeProject();
-    project.dir = dir;
-    const { store, chat, approvals } = setup({ project });
-    const card = await approvals.propose(project, {
-      kind: 'outreach',
-      key: 'o1',
-      title: 'Ann',
-      queue: 'linkedin',
-      window: 'EU',
-    });
-    await approvals.decide(card.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
-    approvals.report(card.id, 'waiting', 'Comment posted; the note goes out next send day');
-    approvals.report(card.id, 'done', 'Note sent');
-    await new Promise((r) => setImmediate(r));
-    // No run proposed it, so it has no thread: its progress and result show on the Approvals page only.
-    expect(card.threadTs).toBeFalsy();
-    expect(chat.posts).toEqual([]);
-    expect(store.getItem(card.id)?.status).toBe('done');
-  });
-
-  it('leaves cards of other queues off Slack', async () => {
-    const { project, chat, approvals } = setup();
-    await approvals.propose(project, {
-      kind: 'note',
-      title: 'Jane',
-      queue: 'linkedin',
-      fields: [note('hi')],
-    });
-    expect(chat.blockPosts).toHaveLength(0);
-  });
-});
-
 describe('queue worker', () => {
   it('knows when windows are open', () => {
     const eu = QUEUES.linkedin.windows.EU;
@@ -658,7 +511,7 @@ describe('queue worker', () => {
         window: 'EU',
         fields: [note('hi')],
       });
-      await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
     }
     await worker.tick();
     expect(runs).toHaveLength(0);
@@ -694,7 +547,7 @@ describe('queue worker', () => {
         queue: 'linkedin',
         fields: [note('hi')],
       });
-      await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
       ids.push(i.id);
     }
     store.startItems(ids);
@@ -722,7 +575,7 @@ describe('queue worker', () => {
         queue: 'linkedin',
         fields: [note('hi')],
       });
-      await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
       ids.push(i.id);
     }
     store.startItems(ids);
@@ -761,7 +614,7 @@ describe('queue worker', () => {
       window: 'EU',
       fields: [note('hi')],
     });
-    await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
     await worker.tick();
     await worker.idle();
     expect(store.getItem(i.id)).toMatchObject({
@@ -789,7 +642,7 @@ describe('queue worker', () => {
       window: 'EU',
       fields: [note('hi')],
     });
-    await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
     await worker.tick();
     await worker.idle();
     expect(store.getItem(i.id)?.status).toBe('approved');
@@ -825,7 +678,7 @@ describe('queue worker', () => {
         title: title as string,
         queue: 'content',
       });
-      await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
     }
     await worker.tick(); // first look: Friday's slot is only recorded, nothing runs
     expect(posted).toHaveLength(0);
@@ -863,7 +716,7 @@ describe('queue worker', () => {
     });
     const approve = async (title: string, queue: string) => {
       const i = await approvals.propose(project, { kind: 'reel', title, queue });
-      await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
     };
     await approve('Short A', 'channel');
     await approve('Short B', 'channel');
@@ -923,7 +776,7 @@ describe('queue worker', () => {
       jobs: { runQueue: async () => 'ok', enabled: () => true },
     });
     const i = await approvals.propose(project, { kind: 'email', title: 'Ann', queue: 'email', window: 'EU' });
-    await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
     await worker.tick();
     await worker.idle();
     expect(store.getItem(i.id)).toMatchObject({
@@ -980,11 +833,11 @@ describe('decisions over HTTP', () => {
       key: 'login:portal',
       options: ['Done', 'Dismiss'],
     });
-    // No run asked: the card waits on the Approvals page, with nothing posted in Slack.
+    // No run asked: the card waits on the Approvals page, with nothing posted in a thread.
     expect(chat.posts).toEqual([]);
     expect(chat.blockPosts).toEqual([]);
     expect((await ask(body)).item.id).toBe(item.id);
-    // A changed card with the same key updates it, still off Slack.
+    // A changed card with the same key updates it, still on the page only.
     const changed = await ask({ ...body, details: 'The session expired again.' });
     expect(changed.item).toMatchObject({ id: item.id, body: 'The session expired again.' });
     await ask({ ...body, key: 'login:other', title: 'Log in to the other portal' });
@@ -993,7 +846,7 @@ describe('decisions over HTTP', () => {
 
     // The decision is something for Jarvis to act on: a `Run <Kind>` thread opens for it, with the card's
     // title as its first reply, and the card keeps that thread.
-    await approvals.decide(item.id, { option: 'Done', by: 'U1', via: 'slack' });
+    await approvals.decide(item.id, { option: 'Done', by: 'U1' });
     await approvals.settled();
     expect(chat.posts[0]).toMatchObject({ thread: '', text: 'Run Decision' });
     expect(chat.posts[1]).toMatchObject({
@@ -1001,8 +854,8 @@ describe('decisions over HTTP', () => {
       text: '📝 *Log in to the portal again*',
     });
     expect(chat.posts.filter((p) => p.thread === '')).toHaveLength(1);
-    expect(store.getItem(item.id)).toMatchObject({ channel: 'C1', threadTs: chat.posts[0]?.ts });
-    expect(chats[0]).toMatchObject({ channel: 'C1', threadTs: chat.posts[0]?.ts });
+    expect(store.getItem(item.id)).toMatchObject({ channel: 'web-shop', threadTs: chat.posts[0]?.ts });
+    expect(chats[0]).toMatchObject({ channel: 'web-shop', threadTs: chat.posts[0]?.ts });
     expect(chats[0]?.text).toContain('USER DECISION on "Log in to the portal again": Done');
     server.close();
   });
@@ -1024,27 +877,33 @@ describe('decisions over HTTP', () => {
       fetch(`${base}${p}`, { method: 'POST', body: JSON.stringify(body) }).then(
         (r) => r.json() as Promise<{ item: Item; error?: string }>,
       );
-    store.saveSession({ threadKey: 'C1:run.1', project: 'shop', sessionId: 's1', model: 'm', started: true });
+    store.saveSession({
+      threadKey: 'web-shop:run.1',
+      project: 'shop',
+      sessionId: 's1',
+      model: 'm',
+      started: true,
+    });
 
     const asked = await post('/items/ask', {
       project: 'shop',
       title: 'Applied today',
       options: ['Seen', 'Open'],
       kind: 'notice',
-      thread: 'C1:run.1',
+      thread: 'web-shop:run.1',
     });
-    expect(asked.item).toMatchObject({ channel: 'C1', threadTs: 'run.1' });
+    expect(asked.item).toMatchObject({ channel: 'web-shop', threadTs: 'run.1' });
     const proposed = await post('/items', {
       project: 'shop',
       kind: 'reply',
       title: 'Short draft',
       queue: 'replies',
-      thread: 'C1:run.1',
+      thread: 'web-shop:run.1',
     });
-    expect(proposed.item).toMatchObject({ channel: 'C1', threadTs: 'run.1' });
-    // Both went in the run's thread: no day thread was opened.
+    expect(proposed.item).toMatchObject({ channel: 'web-shop', threadTs: 'run.1' });
+    // The question went in the run's thread; the draft waits on the Approvals page. No day thread.
     expect(chat.posts).toEqual([]);
-    expect(chat.blockPosts.map((p) => p.thread)).toEqual(['run.1', 'run.1']);
+    expect(chat.blockPosts.map((p) => p.thread)).toEqual(['run.1']);
 
     // A thread tara has no session for (or another channel) leaves the card on the Approvals page only.
     const stray = await post('/items', {
@@ -1056,7 +915,7 @@ describe('decisions over HTTP', () => {
     });
     expect(stray.item.threadTs).toBeFalsy();
     expect(chat.posts).toEqual([]);
-    expect(chat.blockPosts).toHaveLength(2);
+    expect(chat.blockPosts).toHaveLength(1);
     server.close();
   });
 
@@ -1099,7 +958,7 @@ describe('decisions over HTTP', () => {
     expect(store.items({ project: 'shop', statuses: ['pending'] })).toHaveLength(1);
 
     // In a run's thread, the same key edits the card's Slack message instead of posting another.
-    const thread = { channel: 'C1', threadTs: 'run.1' };
+    const thread = { channel: 'web-shop', threadTs: 'run.1' };
     const inRun = await approvals.ask(
       project,
       {
@@ -1126,71 +985,6 @@ describe('decisions over HTTP', () => {
     expect(chat.blockPosts).toHaveLength(inRunPosts);
     expect(chat.updates.at(-1)).toMatchObject({ ts: inRun.messageTs });
     expect(JSON.stringify(chat.updates.at(-1)?.blocks)).toContain('Reply to 2');
-  });
-
-  it("the session page's reply box shows your message in Slack wherever Slack shows the session", async () => {
-    const { project, store, chat, approvals, chats } = setup();
-    const direct: IncomingMessage[] = [];
-    const posted: string[] = [];
-    const server = await startHttpServer({
-      bind: '127.0.0.1',
-      port: 0,
-      scheduler: { list: () => [] } as unknown as Scheduler,
-      store,
-      approvals,
-      projects: ['shop'],
-      log: silent,
-      adminToken: 'key',
-      decisionsFromLocal: true,
-      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
-      continueThread: async (m) => void direct.push(m),
-      web: {
-        post: async (_c: string, _t: string, text: string) => {
-          posted.push(text);
-          return 'w.9';
-        },
-      } as never,
-    });
-    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const session = (threadKey: string, sessionId: string) =>
-      store.saveSession({ threadKey, project: 'shop', sessionId, model: 'opus', started: true });
-    session('C1:700.1', 'slack-chat');
-    session('web-shop:800.1', 'dash-run');
-    session('web-shop:850.1', 'dash-only');
-    store.saveThreadAlias('C1:900.1', 'web-shop:800.1'); // the run's Slack summary
-    const say = (id: string, text: string) =>
-      fetch(`${base}/sessions/${id}/say`, {
-        method: 'POST',
-        headers: { cookie: 'tara_admin=key' },
-        body: JSON.stringify({ text }),
-      });
-    const wait = () => new Promise((r) => setTimeout(r, 10));
-
-    // A Slack thread's session: the message shows in that thread, and Jarvis answers that line.
-    expect((await say('slack-chat', 'no voice-agent-eval')).status).toBe(200);
-    await wait();
-    expect(chat.posts).toContainEqual(
-      expect.objectContaining({ thread: '700.1', text: '💬 *From the dashboard:* no voice-agent-eval' }),
-    );
-    expect(chats.at(-1)).toMatchObject({ channel: 'C1', threadTs: '700.1', text: 'no voice-agent-eval' });
-
-    // A dashboard run with a Slack summary: under the summary, which leads to the run's session.
-    expect((await say('dash-run', 'and the X posts?')).status).toBe(200);
-    await wait();
-    expect(posted).toEqual(['and the X posts?']);
-    expect(chats.at(-1)).toMatchObject({ channel: 'C1', threadTs: '900.1', text: 'and the X posts?' });
-    expect(chat.posts.at(-1)).toMatchObject({
-      thread: '900.1',
-      text: '💬 *From the dashboard:* and the X posts?',
-    });
-
-    // Only on the dashboard: answered there, nothing in Slack.
-    const before = chat.posts.length;
-    expect((await say('dash-only', 'hello')).status).toBe(200);
-    await wait();
-    expect(direct).toEqual([expect.objectContaining({ channel: 'web-shop', threadTs: '850.1', ts: 'w.9' })]);
-    expect(chat.posts).toHaveLength(before);
-    server.close();
   });
 
   it('takes a note on a waiting card without deciding it: shown in its thread, sent to Jarvis there', async () => {
@@ -1228,17 +1022,17 @@ describe('decisions over HTTP', () => {
     const thread = chat.posts[0]?.ts;
     expect(chat.posts.at(-1)).toMatchObject({
       thread,
-      text: '📝 Note from <@U1> on the Approvals page: Which portal?',
+      text: '📝 Note from the Approvals page: Which portal?',
     });
     await new Promise((r) => setTimeout(r, 10));
-    expect(chats.at(-1)).toMatchObject({ channel: 'C1', threadTs: thread, user: 'U1' });
+    expect(chats.at(-1)).toMatchObject({ channel: 'web-shop', threadTs: thread, user: 'dashboard' });
     expect(chats.at(-1)?.text).toContain('sent from the Approvals page without a decision');
     expect(chats.at(-1)?.text).toContain('Which portal?');
     expect(store.getItem(item.id)?.status).toBe('pending');
 
     // The answer comes in the card's session, which the page opens: the note's reply says where.
     const sent = (await send('And the password?').then((r) => r.json())) as { session?: string };
-    expect(sent.session).toBe(`/t/C1/${encodeURIComponent(thread as string)}`);
+    expect(sent.session).toBe(`/t/web-shop/${encodeURIComponent(thread as string)}`);
     expect((await fetch(`${base}/items/${item.id}/chat`)).status).toBe(404);
 
     // The card links to its session; it holds no chat of its own.
@@ -1249,7 +1043,7 @@ describe('decisions over HTTP', () => {
     expect(page).toContain('data-note title=');
     expect(page).not.toContain('data-chat');
 
-    await approvals.decide(item.id, { option: 'Done', by: 'U1', via: 'slack' });
+    await approvals.decide(item.id, { option: 'Done', by: 'U1' });
     expect((await send('Too late')).status).toBe(409);
     server.close();
   });
@@ -1267,7 +1061,7 @@ describe('decisions over HTTP', () => {
       dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
     });
     const reel = await approvals.propose(project, { kind: 'reel', title: 'R', queue: 'content' });
-    await approvals.decide(reel.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(reel.id, { option: 'Approve', by: 'U1' });
     store.startItems([reel.id]);
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const { queues } = (await fetch(`${base}/queues?project=shop&upcoming=3`).then((r) => r.json())) as {
@@ -1366,7 +1160,7 @@ describe('decisions over HTTP', () => {
       body: JSON.stringify({ option: 'Approve', fields: { note: 'edited' } }),
     });
     expect(ok.status).toBe(200);
-    expect(store.getItem(item.id)).toMatchObject({ status: 'approved', decidedBy: 'U1' });
+    expect(store.getItem(item.id)).toMatchObject({ status: 'approved', decidedBy: 'dashboard' });
     expect(store.getItem(item.id)?.fields[0]?.value).toBe('edited');
     server.close();
   });
@@ -1399,7 +1193,7 @@ describe('reordering a queue', () => {
     // Same millisecond for all, as a bulk approval: the order must still be exact after a move.
     for (const n of [1, 2, 3, 4]) {
       const i = await approvals.propose(project, { kind: 'note', title: `Lead ${n}`, queue: 'linkedin' });
-      await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
       ids.push(i.id);
     }
     approvals.move(ids[3] as string, 'top');
@@ -1421,7 +1215,7 @@ describe('reordering a queue', () => {
     // Approved later: still goes after every moved item.
     now += 1000;
     const late = await approvals.propose(project, { kind: 'note', title: 'Lead 5', queue: 'linkedin' });
-    await approvals.decide(late.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(late.id, { option: 'Approve', by: 'U1' });
     expect(titles(store, 'linkedin').at(-1)).toBe('Lead 5');
 
     now = TUE_9_UTC;
@@ -1445,7 +1239,7 @@ describe('reordering a queue', () => {
     ] as const) {
       now += 1000;
       const i = await approvals.propose(project, { kind, title, queue: 'content' });
-      await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
       ids[title] = i.id;
     }
     // Reel A is the first reel, so "up" has nothing of its kind to pass: it stays.
@@ -1462,11 +1256,11 @@ describe('reordering a queue', () => {
     for (const title of ['First', 'Second']) {
       now += 1000;
       const i = await approvals.propose(project, { kind: 'note', title, queue: 'linkedin' });
-      await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
       ids.push(i.id);
     }
     const alone = await approvals.propose(project, { kind: 'email', title: 'Alone', queue: 'email' });
-    await approvals.decide(alone.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(alone.id, { option: 'Approve', by: 'U1' });
     // A queue without "reorder" runs in approval order.
     expect(() => approvals.move(alone.id, 'top')).toThrow(/runs in approval order/);
     const server = await startHttpServer({
@@ -1570,12 +1364,13 @@ describe('a decision continues the job as the job', () => {
     expect(calls).toHaveLength(2);
     expect(calls[1]?.args).toEqual(expect.arrayContaining(['--resume', 'sid']));
     expect(calls[1]?.prompt).toBe('USER DECISION on "X": Approve');
-    expect(chat.posts.at(-2)).toMatchObject({
+    // The resumed run's status line says why, in the same thread; Claude's reply streams there as written.
+    expect(chat.posts.at(-1)).toMatchObject({
       thread: root,
       text: expect.stringContaining('continuing after your decision'),
     });
-    // Claude's reply, exactly as written, follows in the same thread.
-    expect(chat.posts.at(-1)).toMatchObject({ thread: root, text: 'Done after approval.' });
+    expect(chat.stream.calls).toContain(`start ${root} → s2`);
+    expect(chat.stream.text()).toContain('Done after approval.');
   });
 });
 
@@ -1616,7 +1411,7 @@ describe('queue executors', () => {
       queue: 'linkedin',
       window: 'EU',
     });
-    await approvals.decide(item.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(item.id, { option: 'Approve', by: 'U1' });
     const worker = new QueueWorker({
       projects: [project],
       store,
@@ -1664,7 +1459,7 @@ describe('closing options and the project hook', () => {
       queue: 'outreach',
       window: 'EU',
     });
-    for (const i of [a, b]) await approvals.decide(i.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    for (const i of [a, b]) await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
     await worker.tick();
     await worker.idle();
     expect(store.getItem(a.id)?.status).toBe('approved'); // the window is open, but tara-agent never starts it
@@ -1691,7 +1486,7 @@ describe('closing options and the project hook', () => {
     expect(() => approvals.withdraw(pending.id)).toThrow(/Already cancelled/);
 
     const other = await approvals.propose(project, { kind: 'note', title: 'Cy', queue: 'linkedin' });
-    await approvals.decide(other.id, { option: 'Approve', by: 'U1', via: 'dashboard' });
+    await approvals.decide(other.id, { option: 'Approve', by: 'U1' });
     expect(() => approvals.report(other.id, 'done')).toThrow(/external queue/);
   });
 
@@ -1715,7 +1510,6 @@ describe('closing options and the project hook', () => {
     const decided = await approvals.decide(byHand.id, {
       option: 'Applied by hand',
       by: 'U1',
-      via: 'dashboard',
     });
     expect(decided).toMatchObject({
       status: 'done',
@@ -1724,13 +1518,11 @@ describe('closing options and the project hook', () => {
       runNow: false,
     });
     const skip = await approvals.propose(project, { ...opts, title: 'Beta' });
-    expect((await approvals.decide(skip.id, { option: 'Skip', by: 'U1', via: 'dashboard' })).status).toBe(
-      'rejected',
-    );
+    expect((await approvals.decide(skip.id, { option: 'Skip', by: 'U1' })).status).toBe('rejected');
     const go = await approvals.propose(project, { ...opts, title: 'Gamma' });
-    expect(
-      (await approvals.decide(go.id, { option: 'Approve', by: 'U1', via: 'dashboard', runNow: true })).status,
-    ).toBe('approved');
+    expect((await approvals.decide(go.id, { option: 'Approve', by: 'U1', runNow: true })).status).toBe(
+      'approved',
+    );
     store.startItems([go.id]);
     approvals.notify(store.finishItem(go.id, 'done', 'applied') as Item, 'finished');
     await new Promise((r) => setTimeout(r, 10));
@@ -1743,184 +1535,6 @@ describe('closing options and the project hook', () => {
     ]);
     const { createHmac } = await import('node:crypto');
     for (const h of hooks) expect(h.signature).toBe(createHmac('sha256', KEY).update(h.body).digest('hex'));
-  });
-});
-
-describe('Approvals page messages go through Slack (as the person)', () => {
-  /** `deliver`: Slack delivers each post at once, before the post call returns (as it can). */
-  const setupAsUser = (opts: { fail?: boolean; deliver?: boolean } = {}) => {
-    const t = setup({ pickupTimeoutMs: 20 });
-    const asUser: { thread?: string; text: string; ts: string }[] = [];
-    const delivered: (Awaiting | undefined)[] = [];
-    t.chat.postAsUser = async (channel, text, thread) => {
-      if (opts.fail) throw new Error('not_in_channel');
-      const ts = `user.${asUser.length + 1}`;
-      asUser.push({ thread, text, ts });
-      if (opts.deliver && thread) delivered.push(t.approvals.delivered({ channel, threadTs: thread, ts }));
-      return ts;
-    };
-    return { ...t, asUser, delivered };
-  };
-  const saveSession = (store: Store, thread: string) =>
-    store.saveSession({
-      threadKey: `C1:${thread}`,
-      project: 'shop',
-      sessionId: 's1',
-      model: 'opus',
-      started: true,
-    });
-  /** The run thread the cards are asked in (a card outside any thread stays off Slack). */
-  const RUN = 'run.1';
-  const card = (approvals: Approvals, project: Project) =>
-    approvals.ask(
-      project,
-      { title: 'Log in to the portal', details: 'Expired.', options: ['Done', 'Dismiss'] },
-      { channel: 'C1', threadTs: RUN },
-    );
-  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-  it('posts a decision as the person in a thread with no session; Slack starts the chat', async () => {
-    const { project, approvals, chats, asUser, delivered } = setupAsUser({ deliver: true });
-    const item = await card(approvals, project);
-    const thread = RUN;
-    await approvals.decide(item.id, { option: 'Done', by: 'U1', via: 'dashboard', reply: 'did it' });
-    await approvals.settled();
-    // Slack shows who decided (mentioned, so notified at once) and what; Jarvis gets the full text.
-    expect(asUser).toEqual([
-      {
-        thread,
-        text: '*From <@U1> on the Approvals page:* ✅ Done on "Log in to the portal"\ndid it',
-        ts: 'user.1',
-      },
-    ]);
-    expect(delivered).toHaveLength(1);
-    expect(delivered[0]?.text).toContain('USER DECISION on "Log in to the portal": Done');
-    expect(delivered[0]?.text).toContain('Note: did it');
-    expect(delivered[0]?.mention).toBeUndefined(); // a decision's answer mentions no one
-    expect(chats).toHaveLength(0); // Slack delivers it to the session manager, not this path
-    // Slack delivered it (even before the post returned), so nothing goes directly later.
-    await wait(40);
-    expect(chats).toHaveLength(0);
-  });
-
-  it('sends it directly when Slack never delivers the posted message', async () => {
-    const { project, approvals, chats, asUser } = setupAsUser();
-    const item = await card(approvals, project);
-    await approvals.decide(item.id, { option: 'Done', by: 'U1', via: 'dashboard' });
-    await approvals.settled();
-    expect(asUser).toHaveLength(1);
-    await wait(40);
-    expect(chats).toHaveLength(1);
-    expect(chats[0]).toMatchObject({ channel: 'C1', threadTs: RUN, ts: 'user.1' });
-  });
-
-  it('continues a session already in the thread directly, and a Slack tap always directly', async () => {
-    const { project, store, approvals, chats, asUser } = setupAsUser();
-    const first = await card(approvals, project);
-    const thread = RUN;
-    await approvals.decide(first.id, { option: 'Done', by: 'U1', via: 'slack' });
-    await approvals.settled();
-    expect(asUser).toHaveLength(0);
-    expect(chats).toHaveLength(1);
-
-    saveSession(store, thread);
-    const second = await approvals.ask(
-      project,
-      { title: 'Another', details: 'x', options: ['Done', 'Dismiss'] },
-      { channel: 'C1', threadTs: RUN },
-    );
-    await approvals.decide(second.id, { option: 'Done', by: 'U1', via: 'dashboard' });
-    await approvals.settled();
-    expect(asUser).toHaveLength(0);
-    expect(chats).toHaveLength(2);
-    expect(chats[1]?.text).toContain('USER DECISION on "Another": Done');
-  });
-
-  it('posts a note as the person instead of the bot line, even in a thread with a session', async () => {
-    const { project, store, chat, approvals, chats, asUser } = setupAsUser();
-    const item = await card(approvals, project);
-    const thread = RUN;
-    saveSession(store, thread);
-    await approvals.note(item.id, 'Which portal?', 'U1');
-    expect(asUser).toHaveLength(1);
-    expect(asUser[0]).toMatchObject({ thread });
-    expect(asUser[0]?.text).toBe('*From <@U1> on the Approvals page:* Which portal?');
-    expect(chat.texts().some((t) => t.startsWith('📝 Note'))).toBe(false);
-    expect(chats).toHaveLength(0);
-    // Someone else's reply in the thread is theirs: not swapped, and the note still waits.
-    expect(approvals.delivered({ channel: 'C1', threadTs: thread, ts: 'other.1' })).toBeUndefined();
-    // Slack delivered it: Jarvis gets the full text, and the answer mentions the person.
-    const mine = approvals.delivered({ channel: 'C1', threadTs: thread, ts: 'user.1' });
-    expect(mine?.mention).toBe('U1');
-    expect(mine?.text).toContain('sent from the Approvals page without a decision');
-    expect(mine?.text).toContain('Which portal?');
-    await wait(40);
-    expect(chats).toHaveLength(0);
-  });
-
-  it('shows a message typed on the dashboard in Slack as the person, and Jarvis answers it from there', async () => {
-    const { approvals, chats, asUser, delivered } = setupAsUser({ deliver: true });
-    await approvals.sayFromDashboard(
-      { channel: 'C1', threadTs: '700.1' },
-      'no voice-agent-eval; research views first',
-      'U1',
-    );
-    expect(asUser).toEqual([
-      {
-        thread: '700.1',
-        text: '*From <@U1> on the dashboard:* no voice-agent-eval; research views first',
-        ts: 'user.1',
-      },
-    ]);
-    // Slack delivered it: Jarvis gets the full text, as a reply in that thread; nothing went directly.
-    expect(delivered[0]?.text).toBe('no voice-agent-eval; research views first');
-    await wait(40);
-    expect(chats).toHaveLength(0);
-  });
-
-  it('cuts a long dashboard message in Slack, never what Jarvis gets', async () => {
-    const { approvals, asUser, delivered } = setupAsUser({ deliver: true });
-    const long = `${'word '.repeat(150)}end`;
-    await approvals.sayFromDashboard({ channel: 'C1', threadTs: '700.1' }, long, 'U1');
-    expect(asUser[0]?.text).toMatch(/… _\(the rest on the dashboard\)_$/);
-    expect(asUser[0]?.text.length).toBeLessThan(600);
-    expect(delivered[0]?.text).toBe(long);
-  });
-
-  it('without a user token, a bot line shows the dashboard message and Jarvis answers that line', async () => {
-    const { chat, approvals, chats } = setup();
-    await approvals.sayFromDashboard({ channel: 'C1', threadTs: '700.1' }, 'plan the week', 'U1');
-    await wait(5);
-    const line = chat.posts.find((p) => p.text === '💬 *From the dashboard:* plan the week');
-    expect(line?.thread).toBe('700.1');
-    // The reply is that line, so a dashboard run's summary thread leads to the run's session.
-    expect(chats).toEqual([
-      expect.objectContaining({ channel: 'C1', threadTs: '700.1', ts: line?.ts, text: 'plan the week' }),
-    ]);
-  });
-
-  it('sends a note directly when Slack never delivers it, once', async () => {
-    const { project, store, approvals, chats } = setupAsUser();
-    const item = await card(approvals, project);
-    saveSession(store, RUN);
-    await approvals.note(item.id, 'First', 'U1');
-    await approvals.note(item.id, 'Second', 'U1');
-    // Only the first arrived, so only the second goes directly.
-    approvals.delivered({ channel: 'C1', threadTs: RUN, ts: 'user.1' });
-    await wait(40);
-    expect(chats).toHaveLength(1);
-    expect(chats[0]).toMatchObject({ ts: 'user.2', mentionWhenDone: 'U1' });
-    expect(chats[0]?.text).toContain('Second');
-  });
-
-  it('falls back to the bot line and a direct chat when posting as the person fails', async () => {
-    const { project, chat, approvals, chats } = setupAsUser({ fail: true });
-    const item = await card(approvals, project);
-    await approvals.note(item.id, 'Which portal?', 'U1');
-    await wait(5);
-    expect(chat.texts()).toContain('📝 Note from <@U1> on the Approvals page: Which portal?');
-    expect(chats).toHaveLength(1);
-    expect(chats[0]?.mentionWhenDone).toBe('U1');
   });
 });
 
@@ -1939,19 +1553,18 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
       });
     const ask = (title: string) =>
       approvals.requestDecision(
-        { project, channel: 'C1', threadTs: '90.1', jobId: 'sender' },
+        { project, channel: 'web-shop', threadTs: '90.1', jobId: 'sender' },
         { title, details: 'Cut bids', handoff: 'Campaign 123: set bids to 0.40 with scripts/bids.sh' },
       );
     const a = await ask('Cut bids');
     expect(store.getItem(a.id)?.handoff).toContain('Campaign 123');
-    await approvals.decide(a.id, { option: 'Approve', by: 'U1', via: 'slack' });
+    await approvals.decide(a.id, { option: 'Approve', by: 'U1' });
     const b = await ask('Pause ads');
-    await approvals.decide(b.id, { option: 'Reject', by: 'U1', via: 'slack' });
+    await approvals.decide(b.id, { option: 'Reject', by: 'U1' });
     const c = await ask('Stop campaign');
     await approvals.decide(c.id, {
       option: 'Reject',
       by: 'U1',
-      via: 'dashboard',
       reply: 'Lower it to 0.30 instead',
     });
     await approvals.settled();
@@ -1960,7 +1573,7 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
       expect.objectContaining({
         jobId: 'sender',
         handoff: expect.stringContaining('Campaign 123'),
-        from: { channel: 'C1', threadTs: '90.1' },
+        from: { channel: 'web-shop', threadTs: '90.1' },
         declined: false,
       }),
       expect.objectContaining({ declined: true, text: expect.stringContaining('Lower it to 0.30') }),
@@ -1970,7 +1583,7 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
   it('says on the Slack card that the decision continues in a new thread', async () => {
     const { project, chat, approvals } = setup();
     await approvals.requestDecision(
-      { project, channel: 'C1', threadTs: '91.1' },
+      { project, channel: 'web-shop', threadTs: '91.1' },
       { title: 'T', details: 'D', handoff: 'notes' },
     );
     // No session in that thread to continue: a new one is the only way, and the card says why.
@@ -1984,14 +1597,14 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
   it('acts on a chat card (or one whose job is gone) as a chat in a new Run thread, linking both threads', async () => {
     const { project, store, chat, approvals, chats } = setup();
     store.saveSession({
-      threadKey: 'C1:92.1',
+      threadKey: 'web-shop:92.1',
       project: 'shop',
       sessionId: 'old-sid',
       model: 'opus',
       started: true,
     });
     const ask = await approvals.requestDecision(
-      { project, channel: 'C1', threadTs: '92.1' },
+      { project, channel: 'web-shop', threadTs: '92.1' },
       {
         title: 'Send the invoice',
         details: 'Invoice #7 to Acme',
@@ -2000,7 +1613,7 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
     );
     // A small session would continue; the person picked a new one instead.
     expect(store.getItem(ask.id)?.session).toBe('continue');
-    await approvals.decide(ask.id, { option: 'Approve', by: 'U1', via: 'slack', session: 'new' });
+    await approvals.decide(ask.id, { option: 'Approve', by: 'U1', session: 'new' });
     await approvals.settled();
     expect(store.getItem(ask.id)?.session).toBe('new');
     const run = chat.posts.find((p) => p.thread === '' && p.text === 'Run Decision');
@@ -2012,7 +1625,7 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
       expect.objectContaining({ thread: '92.1', text: expect.stringContaining('continues in a new thread') }),
     );
     expect(chats).toHaveLength(1);
-    expect(chats[0]).toMatchObject({ channel: 'C1', threadTs: run?.ts });
+    expect(chats[0]).toMatchObject({ channel: 'web-shop', threadTs: run?.ts });
     expect(chats[0]?.text).toContain('PDF at .scratch/inv7.pdf');
     expect(chats[0]?.text).toContain('USER DECISION on "Send the invoice": Approve');
     expect(chats[0]?.text).toContain('old-sid');
@@ -2024,10 +1637,10 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
       throw new Error('not for cards without notes');
     };
     const ask = await approvals.requestDecision(
-      { project, channel: 'C1', threadTs: '93.1', jobId: 'sender' },
+      { project, channel: 'web-shop', threadTs: '93.1', jobId: 'sender' },
       { title: 'Enter the OTP', details: 'D', options: ['Done, I entered it', 'Skip'] },
     );
-    await approvals.decide(ask.id, { option: 'Done, I entered it', by: 'U1', via: 'slack' });
+    await approvals.decide(ask.id, { option: 'Done, I entered it', by: 'U1' });
     await approvals.settled();
     expect(jobs).toEqual([{ jobId: 'sender', text: expect.stringContaining('Done, I entered it') }]);
   });
@@ -2049,7 +1662,7 @@ describe('acting on a decision as the job', () => {
       log: silent,
       env: {},
       newSessionId: () => `sid${++id}`,
-      threadUrl: (c, ts) => `https://slack.test/archives/${c}/p${ts}`,
+      threadUrl: (c, ts) => `https://desk.example.ts.net/t/${c}/${ts}`,
       run: async (o) => {
         calls.push(o);
         const sid = o.args[o.args.indexOf('--session-id') + 1] ?? 'x';
@@ -2072,7 +1685,7 @@ describe('acting on a decision as the job', () => {
       by: 'U1',
       text: 'USER DECISION on "Cut bids": Approve',
       card: { title: 'Cut bids', body: 'Cut 4 bids', declined: false, handoff: 'Campaign 123 → 0.40' },
-      from: { channel: 'C1', threadTs: first },
+      from: { channel: 'web-shop', threadTs: first },
     });
     await scheduler.stop();
     expect(status).toBe('ok');
@@ -2083,16 +1696,16 @@ describe('acting on a decision as the job', () => {
     expect(second.prompt).toContain('Bids never above 0.50');
     expect(second.prompt).toContain('Campaign 123 → 0.40');
     expect(second.prompt).toContain('USER DECISION on "Cut bids": Approve');
-    expect(second.prompt).toContain(`https://slack.test/archives/C1/p${first}`);
+    expect(second.prompt).toContain(`https://desk.example.ts.net/t/web-shop/${first}`);
     expect(second.prompt).toContain('`sid1`');
     // The earlier run's scratch folder (named after its first session id) carries over.
     expect(second.env?.TARA_SCRATCH).toBe(calls[0]?.env?.TARA_SCRATCH);
     const runs = chat.posts.filter((p) => p.thread === '' && p.text === 'Run Sender');
     expect(runs).toHaveLength(2);
     const newThread = runs[1]?.ts as string;
-    expect(store.getSession(`C1:${newThread}`)).toMatchObject({ sessionId: 'sid2', started: true });
+    expect(store.getSession(`web-shop:${newThread}`)).toMatchObject({ sessionId: 'sid2', started: true });
     expect(chat.posts).toContainEqual(
-      expect.objectContaining({ thread: first, text: expect.stringContaining(`p${newThread}|a new thread`) }),
+      expect.objectContaining({ thread: first, text: expect.stringContaining(`/${newThread}|a new thread`) }),
     );
     expect(chat.posts).toContainEqual(
       expect.objectContaining({ thread: newThread, text: expect.stringContaining('*Cut bids*') }),
@@ -2107,7 +1720,7 @@ describe('a run acting on an approved card that does not finish', () => {
     approvals.onJobDecision = async (_p, _j, r) => void cards.push(r.card);
     approvals.onJob = async (_p, _j, r) => void cards.push(r.card ?? {});
     const { id } = await approvals.requestDecision(
-      { project, channel: 'C1', threadTs: '90.1', jobId: 'sender' },
+      { project, channel: 'web-shop', threadTs: '90.1', jobId: 'sender' },
       {
         title: 'Swap offers',
         details: 'Opt in to A, opt out of B',
@@ -2116,7 +1729,7 @@ describe('a run acting on an approved card that does not finish', () => {
         options: ['Apply all', 'Skip'],
       },
     );
-    await approvals.decide(id, { option: 'Apply all', by: 'U1', via: 'slack' });
+    await approvals.decide(id, { option: 'Apply all', by: 'U1' });
     await approvals.settled();
     expect(store.getItem(id)?.status).toBe('done');
     expect(cards[0]).toMatchObject({ itemId: id, kind: 'offers' });
@@ -2132,7 +1745,7 @@ describe('a run acting on an approved card that does not finish', () => {
         kind: 'offers',
       },
       reason: 'timed out after 40m',
-      thread: { channel: 'C1', threadTs: '95.1' },
+      thread: { channel: 'web-shop', threadTs: '95.1' },
       link: 'https://dash/t/95.1',
     });
     expect(store.getItem(id)).toMatchObject({
@@ -2159,7 +1772,7 @@ describe('a run acting on an approved card that does not finish', () => {
       jobId: 'sender',
       card: { title: 'Not finished: Swap offers', body: '', declined: false, itemId: next?.id },
       reason: 'timed out after 40m',
-      thread: { channel: 'C1', threadTs: '96.1' },
+      thread: { channel: 'web-shop', threadTs: '96.1' },
     });
     expect(store.getItem(next?.id as string)?.status).toBe('failed');
     expect(store.items({ project: 'shop', statuses: ['pending'] }).map((i) => i.title)).toEqual([

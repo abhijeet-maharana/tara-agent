@@ -25,8 +25,8 @@
     <circle cx="294" cy="100" r="13" fill="rgba(245,158,11,.12)"/><text x="294" y="105" text-anchor="middle" font-size="13" font-weight="700" fill="#f59e0b">2</text>
     <text x="316" y="105" font-size="15" font-weight="700" fill="#f8fafc">Card waits</text>
     <text x="286" y="136" font-size="13" fill="#94a3b8">On the Approvals page</text>
-    <text x="286" y="156" font-size="13" fill="#94a3b8">and in Slack, with the</text>
-    <text x="286" y="176" font-size="13" fill="#94a3b8">exact text.</text>
+    <text x="286" y="156" font-size="13" fill="#94a3b8">and in its run's thread,</text>
+    <text x="286" y="176" font-size="13" fill="#94a3b8">with the exact text.</text>
 
     <rect x="496" y="72" width="196" height="132" rx="12" fill="#111827" stroke="#10b981"/>
     <circle cx="522" cy="100" r="13" fill="rgba(16,185,129,.15)"/><text x="522" y="105" text-anchor="middle" font-size="13" font-weight="700" fill="#10b981">3</text>

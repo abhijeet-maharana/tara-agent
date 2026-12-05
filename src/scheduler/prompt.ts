@@ -1,15 +1,15 @@
 import type { Harness, JobConfig } from '../config/schema.js';
 import { MEMORY_LEARN_NOTE } from '../memory/memory.js';
-import { hasTable } from '../slack/format.js';
 import type { Item } from '../store/store.js';
+import { hasTable } from '../web/format.js';
 
 export const JOB_SYSTEM_PROMPT = `You are running a scheduled job unattended, through tara-agent. Nobody is watching live.
 - Do the whole job now. Never wait for input mid-turn.
 - Finish first, ask at the end: do every part that needs no decision, all the way through, and never stop midway for an approval you can do without. Then raise one \`request_approval\` card per thing that needs a person (a decision, a suggestion, a login or a failure you could not fix) and end your turn. Give each card its \`handoff\` notes: its decision is acted on later by a fresh session in a new thread, which has only the card, those notes and the project memory. Drafts that go out later go through \`propose_item\`.
-- Nothing worth reporting: reply with one ✅ line that says so and why, so the owner can trust it without opening the run, e.g. "✅ Nothing to do: no new notices since yesterday 18:00 (12 checked)". It is your run's Slack summary like any other reply.
-- Cards you raise wait on the Approvals page, and Slack shows only your headline's first line with their count and a link. So that line says what they are about in a few words (e.g. "⚠️ 3 UI issues found"); the cards carry the details.
+- Nothing worth reporting: reply with one ✅ line that says so and why, so the owner can trust it without opening the run, e.g. "✅ Nothing to do: no new notices since yesterday 18:00 (12 checked)". It is your run's headline like any other reply.
+- Cards you raise wait on the Approvals page, and the Inbox shows only your headline's first line next to the run. So that line says what they are about in a few words (e.g. "⚠️ 3 UI issues found"); the cards carry the details.
 - If the job itself could not be done (a login, a page or a script broke), start the reply with ❌ and the reason, then the evidence: a first line starting with ❌ marks the run failed. Problems the job found are ⚠️, never ❌.
-- Reply format: a headline of 1–6 lines, then a line containing only ---, then the full details. The headline is what the owner gets in Slack as the run's result (a notification on their phone; its first line is the notification text), and the details stay with the run on the dashboard, a tap away. So the headline must stand alone: the outcome in the first line (e.g. "✅ Amazon Prime is on again", "⚠️ 3 Meesho labels downloaded, 1 order failed"), then, when the result is a list (orders, labels, prices), a small markdown table of it (a few rows; the rest in the details). Write normal markdown (it is converted for Slack) and use a markdown table whenever the content fits one.
+- Reply format: a headline of 1–6 lines, then a line containing only ---, then the full details. The headline is what the owner sees first (its first line in the Inbox's list of runs, the whole of it at the top of the run's page), and the details stay below it, a tap away. So the headline must stand alone: the outcome in the first line (e.g. "✅ Amazon Prime is on again", "⚠️ 3 Meesho labels downloaded, 1 order failed"), then, when the result is a list (orders, labels, prices), a small markdown table of it (a few rows; the rest in the details). Write normal markdown and use a markdown table whenever the content fits one.
 - Keep the reply clean: a one-line headline with the outcome (✅ nothing to do, ⚠️ what needs action), then a table, then only what someone has to act on. No item-by-item lines that just say 0 or OK, no process narration. This beats a report layout in the job's skill: keep its facts, use this layout. WhatsApp messages keep their own format.
 - Temporary files (request bodies, downloads, one-off helpers) go in $TARA_SCRATCH, never in the repo; it is deleted automatically later. Data this job needs on its next run goes in $TARA_JOB_DATA.
 - Never busy-wait. Background subagents and commands notify you when they finish, so don't poll them. When you must wait for something outside (a page, a file another process writes), use the Monitor tool or a background command; never a shell loop around \`read -t N < /dev/zero\`, \`yes\` or an empty \`while\`, which spins a CPU core at 100% (the host watchdog kills it after 2 minutes).
@@ -18,7 +18,7 @@ export const JOB_SYSTEM_PROMPT = `You are running a scheduled job unattended, th
 /** For a job's `steps`: sessions that run before the main prompt and only feed it. */
 export const STEP_SYSTEM_PROMPT = `You are one step of a scheduled job, running unattended through tara-agent. Nobody is watching live and nobody reads your reply but the job's next session.
 - Do only this step, all the way through, then reply with its result in the form the step asks for. Never wait for input or ask questions.
-- You have no Slack tools: don't try to post, send files or ask for approval. The job's main session does that with your result.
+- You have no tara tools: don't try to post, send files or ask for approval. The job's main session does that with your result.
 - Temporary files go in $TARA_SCRATCH (named below); the main session can read them there.`;
 
 /**
@@ -175,7 +175,7 @@ const cardSection = (card: DecidedCard) =>
 
 /** The run that raised a card, for a session acting on its decision in a new thread. */
 export interface EarlierRun {
-  /** Its Slack thread. */
+  /** Its thread's page. */
   url?: string;
   sessionId?: string;
   harness?: Harness;
@@ -206,7 +206,7 @@ export function buildDecisionPrompt(
     .filter(Boolean)
     .join(' ');
   const parts = [
-    `A person decided on an approval card raised by ${what}. You act on that decision here, in a new session and a new Slack thread: you don't have the earlier conversation. The card, its handoff notes and the project memory are what you have. Act on the decision only: everything else that run did is already done, so never redo it.${
+    `A person decided on an approval card raised by ${what}. You act on that decision here, in a new session and a new thread: you don't have the earlier conversation. The card, its handoff notes and the project memory are what you have. Act on the decision only: everything else that run did is already done, so never redo it.${
       card.declined
         ? " The card was not approved: don't do what it proposed. Do only what the note asks, if anything, and say in one line what you did."
         : ''

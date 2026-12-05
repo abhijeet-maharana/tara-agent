@@ -84,11 +84,6 @@ export function itemInput(body: Record<string, unknown>): ProposeInput {
  */
 export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknown>[] {
   const { store } = c.options;
-  /** Who a decision is recorded as: the item's project owner, else the browser. */
-  const decider = (req: Parameters<typeof c.human>[0], id: string) => {
-    const by = c.human(req);
-    return c.owner(id) ?? by;
-  };
   return [
     route('GET /items', ({ url }) => {
       const statuses = (url.searchParams.get('status') ?? '')
@@ -157,8 +152,7 @@ export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknow
         try {
           await approvals.decide(id, {
             option,
-            by: c.owner(id) ?? by,
-            via: 'dashboard',
+            by,
             seen: typeof seen[id] === 'number' ? seen[id] : undefined,
           });
           decided.push(id);
@@ -175,7 +169,7 @@ export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknow
     }),
     route('POST /items/:id/decide', async ({ req, params }) => {
       const id = params.id ?? '';
-      const by = decider(req, id);
+      const by = c.human(req);
       const body = await readJson(req, ITEM_BODY_LIMIT);
       const fields =
         body.fields && typeof body.fields === 'object'
@@ -185,7 +179,6 @@ export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknow
         item: await approvals.decide(id, {
           option: str(body.option) ?? '',
           by,
-          via: 'dashboard',
           fields,
           reply: str(body.reply),
           runNow: body.runNow === true,
@@ -199,7 +192,7 @@ export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknow
     // (`session`) shows the answer live.
     route('POST /items/:id/note', async ({ req, params }) => {
       const id = params.id ?? '';
-      const by = decider(req, id);
+      const by = c.human(req);
       const text = str((await readJson(req)).text)?.slice(0, 4_000);
       if (!text) throw new HttpError(400, '"text" is required');
       const item = await approvals.note(id, text, by);
@@ -221,14 +214,14 @@ export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknow
     // An `uncertain` item (its run never said whether it went out): what a person found.
     route('POST /items/:id/resolve', async ({ req, params }) => {
       const id = params.id ?? '';
-      const by = decider(req, id);
+      const by = c.human(req);
       const outcome = (await readJson(req)).outcome;
       if (outcome !== 'sent' && outcome !== 'retry' && outcome !== 'drop')
         throw new HttpError(400, '"outcome" must be sent, retry or drop');
       return { item: approvals.resolve(id, outcome, by) };
     }),
     route('POST /items/:id/cancel', ({ req, params }) => ({
-      item: approvals.cancel(params.id ?? '', decider(req, params.id ?? '')),
+      item: approvals.cancel(params.id ?? '', c.human(req)),
     })),
     route('POST /items/:id/move', async ({ req, params }) => {
       c.human(req);

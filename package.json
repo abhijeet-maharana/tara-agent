@@ -2,7 +2,7 @@
   "name": "tara-agent",
   "version": "0.1.0",
   "private": true,
-  "description": "A self-hosted 24/7 AI agent for your projects, with human-in-the-loop approvals in Slack and a web dashboard.",
+  "description": "A self-hosted 24/7 AI agent for your projects, with human-in-the-loop approvals in a web dashboard you install on your phone.",
   "license": "MIT",
   "author": "Abhijeet Maharana",
   "type": "module",
@@ -23,7 +23,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@slack/bolt": "^5.1.0",
     "croner": "^10.0.1",
     "web-push": "^4.0.0",
     "yaml": "^2.9.1",

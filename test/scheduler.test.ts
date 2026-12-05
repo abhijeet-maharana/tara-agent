@@ -7,9 +7,7 @@ import type { HostConfig, Project, SelfImprove } from '../src/config/schema.js';
 import { startHttpServer } from '../src/http/server.js';
 import type { RunOptions, RunOutcome } from '../src/runner/run.js';
 import type { GateRunner } from '../src/scheduler/gate.js';
-import { streamRecipient } from '../src/scheduler/job-runner.js';
 import { Scheduler } from '../src/scheduler/scheduler.js';
-import { findRunJob, parseScheduledRun, SCHEDULE_BY } from '../src/scheduler/slack-trigger.js';
 import { troubleReasons } from '../src/sessions/learn.js';
 import { Threads } from '../src/sessions/threads.js';
 import { type Item, Store } from '../src/store/store.js';
@@ -17,12 +15,7 @@ import { FakeChat, FakeStream, fakeChrome, testHost } from './fakes.js';
 
 const host = testHost({ concurrency: 2, catchUpHours: 6, claude: { bin: 'claude', chatTimeoutMinutes: 20 } });
 
-function makeProject(
-  jobs: object[],
-  env: object = {},
-  owner?: string,
-  selfImprove: SelfImprove = 'off',
-): Project {
+function makeProject(jobs: object[], env: object = {}, selfImprove: SelfImprove = 'off'): Project {
   const dir = mkdtempSync(path.join(tmpdir(), 'tara-sched-'));
   mkdirSync(path.join(dir, '.tara'));
   writeFileSync(path.join(dir, '.tara', 'jobs.json'), JSON.stringify({ env, jobs }));
@@ -30,15 +23,12 @@ function makeProject(
     dir,
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'bypassPermissions',
       chatModel: 'opus',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       // Off by default here so run counts stay exact; the selfImprove tests turn it on.
       selfImprove,
-      ...(owner ? { owner } : {}),
     },
     systemPrompt: 'Project rules.',
   };
@@ -61,7 +51,6 @@ function setup(opts: {
   now?: () => number;
   store?: Store;
   stream?: FakeStream;
-  owner?: string;
   selfImprove?: SelfImprove;
   /** Tool calls that fail in the first run. */
   toolErrors?: number;
@@ -70,7 +59,6 @@ function setup(opts: {
   /** The session id the CLI reports (agy picks its own conversation id). */
   initSessionId?: string;
   chatSetup?: (chat: FakeChat) => void;
-  pickupTimeoutMs?: number;
   /** The shared browser's DevTools address: tabs are closed after runs that hold its lock. */
   browserUrl?: string;
   /** Several browsers, each with its own lock (instead of `browserUrl`). */
@@ -87,13 +75,13 @@ function setup(opts: {
   probe?: (url: string) => Promise<boolean>;
 }) {
   const chat = new FakeChat('ts');
-  chat.stream = opts.stream;
+  if (opts.stream) chat.stream = opts.stream;
   opts.chatSetup?.(chat);
   const store = opts.store ?? new Store(':memory:', opts.now);
   const calls: RunOptions[] = [];
   const callTimes: number[] = [];
   const replies = [...(opts.replies ?? [])];
-  const project = makeProject(opts.jobs, opts.env, opts.owner, opts.selfImprove);
+  const project = makeProject(opts.jobs, opts.env, opts.selfImprove);
   const scheduler = new Scheduler({
     projects: [project],
     host: opts.browsers
@@ -107,10 +95,9 @@ function setup(opts: {
     store,
     chat,
     log: { info() {}, warn() {}, error() {} },
-    env: { PATH: '/bin', SLACK_BOT_TOKEN: 'secret' },
+    env: { PATH: '/bin', TARA_ADMIN_TOKEN: 'secret' },
     now: opts.now,
     newSessionId: () => 'sid',
-    pickupTimeoutMs: opts.pickupTimeoutMs,
     gate: opts.gate,
     probe: opts.probe,
     run: async (o) => {
@@ -141,16 +128,14 @@ function setup(opts: {
   return { chat, store, calls, callTimes, scheduler, project };
 }
 
-/** What the bot does when its own trigger messages arrive from Slack: start each job in its thread. */
-async function pickUp(scheduler: Scheduler, chat: FakeChat): Promise<void> {
+/** Lets the scheduled runs started so far (a slot fires on a timer) finish. */
+async function pickUp(scheduler: Scheduler): Promise<void> {
   await new Promise((r) => setImmediate(r));
-  for (const post of chat.posts) {
-    const said = post.thread === '' ? parseScheduledRun(post.text) : undefined;
-    const job = said ? findRunJob(scheduler.list('shop'), said) : undefined;
-    if (job) scheduler.trigger('shop', job.id, SCHEDULE_BY, { channel: 'C1', ts: post.ts });
-  }
   await scheduler.idle();
 }
+
+/** Everything a run showed: posts and edits, and its streamed reply and card titles. */
+const shown = (chat: FakeChat) => [...chat.log, chat.stream.text(), ...chat.stream.titles()].join('\n');
 
 const baseJob = {
   id: 'sla',
@@ -162,23 +147,6 @@ const baseJob = {
 };
 
 describe('Scheduler', () => {
-  it('runs a card posted in Slack inside its thread', async () => {
-    const { chat, store, scheduler } = setup({ jobs: [baseJob] });
-    scheduler.start();
-    const card = store.proposeItem({
-      project: 'shop',
-      kind: 'x-reply',
-      mode: 'queue',
-      title: 'Reply',
-      options: ['Approve'],
-      queue: 'replies',
-    });
-    store.setItemSlack(card.id, 'C1', 'card.1');
-    await scheduler.runQueue('shop', 'sla', 'replies', [store.getItem(card.id) as Item]);
-    expect(chat.posts[0]?.thread).toBe('card.1');
-    expect(chat.reactions).toContain('+eyes@card.1');
-  });
-
   it('runs a job on demand: its skill section, a Run message, status and details in its thread', async () => {
     const { chat, calls, scheduler, store } = setup({
       jobs: [{ ...baseJob, timeoutMinutes: 20 }],
@@ -193,9 +161,9 @@ describe('Scheduler', () => {
     expect(call.prompt).toMatch(
       /^Run the job "SLA Report" \(`sla`\): do what the "## Job" section of the `sla-report` skill says/,
     );
-    // The job's env (no Slack token), and Bash may take as long as the job: the skill runs its scripts.
+    // The job's env (no tara-agent secret), and Bash may take as long as the job: the skill runs its scripts.
     expect(call.env.ROOT).toMatch(/\/repo$/);
-    expect(call.env.SLACK_BOT_TOKEN).toBeUndefined();
+    expect(call.env.TARA_ADMIN_TOKEN).toBeUndefined();
     expect(call.env.BASH_MAX_TIMEOUT_MS).toBe(String(20 * 60_000));
     expect(call.env.BASH_DEFAULT_TIMEOUT_MS).toBe(String(20 * 60_000));
     expect(call.args).toEqual(expect.arrayContaining(['--model', 'haiku', '--session-id', 'sid']));
@@ -207,19 +175,22 @@ describe('Scheduler', () => {
     expect(call.env.TARA_SCRATCH).toBe('/tmp/scratch/shop/sla-sid');
     expect(call.env.TARA_JOB_DATA).toBe('/tmp/job-data/shop/sla');
     // The run's thread, for a project server that makes a card for this run.
-    expect(call.env.TARA_THREAD).toMatch(/^C\w*:.+/);
+    expect(call.env.TARA_THREAD).toMatch(/^web-shop:.+/);
     expect(call.prompt).toContain('- Scratch folder (`$TARA_SCRATCH`): /tmp/scratch/shop/sla-sid.');
     expect(call.prompt).toContain('- Job data folder (`$TARA_JOB_DATA`): /tmp/job-data/shop/sla.');
 
-    // The channel gets only "Run SLA Report"; the status line and Claude's whole reply are in its thread.
+    // The project gets only "Run SLA Report"; the status line and Claude's whole reply are in its thread.
     expect(chat.log[0]).toBe('post top ts1: Run SLA Report');
-    expect(chat.log[1]).toBe('post ts1 ts2: ⏳ *SLA Report* (run by <@U1>)');
-    expect(chat.log.at(-2)).toBe(
-      'update ts2: ✅ *SLA Report* (run by <@U1>) · 2s · 2 steps · claude-haiku-5-5',
-    );
-    expect(chat.log.at(-1)).toBe('post ts1 ts3: Headline\n---\nDetails here');
+    expect(chat.log[1]).toBe('post ts1 ts2: ⏳ *SLA Report* (run by U1)');
+    expect(chat.log.at(-1)).toMatch(/^update ts2: ✅ \*SLA Report\* \(run by U1\)/);
+    expect(chat.stream.calls[0]).toBe('start ts1 → s1');
+    expect(chat.stream.text()).toBe('Headline\n---\nDetails here');
     // Replies in the job thread resume the job's session.
-    expect(store.getSession('C1:ts1')).toMatchObject({ sessionId: 'sid', model: 'haiku', started: true });
+    expect(store.getSession('web-shop:ts1')).toMatchObject({
+      sessionId: 'sid',
+      model: 'haiku',
+      started: true,
+    });
     expect(scheduler.list('shop')[0]).toMatchObject({ id: 'sla', lastStatus: 'ok', running: false });
     await scheduler.stop();
   });
@@ -241,7 +212,11 @@ describe('Scheduler', () => {
     // The project runs in bypassPermissions and the job has no rules of its own.
     expect(first.args).toContain('--dangerously-skip-permissions');
     expect(first.args).not.toContain('--session-id');
-    expect(store.getSession('C1:ts1')).toMatchObject({ sessionId: 'conv-1', harness: 'agy', started: true });
+    expect(store.getSession('web-shop:ts1')).toMatchObject({
+      sessionId: 'conv-1',
+      harness: 'agy',
+      started: true,
+    });
 
     await scheduler.resume('shop', 'sla', { threadTs: 'ts1', text: 'USER DECISION: Fix it', by: 'U1' });
     const second = calls[1] as RunOptions;
@@ -301,7 +276,7 @@ describe('Scheduler', () => {
     expect(fix.prompt).toContain(
       '## The job\'s instructions\nRun the job "SLA Report" (`sla`): do what the "## Job" section of the `sla-report` skill says (in an older skill: "## Job: `sla`")',
     );
-    expect(store.getSession('C1:ts1')).toMatchObject({
+    expect(store.getSession('web-shop:ts1')).toMatchObject({
       harness: 'claude',
       model: 'claude-opus-5-5',
       started: true,
@@ -350,8 +325,8 @@ describe('Scheduler', () => {
     expect(main.args).toEqual(expect.arrayContaining(['--model', 'claude-opus-5-5', '--session-id', 'sid']));
     expect(main.prompt).toContain('### Capture\ncaptured 40 pages');
     // Replies and approved cards continue that Claude session.
-    expect(store.getSession('C1:ts1')).toMatchObject({ harness: 'claude', model: 'claude-opus-5-5' });
-    expect(chat.log.join('\n')).toContain(
+    expect(store.getSession('web-shop:ts1')).toMatchObject({ harness: 'claude', model: 'claude-opus-5-5' });
+    expect(shown(chat)).toContain(
       '↪️ Step "Capture" ran on claude (claude-opus-5-5): agy was unavailable (RESOURCE_EXHAUSTED (code 429)',
     );
     expect(scheduler.list('shop')[0]).toMatchObject({ lastStatus: 'ok' });
@@ -377,10 +352,11 @@ describe('Scheduler', () => {
     // The rerun is a fresh session in the same scratch folder.
     expect(busy.calls[1]?.env.TARA_SCRATCH).toBe(busy.calls[0]?.env.TARA_SCRATCH);
     expect(busy.calls[1]?.args).not.toContain('--resume');
-    expect(busy.store.getSession('C1:ts1')).toMatchObject({ harness: 'claude', model: 'claude-opus-5-5' });
-    expect(busy.chat.log.join('\n')).toContain(
-      '↪️ The run ran on claude (claude-opus-5-5): agy was unavailable',
-    );
+    expect(busy.store.getSession('web-shop:ts1')).toMatchObject({
+      harness: 'claude',
+      model: 'claude-opus-5-5',
+    });
+    expect(shown(busy.chat)).toContain('↪️ The run ran on claude (claude-opus-5-5): agy was unavailable');
     expect(busy.scheduler.list('shop')[0]).toMatchObject({ lastStatus: 'ok' });
     await busy.scheduler.stop();
 
@@ -457,8 +433,8 @@ describe('Scheduler', () => {
       chat.log.some((l) => l.startsWith('update ts2: 🔇 *SLA Report*') && l.endsWith('· nothing to report')),
     ).toBe(true);
     // The thread says so in words: it is never left without a reply.
-    expect(chat.log.at(-1)).toMatch(/^post ts1 ts\d+: 🔇 Claude finished without a written reply · /);
-    expect(store.getSession('C1:ts1')).toBeDefined();
+    expect(chat.stream.text()).toMatch(/🔇 Claude finished without a written reply · /);
+    expect(store.getSession('web-shop:ts1')).toBeDefined();
     await scheduler.stop();
   });
 
@@ -467,11 +443,10 @@ describe('Scheduler', () => {
     scheduler.start();
     scheduler.trigger('shop', 'sla', 'U1');
     await scheduler.idle();
-    expect(chat.log.some((l) => /^update ts2: ❌ \*SLA Report\* .*claude-haiku-5-5$/.test(l))).toBe(true);
-    // The reason is in Claude's reply, posted once in the thread (not repeated on the status line).
-    expect(chat.log.filter((l) => l.includes('Portal login expired'))).toEqual([
-      'post ts1 ts3: ❌ Portal login expired',
-    ]);
+    expect(chat.log.some((l) => /^update ts2: ❌ \*SLA Report\*/.test(l))).toBe(true);
+    // The reason is in Claude's reply, streamed once in the thread (not repeated on the status line).
+    expect(chat.log.filter((l) => l.includes('Portal login expired'))).toEqual([]);
+    expect(chat.stream.text()).toMatch(/^❌ Portal login expired\n/);
     expect(scheduler.list('shop')[0]?.lastStatus).toBe('failed');
     await scheduler.stop();
   });
@@ -497,7 +472,7 @@ describe('Scheduler', () => {
       expect(learn.prompt).toContain('it reported a failure: Save button not found');
       expect(learn.prompt).toContain('Reply with exactly NONE');
       expect(chat.log.at(-1)).toBe(
-        'post ts1 ts4: 🔧 *SLA Report* learned from this run (it reported a failure: Save button not found):\n.claude/skills/sla/SKILL.md: new Save selector',
+        'post ts1 ts3: 🔧 *SLA Report* learned from this run (it reported a failure: Save button not found):\n.claude/skills/sla/SKILL.md: new Save selector',
       );
       expect(store.jobRuns('shop', 'sla', 10).map((r) => r.status)).toEqual(['failed']);
       expect(store.runsSince(0).map((r) => r.kind)).toEqual(['job', 'learn']);
@@ -607,7 +582,7 @@ describe('Scheduler', () => {
       expect(homeLearn?.systemPrompt).toBe(home?.systemPrompt);
       expect(cartLearn?.prompt).toContain('"### Step: Cart"');
       expect(chat.log.at(-1)).toBe(
-        'post ts1 ts4: 🔧 *SLA Report* · step "Home" learned from this run:\nSKILL.md: read the shots 6 at a time',
+        'post ts1 ts3: 🔧 *SLA Report* · step "Home" learned from this run:\nSKILL.md: read the shots 6 at a time',
       );
       await scheduler.stop();
     });
@@ -641,7 +616,7 @@ describe('Scheduler', () => {
           kind: 'job',
           project: 'shop',
           jobId: 'sla',
-          threadKey: `C1:old${i}`,
+          threadKey: `web-shop:old${i}`,
           startedAt: now - (i + 1) * 86_400_000,
           endedAt: now - (i + 1) * 86_400_000 + 600_000,
           status: 'ok',
@@ -689,7 +664,7 @@ describe('Scheduler', () => {
     now = Date.parse('2026-10-25T12:30:00Z');
     const second = setup({ jobs: [job], store, now: () => now });
     second.scheduler.start();
-    await pickUp(second.scheduler, second.chat);
+    await pickUp(second.scheduler);
     expect(second.calls).toHaveLength(1);
     expect(second.chat.log[0]).toBe('post top ts1: Run SLA Report');
     // The trigger message is the run's status line; the run itself is in its thread.
@@ -699,7 +674,7 @@ describe('Scheduler', () => {
     // A restart in the same hour doesn't run it again: the slot is claimed.
     const third = setup({ jobs: [job], store, now: () => now });
     third.scheduler.start();
-    await pickUp(third.scheduler, third.chat);
+    await pickUp(third.scheduler);
     expect(third.calls).toHaveLength(0);
     expect(third.chat.posts).toHaveLength(0);
     await third.scheduler.stop();
@@ -721,12 +696,12 @@ describe('Scheduler', () => {
   });
 
   it('fires on the real clock and claims each slot once', async () => {
-    const { calls, callTimes, chat, scheduler, store } = setup({
+    const { calls, callTimes, scheduler, store } = setup({
       jobs: [{ ...baseJob, cron: '*/2 * * * * *' }],
     });
     scheduler.start();
     await new Promise((r) => setTimeout(r, 2_600));
-    await pickUp(scheduler, chat);
+    await pickUp(scheduler);
     expect(calls.length).toBeGreaterThanOrEqual(1);
     const slot = Math.floor((callTimes[0] as number) / 2_000) * 2_000;
     expect(store.claimSlot('shop:sla', slot)).toBe(false);
@@ -809,7 +784,7 @@ describe('Scheduler', () => {
       },
     });
     b.scheduler.start();
-    await pickUp(b.scheduler, b.chat);
+    await pickUp(b.scheduler);
     expect(b.calls).toHaveLength(2);
     // A crash during the learning turn would otherwise leave the slot `running`, and run the job again.
     expect(seen).toEqual(['running', 'failed']);
@@ -830,7 +805,7 @@ describe('Scheduler', () => {
       outcomes: [{ status: 'limit', error: "You've hit your limit · resets 2pm (UTC)" }],
     });
     b.scheduler.start();
-    await pickUp(b.scheduler, b.chat);
+    await pickUp(b.scheduler);
     expect(b.calls).toHaveLength(1);
     expect(b.scheduler.holds.heldUntil('claude')).toBe(Date.parse('2026-10-25T14:00:00Z'));
 
@@ -848,7 +823,7 @@ describe('Scheduler', () => {
     now = Date.parse('2026-10-25T14:01:00Z');
     expect(sched.holds.ended()).toEqual(['claude']);
     b.scheduler.retryHeld('claude');
-    await pickUp(b.scheduler, b.chat);
+    await pickUp(b.scheduler);
     expect(b.calls).toHaveLength(2);
     expect(store.slotClaim('shop:sla', Date.parse('2026-10-25T12:00:00Z'))?.status).not.toBe('held');
     expect(store.slotClaim('shop:sla', Date.parse('2026-10-25T11:00:00Z'))?.status).toBe('limit');
@@ -858,7 +833,7 @@ describe('Scheduler', () => {
   it('runs no model when the gate finds nothing to do: scheduled quietly, Run now says so', async () => {
     // A missed slot, caught up through its Slack trigger: a scheduled run.
     const { chat, calls, scheduler, store } = missedSlot({}, { gate: 'true' });
-    await pickUp(scheduler, chat);
+    await pickUp(scheduler);
     expect(calls).toHaveLength(0);
     expect(chat.posts.filter((p) => p.text.includes('Nothing to do'))).toHaveLength(0);
     expect(store.lastJobRun('shop', 'sla')).toMatchObject({ status: 'skipped', costUsd: 0 });
@@ -929,7 +904,7 @@ describe('Scheduler', () => {
       { probe: async () => up },
       { requires: ['http://127.0.0.1:9/health'] },
     );
-    await pickUp(scheduler, chat);
+    await pickUp(scheduler);
     expect(calls).toHaveLength(0);
     expect(store.lastJobRun('shop', 'sla')).toMatchObject({
       status: 'blocked',
@@ -1262,12 +1237,12 @@ describe('job threads', () => {
     });
     scheduler.start();
     scheduler.trigger('shop', 'sla', 'U1');
-    while (!threads.busy('C1:ts1')) await new Promise((r) => setTimeout(r, 5));
+    while (!threads.busy('web-shop:ts1')) await new Promise((r) => setTimeout(r, 5));
 
-    expect(threads.stop('C1:ts1')).toBe(true);
+    expect(threads.stop('web-shop:ts1')).toBe(true);
     await scheduler.idle();
     expect(store.lastJobRun('shop', 'sla')?.status).toBe('aborted');
-    expect(threads.busy('C1:ts1')).toBe(false);
+    expect(threads.busy('web-shop:ts1')).toBe(false);
     await scheduler.stop();
   });
 
@@ -1305,19 +1280,6 @@ describe('job threads', () => {
 });
 
 describe('job streaming', () => {
-  it('streams every run: to whoever started or continued it in Slack, else the project owner', () => {
-    expect(streamRecipient({ kind: 'schedule' }, 'UOWNER')).toBe('UOWNER');
-    expect(streamRecipient({ kind: 'catch-up' }, 'UOWNER')).toBe('UOWNER');
-    expect(streamRecipient({ kind: 'queue', queue: 'content', items: [] }, 'UOWNER')).toBe('UOWNER');
-    expect(streamRecipient({ kind: 'manual', by: 'U123ABC' }, 'UOWNER')).toBe('U123ABC');
-    expect(streamRecipient({ kind: 'resume', by: 'U123ABC', threadTs: 't', text: 'go' }, 'UOWNER')).toBe(
-      'U123ABC',
-    );
-    expect(streamRecipient({ kind: 'manual', by: 'Shop Dashboard' }, 'UOWNER')).toBe('UOWNER');
-    expect(streamRecipient({ kind: 'schedule' }, undefined)).toBeUndefined();
-    expect(streamRecipient({ kind: 'manual', by: 'api' }, undefined)).toBeUndefined();
-  });
-
   it('streams a run someone started into the job thread and does not repost the details', async () => {
     const stream = new FakeStream();
     const { chat, calls, scheduler } = setup({ jobs: [baseJob], stream });
@@ -1325,16 +1287,16 @@ describe('job streaming', () => {
     scheduler.trigger('shop', 'sla', 'U1');
     await scheduler.idle();
     expect(calls[0]?.args).toContain('--include-partial-messages');
-    expect(stream.calls[0]).toBe('start ts1 for U1 → s1');
+    expect(stream.calls[0]).toBe('start ts1 → s1');
     expect(stream.text()).toBe('Headline\n---\nDetails here');
     expect(stream.state()).toEqual({
       title: '✅ Done · 2s · 2 steps · claude-haiku-5-5',
       tasks: { 'Bash: curl': 'complete' },
     });
     // The headline updates the status line; the details are not posted a second time.
-    expect(chat.log.some((l) => l.startsWith('update ts2: ✅ *SLA Report* (run by <@U1>)'))).toBe(true);
+    expect(chat.log.some((l) => l.startsWith('update ts2: ✅ *SLA Report* (run by U1)'))).toBe(true);
     expect(chat.posts.filter((p) => p.thread === 'ts1').map((p) => p.text)).toEqual([
-      '⏳ *SLA Report* (run by <@U1>)',
+      '⏳ *SLA Report* (run by U1)',
     ]);
     await scheduler.stop();
   });
@@ -1350,7 +1312,7 @@ describe('job streaming', () => {
     scheduler.trigger('shop', 'sla', 'U1');
     await scheduler.idle();
     // Streamed: just "✅ <job>" on the status line; the time, steps and model are on the step list.
-    expect(chat.updates.at(-1)?.text).toBe('✅ *SLA Report* (run by <@U1>)');
+    expect(chat.updates.at(-1)?.text).toBe('✅ *SLA Report* (run by U1)');
     expect(chat.log.some((l) => l.includes('All 12 orders shipped on time.'))).toBe(false);
     // The thread has Claude's exact reply once, so a run can be checked from Slack.
     expect(stream.text()).toBe('All 12 orders shipped on time.');
@@ -1359,32 +1321,10 @@ describe('job streaming', () => {
       tasks: { 'Bash: curl': 'complete' },
     });
     expect(chat.posts.filter((p) => p.thread === 'ts1').map((p) => p.text)).toEqual([
-      '⏳ *SLA Report* (run by <@U1>)',
+      '⏳ *SLA Report* (run by U1)',
     ]);
     expect(stream.calls.at(-1)).toMatch(/^stop s1/);
     await scheduler.stop();
-  });
-
-  it('streams board/API runs to the owner, and posts details without an owner', async () => {
-    const stream = new FakeStream();
-    const { chat, scheduler } = setup({ jobs: [baseJob], stream, owner: 'UOWNER' });
-    scheduler.start();
-    scheduler.trigger('shop', 'sla', 'Shop Dashboard');
-    await scheduler.idle();
-    expect(stream.calls[0]).toBe('start ts1 for UOWNER → s1');
-    await scheduler.stop();
-
-    const quiet = new FakeStream();
-    const plain = setup({ jobs: [baseJob], stream: quiet });
-    plain.scheduler.start();
-    plain.scheduler.trigger('shop', 'sla', 'api'); // no owner: no stream
-    await plain.scheduler.idle();
-    expect(quiet.calls).toEqual([]);
-    expect(plain.chat.texts()).toContain('Headline\n---\nDetails here');
-    await plain.scheduler.stop();
-    expect(chat.posts.filter((p) => p.thread === 'ts1').map((p) => p.text)).toEqual([
-      '⏳ *SLA Report* (run by Shop Dashboard)',
-    ]);
   });
 
   it('keeps the streamed steps when the job had nothing to report', async () => {
@@ -1406,18 +1346,17 @@ describe('job streaming', () => {
 });
 
 describe('a job run asked for in chat', () => {
-  it("runs inside the requester's thread, with the status as its first reply and reactions on the request", async () => {
+  it("runs inside the requester's thread, with the status as its first reply", async () => {
     const stream = new FakeStream();
     const { chat, scheduler, store } = setup({ jobs: [baseJob], stream });
     scheduler.start();
-    scheduler.trigger('shop', 'sla', 'U1', { channel: 'C1', ts: '500.1' });
+    scheduler.trigger('shop', 'sla', 'U1', { channel: 'web-shop', ts: '500.1' });
     await scheduler.idle();
-    expect(chat.log[0]).toBe('post 500.1 ts1: ⏳ *SLA Report* (run by <@U1>)');
-    expect(stream.calls[0]).toBe('start 500.1 for U1 → s1');
+    expect(chat.log[0]).toBe('post 500.1 ts1: ⏳ *SLA Report* (run by U1)');
+    expect(stream.calls[0]).toBe('start 500.1 → s1');
     expect(chat.log.some((l) => l.startsWith('update ts1: ✅ *SLA Report*'))).toBe(true);
-    expect(chat.reactions).toEqual(expect.arrayContaining(['+eyes@500.1', '+white_check_mark@500.1']));
     // Replies in the requester's thread continue the job's session.
-    expect(store.getSession('C1:500.1')).toMatchObject({ model: 'haiku', started: true });
+    expect(store.getSession('web-shop:500.1')).toMatchObject({ model: 'haiku', started: true });
     await scheduler.stop();
   });
 });
@@ -1462,134 +1401,6 @@ describe('the shared browser', () => {
   });
 });
 
-describe('scheduled runs through Slack', () => {
-  it('posts a trigger message and runs only once the bot picks it up, in its thread', async () => {
-    const { chat, calls, scheduler, store } = missedSlot();
-    await new Promise((r) => setImmediate(r));
-    expect(calls).toHaveLength(0);
-    expect(chat.log).toEqual(['post top ts1: Run SLA Report']);
-    await pickUp(scheduler, chat);
-    expect(calls).toHaveLength(1);
-    expect(chat.updates.at(-1)?.text).toMatch(/^✅ \*SLA Report\* \(catch-up\) · [^\n]*$/);
-    expect(chat.log.at(-1)).toBe('post ts1 ts3: Headline\n---\nDetails here');
-    expect(chat.posts.filter((p) => p.thread === '')).toHaveLength(1); // nothing else top-level
-    expect(store.getSession('C1:ts1')).toBeDefined();
-    await scheduler.stop();
-  });
-
-  it('posts the trigger as a person when a user token is set', async () => {
-    const asUser: string[] = [];
-    const { chat, scheduler, calls } = missedSlot({
-      chatSetup: (c) => {
-        c.postAsUser = async (_channel, text) => {
-          asUser.push(text);
-          return 'u1';
-        };
-      },
-    });
-    await new Promise((r) => setImmediate(r));
-    expect(asUser).toEqual(['Run SLA Report']);
-    expect(chat.posts).toHaveLength(0);
-    scheduler.trigger('shop', 'sla', SCHEDULE_BY, { channel: 'C1', ts: 'u1' });
-    await scheduler.idle();
-    expect(calls).toHaveLength(1);
-    // The bot can't edit a person's message: the status is the first reply in its thread.
-    expect(chat.log[0]).toBe('post u1 ts1: ⏳ *SLA Report* (catch-up)');
-    expect(chat.updates.every((u) => u.ts !== 'u1')).toBe(true);
-    expect(chat.reactions.length).toBeGreaterThan(0);
-    await scheduler.stop();
-  });
-
-  it('posts the trigger as the bot when the person is not in the channel', async () => {
-    const { chat, scheduler, calls } = missedSlot({
-      chatSetup: (c) => {
-        c.postAsUser = async () => {
-          throw new Error('not_in_channel');
-        };
-      },
-    });
-    await pickUp(scheduler, chat);
-    expect(chat.log[0]).toBe('post top ts1: Run SLA Report');
-    expect(calls).toHaveLength(1);
-    expect(chat.log[1]).toBe('post ts1 ts2: ⏳ *SLA Report* (catch-up)'); // in the bot's own message's thread
-    await scheduler.stop();
-  });
-
-  it("starts a trigger itself when Slack never delivers it, in the trigger's thread", async () => {
-    const { chat, calls, scheduler } = missedSlot({ pickupTimeoutMs: 20 });
-    await new Promise((r) => setTimeout(r, 60));
-    await scheduler.idle();
-    expect(calls).toHaveLength(1);
-    expect(chat.log[1]).toBe('post ts1 ts2: ⏳ *SLA Report* (catch-up)');
-    // A late event for it starts nothing.
-    expect(scheduler.trigger('shop', 'sla', SCHEDULE_BY, { channel: 'C1', ts: 'ts1' })).toBe('unknown');
-    await scheduler.stop();
-  });
-
-  it('never starts a job paused between its trigger post and pickup', async () => {
-    const { calls, scheduler, store, jobs, setNow } = missedSlot({ pickupTimeoutMs: 20 });
-    expect(scheduler.setEnabled('shop', 'sla', false)).toBe('ok');
-    await new Promise((r) => setTimeout(r, 60));
-    await scheduler.idle();
-    expect(calls).toHaveLength(0);
-    await scheduler.stop();
-    // The slot is closed as skipped (not left `running`), so the next start doesn't catch it up.
-    expect(store.claimSlot('shop:sla', Date.parse('2026-10-25T12:00:00Z'))).toBe(false);
-    setNow('2026-10-25T12:40:00Z');
-    const next = setup({ jobs, store, now: () => Date.parse('2026-10-25T12:40:00Z') });
-    next.scheduler.start();
-    await new Promise((r) => setTimeout(r, 20));
-    await next.scheduler.idle();
-    expect(next.chat.texts()).not.toContain('Run SLA Report');
-    expect(next.calls).toHaveLength(0);
-    await next.scheduler.stop();
-  });
-
-  it('leaves a trigger the bot picked up to the bot', async () => {
-    const { chat, calls, scheduler } = missedSlot({ pickupTimeoutMs: 30 });
-    await pickUp(scheduler, chat);
-    await new Promise((r) => setTimeout(r, 60));
-    await scheduler.idle();
-    expect(calls).toHaveLength(1);
-    await scheduler.stop();
-  });
-
-  it('starts a slot once, even when Slack delivers the trigger twice', async () => {
-    const { chat, calls, scheduler } = missedSlot();
-    await pickUp(scheduler, chat);
-    expect(scheduler.trigger('shop', 'sla', SCHEDULE_BY, { channel: 'C1', ts: 'ts1' })).toBe('unknown');
-    await scheduler.idle();
-    expect(calls).toHaveLength(1);
-    await scheduler.stop();
-  });
-
-  it('keeps the thread and its session when the run replies nothing', async () => {
-    const { chat, scheduler, store } = missedSlot({ replies: [''] });
-    await pickUp(scheduler, chat);
-    expect(chat.deleted).toEqual([]);
-    expect(
-      chat.log.some(
-        (l) => l.startsWith('update ts2: 🔇 *SLA Report* (catch-up) ·') && l.endsWith('· nothing to report'),
-      ),
-    ).toBe(true);
-    expect(store.getSession('C1:ts1')).toBeDefined();
-    await scheduler.stop();
-  });
-
-  it('posts the trigger again on the next start when the bot never picked it up', async () => {
-    const { chat, scheduler, store, setNow, jobs } = missedSlot();
-    await new Promise((r) => setImmediate(r));
-    expect(chat.posts).toHaveLength(1);
-    await scheduler.stop(); // the message event never arrived
-    setNow('2026-10-25T12:35:00Z');
-    const again = setup({ jobs, store, now: () => Date.parse('2026-10-25T12:35:00Z') });
-    again.scheduler.start();
-    await pickUp(again.scheduler, again.chat);
-    expect(again.calls).toHaveLength(1);
-    await again.scheduler.stop();
-  });
-});
-
 describe('runs cut short by a restart', () => {
   it('re-runs a slot that a shutdown aborted, once, on the next start', async () => {
     let now = Date.parse('2026-10-25T09:00:00Z');
@@ -1605,14 +1416,14 @@ describe('runs cut short by a restart', () => {
     now = Date.parse('2026-10-25T10:02:00Z');
     const second = setup({ jobs: [job], store, now: () => now });
     second.scheduler.start();
-    await pickUp(second.scheduler, second.chat);
+    await pickUp(second.scheduler);
     expect(second.calls).toHaveLength(1);
     expect(second.chat.log[0]).toBe('post top ts1: Run SLA Report');
     await second.scheduler.stop();
 
     const third = setup({ jobs: [job], store, now: () => now });
     third.scheduler.start();
-    await pickUp(third.scheduler, third.chat);
+    await pickUp(third.scheduler);
     expect(third.calls).toHaveLength(0); // done now: not again
     await third.scheduler.stop();
   });
@@ -1629,13 +1440,13 @@ describe('runs cut short by a restart', () => {
     now = Date.parse('2026-10-25T10:02:00Z');
     const second = setup({ jobs: [job], store, now: () => now, firstStatus: 'aborted' });
     second.scheduler.start();
-    await pickUp(second.scheduler, second.chat);
+    await pickUp(second.scheduler);
     expect(second.calls).toHaveLength(1);
     await second.scheduler.stop();
 
     const third = setup({ jobs: [job], store, now: () => now });
     third.scheduler.start();
-    await pickUp(third.scheduler, third.chat);
+    await pickUp(third.scheduler);
     expect(third.calls).toHaveLength(0);
     await third.scheduler.stop();
   });

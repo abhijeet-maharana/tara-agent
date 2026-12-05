@@ -33,7 +33,7 @@ export interface CodeRepo {
   title: string;
   dir: string;
   gitDir: string;
-  /** Project whose Slack channel "Ask" posts to. */
+  /** Project an "Ask" starts its conversation in. */
   askIn?: string;
 }
 

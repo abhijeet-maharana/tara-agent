@@ -60,7 +60,7 @@ const TOP_KINDS = 6;
 /** Cards that only tell (their first option, e.g. "Seen", just closes them): not counted as waiting. */
 export const isNotice = (item: Pick<Item, 'kind'>) => item.kind === 'notice';
 /**
- * A job's run is paused until this card is decided. (Every card has a Slack thread, so the job id is
+ * A job's run is paused until this card is decided. (Every card has a thread, so the job id is
  * the sign: a script's question or a notice has none.)
  */
 export const runWaits = (item: Pick<Item, 'mode' | 'jobId' | 'kind'>) =>
@@ -304,7 +304,7 @@ function expiresSoon(ctx: DashboardContext, item: Item, now: number): string {
 
 /**
  * Where a decision is acted on: the advice and why, and (when the card can do both) a choice to use the
- * other one. Picked before an option; the default is the advice, which Slack's card shows too.
+ * other one. Picked before an option; the default is the advice, which the thread's card shows too.
  */
 function adviceHtml(id: string, choice: SessionChoice | undefined, canDecide: boolean): string {
   if (!choice) return '';

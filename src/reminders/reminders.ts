@@ -1,20 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { Cron } from 'croner';
 import type { Project } from '../config/schema.js';
-import { openRunThread } from '../scheduler/slack-trigger.js';
+import { openRunThread } from '../scheduler/run-trigger.js';
 import type { ChatPort, IncomingMessage, Logger } from '../sessions/manager.js';
 import type { Reminder, Store } from '../store/store.js';
+import { webChannel } from '../web/chat.js';
+import type { PushPayload } from '../web/push.js';
 
 /**
- * Reminders: a line of text posted in a project's channel at a time or on a schedule. Set, listed and
- * cancelled by Claude (tara MCP tools) or the local API. Posting one starts no Claude run, so a reminder
- * costs nothing; it opens a `Run Reminder` thread and mentions the project `owner` there. With `notify`,
- * the text also goes to the project's `reminders.hookUrl` (e.g. a WhatsApp group the project sends to).
+ * Reminders: a line of text at a time or on a schedule. Set, listed and cancelled by Claude (tara MCP
+ * tools) or the local API. Posting one starts no Claude run, so a reminder costs nothing; it opens a
+ * `Run Reminder` thread on the dashboard and comes as a push notification. With `notify`, the text also
+ * goes to the project's `reminders.hookUrl` (e.g. a WhatsApp group the project sends to).
  *
  * A scheduled task (`task`) is a one-time reminder for Claude: at its time it opens a fresh `Run <title>`
  * thread, posts its text there as the note of what to do, and starts a chat run on that note, so the work
- * shows in Slack like any other run. A task missed by more than `catchUpMs` (tara-agent was down) is
- * skipped with a note in its thread instead of starting a stale run.
+ * shows like any other run. A task missed by more than `catchUpMs` (tara-agent was down) is skipped with a
+ * note in its thread (and a push) instead of starting a stale run.
  */
 
 const TICK_MS = 30_000;
@@ -22,7 +24,6 @@ const MAX_TEXT = 1_000;
 /** A task's note says everything the run will know, so it may be longer than a reminder. */
 const MAX_NOTE = 4_000;
 const MAX_TITLE = 80;
-const SLACK_USER = /^[UW][A-Z0-9]+$/;
 const HOOK_TIMEOUT_MS = 30_000;
 /** A reminder due longer ago than this (tara-agent was down) says it is late. */
 const LATE_MS = 15 * 60_000;
@@ -60,11 +61,10 @@ export interface RemindersDeps {
   startRun?: (msg: IncomingMessage) => Promise<void>;
   /** A task this late is skipped instead of run (host `catchUpHours`; default 6 h). */
   catchUpMs?: number;
-  /**
-   * The channel a project's task runs in: a dashboard thread's (host `delivery: summary`, with the
-   * result posted in Slack) or its Slack channel (unset).
-   */
-  runChannel?: (project: Project) => string;
+  /** Sends a push notification (src/web/push.ts); unset: reminders show on the dashboard only. */
+  notify?: (payload: PushPayload) => Promise<unknown>;
+  /** A thread's dashboard path, the notification's link. */
+  threadPath?: (channel: string, ts: string) => string;
 }
 
 export class Reminders {
@@ -165,11 +165,11 @@ export class Reminders {
     const project = this.deps.projects.find((p) => p.config.name === r.project);
     if (!project) return;
     const { chat } = this.deps;
-    const channel = project.config.slackChannel;
+    const channel = webChannel(project.config.name);
     const ts = await openRunThread(chat, channel, 'Reminder', project.config.words);
-    const owner = project.config.owner ? `<@${project.config.owner}> ` : '';
     const late = lateSince ? ` (late: was due ${this.clock(lateSince)})` : '';
-    await chat.post(channel, ts, `${owner}⏰ ${r.text}${late}`);
+    await chat.post(channel, ts, `⏰ ${r.text}${late}`);
+    await this.push(channel, ts, `⏰ ${r.text}`, late.trim() || undefined, r.id);
     const hookUrl = project.config.reminders?.hookUrl;
     if (!r.notify || !hookUrl) return;
     const error = await this.callHook(hookUrl, r);
@@ -178,6 +178,18 @@ export class Reminders {
       ts,
       error ? `⚠️ Not sent to the reminder hook: ${error}` : '✅ Also sent through the reminder hook',
     );
+  }
+
+  /** A push for a reminder or a skipped task: sent at once, quiet hours or not (it was set for this time). */
+  private async push(channel: string, ts: string, title: string, body: string | undefined, id: string) {
+    await this.deps
+      .notify?.({
+        title: title.slice(0, 120),
+        body,
+        url: this.deps.threadPath?.(channel, ts),
+        tag: `reminder:${id}`,
+      })
+      .catch((err: Error) => this.deps.log.warn(`Reminder ${id}: push failed: ${err.message}`));
   }
 
   /**
@@ -190,13 +202,10 @@ export class Reminders {
     const { chat } = this.deps;
     const lateMs = now - due;
     const skip = lateMs > (this.deps.catchUpMs ?? 6 * 3_600_000) || !this.deps.startRun;
-    // A skipped task needs a person, so it is said in Slack; a run may happen on the dashboard.
-    const channel = (!skip && this.deps.runChannel?.(project)) || project.config.slackChannel;
+    const channel = webChannel(project.config.name);
     const name = r.title ?? 'Scheduled Task';
     const ts = await openRunThread(chat, channel, name, project.config.words);
-    const by = r.createdBy && SLACK_USER.test(r.createdBy) ? r.createdBy : undefined;
-    const setBy = by ? `<@${by}>` : (r.createdBy ?? 'Claude');
-    const header = `📝 Scheduled task, set by ${setBy} ${this.clock(r.createdAt)} for ${this.clock(due)}`;
+    const header = `📝 Scheduled task, set by ${r.createdBy ?? 'Claude'} ${this.clock(r.createdAt)} for ${this.clock(due)}`;
     if (skip || !this.deps.startRun) {
       await chat.post(channel, ts, `${header}:\n${r.text}`);
       await chat.post(
@@ -204,19 +213,17 @@ export class Reminders {
         ts,
         '⏭ Skipped: tara-agent was down at its time. Ask here if it is still needed.',
       );
-      await chat.react(channel, ts, 'double_vertical_bar').catch(() => {});
+      await this.push(channel, ts, `⏭ Skipped: ${name}`, r.text, r.id);
       return;
     }
     const late = lateMs > LATE_MS ? ` (late: was due ${this.clock(due)})` : '';
     const noteTs = await chat.post(channel, ts, `${header}${late}:\n${r.text}`);
-    const user = by ?? project.config.owner ?? project.config.allowedUsers[0] ?? 'tara';
     void this.deps
       .startRun({
         channel,
         threadTs: ts,
         ts: noteTs,
-        user,
-        summary: `*${name}*`,
+        user: r.createdBy ?? 'tara',
         text: `Scheduled task (set ${this.clock(r.createdAt)} for ${this.clock(due)}, now due). Do what this note says:\n\n${r.text}`,
       })
       .catch((err: Error) => this.deps.log.warn(`Task ${r.id}: ${err.message}`));

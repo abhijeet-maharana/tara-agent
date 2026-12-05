@@ -15,7 +15,7 @@ function project(skills: Record<string, string>): Project {
     mkdirSync(path.join(dir, '.claude', 'skills', name), { recursive: true });
     writeFileSync(path.join(dir, '.claude', 'skills', name, 'SKILL.md'), text);
   }
-  return { dir, config: { name: 'shop', slackChannel: 'C1' } } as unknown as Project;
+  return { dir, config: { name: 'shop' } } as unknown as Project;
 }
 
 const json = (body: object, status = 200) =>

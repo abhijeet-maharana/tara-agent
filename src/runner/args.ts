@@ -21,9 +21,9 @@ export interface ClaudeArgsInput {
   allowedTools?: string[];
   /** MCP config file with tara's server (added to the repo's own `.mcp.json` servers). */
   mcpConfig?: string;
-  /** Route permission prompts to tara's Slack buttons. */
+  /** Route permission prompts to tara's Allow/Deny buttons. */
   permissionPrompts?: boolean;
-  /** Emit text as it is written (`stream_event` deltas), for live streaming into Slack. */
+  /** Emit text as it is written (`stream_event` deltas), for live streaming onto the dashboard. */
   partialMessages?: boolean;
   /** `--max-budget-usd`: the CLI stops the run once it has spent this much (job `budgetUsd`). */
   maxBudgetUsd?: number;

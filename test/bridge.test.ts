@@ -45,11 +45,9 @@ function project(overrides: Partial<ProjectConfig> = {}): Project {
     dir,
     config: {
       name: 'shop',
-      slackChannel: 'C1',
       permissionMode: 'default',
       chatModel: 'sonnet',
       allowedTools: [],
-      allowedUsers: [],
       billing: 'subscription',
       selfImprove: 'trouble',
       ...overrides,
@@ -80,7 +78,7 @@ function setup(p = project()) {
   bridge.onDecision = async (m) => void decisions.push(m);
   const ctx: RunContext = {
     project: p,
-    channel: 'C1',
+    channel: 'web-shop',
     threadTs: '100.1',
     kind: 'chat',
     permissionPrompts: true,
@@ -236,8 +234,8 @@ describe('Bridge runs', () => {
 });
 
 describe('approvals', () => {
-  it('posts buttons, decides once, and resumes the thread with the decision', async () => {
-    const { chat, store, bridge, decisions, ctx } = setup();
+  it('posts the card in the thread, decides once on the Approvals page, and resumes the thread', async () => {
+    const { chat, store, bridge, approvals, decisions, ctx } = setup();
     const { token } = openRun(bridge, ctx);
     const res = await bridge.requestApproval(token, {
       title: 'Cut 4 ad bids',
@@ -247,7 +245,7 @@ describe('approvals', () => {
 
     const post = chat.blockPosts[0];
     expect(post?.thread).toBe('100.1');
-    expect(JSON.stringify(post?.blocks)).toContain('*Saves* ₹1,240/week');
+    expect(JSON.stringify(post?.blocks)).toContain('**Saves** ₹1,240/week');
     const buttons = (
       (post as { blocks: unknown[] }).blocks[1] as { elements: Array<Record<string, unknown>> }
     ).elements;
@@ -261,70 +259,51 @@ describe('approvals', () => {
       body: '**Saves** ₹1,240/week',
     });
 
-    const tap = { actionId: 'tara:approval:0', value: 'id1', user: 'U1', channel: 'C1', messageTs: 'ts1' };
-    await bridge.handleButton(tap);
-    await bridge.handleButton({ ...tap, actionId: 'tara:approval:1', user: 'U2' }); // too late: already decided
-
-    expect(store.getItem('id1')).toMatchObject({
-      status: 'done',
-      decision: 'Approve',
-      decidedBy: 'U1',
-    });
-    expect(chat.updates[0]?.text).toBe('Cut 4 ad bids: Approve');
-    expect(JSON.stringify(chat.updates[0]?.blocks)).toContain('✅ *Approve*, chosen by <@U1> at 08:30');
-    expect(decisions).toEqual([
-      {
-        channel: 'C1',
-        threadTs: '100.1',
-        ts: 'ts1',
-        user: 'U1',
-        text: 'USER DECISION on "Cut 4 ad bids": Approve (tapped at 08:30)',
-      },
-    ]);
-  });
-
-  it('passes the session a button names on to the decision', async () => {
-    const { bridge, approvals, ctx } = setup();
-    const { token } = openRun(bridge, ctx);
-    await bridge.requestApproval(token, { title: 'T', details: 'D' });
-    const seen: unknown[] = [];
-    const decide = approvals.decide.bind(approvals);
-    approvals.decide = async (id, d) => {
-      seen.push(d.session);
-      return decide(id, d);
-    };
-    const tap = { value: 'id1', user: 'U1', channel: 'C1', messageTs: 'ts1' };
-    await bridge.handleButton({ ...tap, actionId: 'tara:approval:0:new' });
-    await bridge.handleButton({ ...tap, actionId: 'tara:approval:1:continue' });
-    await bridge.handleButton({ ...tap, actionId: 'tara:approval:0' });
-    expect(seen).toEqual(['new', 'continue', undefined]);
-  });
-
-  it('posts a long proposal in full before the buttons', async () => {
-    const { chat, bridge, ctx } = setup();
-    const { token } = openRun(bridge, ctx);
-    await bridge.requestApproval(token, {
-      title: 'Big',
-      details: 'x'.repeat(5_000),
-      options: ['Go', 'Stop', 'Later'],
-    });
-    expect(chat.posts.map((p) => p.text.length).reduce((a, b) => a + b)).toBe(5_000);
-    expect(JSON.stringify(chat.blockPosts[0]?.blocks)).toContain('_Full proposal above._');
-  });
-
-  it('ignores taps from people outside allowedUsers', async () => {
-    const { store, bridge, decisions, ctx } = setup(project({ allowedUsers: ['U9'] }));
-    const { token } = openRun(bridge, ctx);
-    await bridge.requestApproval(token, { title: 'T', details: 'D' });
+    // A tap on an approval button does nothing: cards are decided on the Approvals page.
     await bridge.handleButton({
       actionId: 'tara:approval:0',
       value: 'id1',
       user: 'U1',
-      channel: 'C1',
+      channel: 'web-shop',
       messageTs: 'ts1',
     });
     expect(store.getItem('id1')?.status).toBe('pending');
-    expect(decisions).toHaveLength(0);
+    await approvals.decide('id1', { option: 'Approve', by: 'dashboard' });
+    await expect(approvals.decide('id1', { option: 'Reject', by: 'dashboard' })).rejects.toMatchObject({
+      status: 409,
+    });
+
+    expect(store.getItem('id1')).toMatchObject({
+      status: 'done',
+      decision: 'Approve',
+      decidedBy: 'dashboard',
+    });
+    expect(chat.updates[0]?.text).toBe('Cut 4 ad bids: Approve');
+    expect(JSON.stringify(chat.updates[0]?.blocks)).toContain(
+      '✅ *Approve*, chosen on the Approvals page at 08:30',
+    );
+    expect(decisions).toEqual([
+      {
+        channel: 'web-shop',
+        threadTs: '100.1',
+        ts: 'ts1',
+        user: 'dashboard',
+        text: 'USER DECISION on "Cut 4 ad bids": Approve (chosen on the Approvals page at 08:30)',
+      },
+    ]);
+  });
+
+  it('cuts a very long proposal in the thread, the whole of it on the Approvals page', async () => {
+    const { chat, store, bridge, ctx } = setup();
+    const { token } = openRun(bridge, ctx);
+    await bridge.requestApproval(token, {
+      title: 'Big',
+      details: 'x'.repeat(8_000),
+      options: ['Go', 'Stop', 'Later'],
+    });
+    expect(chat.posts).toEqual([]);
+    expect(JSON.stringify(chat.blockPosts[0]?.blocks)).toContain('_Full text on the Approvals page._');
+    expect(store.getItem('id1')?.body).toHaveLength(8_000);
   });
 
   it("withdraws any waiting card of its own project, never another project's", async () => {
@@ -391,7 +370,7 @@ describe('a run asking for auto-approval', () => {
     });
     const { token } = openRun(bridge, {
       project: p,
-      channel: 'C1',
+      channel: 'web-shop',
       threadTs: '1.1',
       kind: 'chat',
       permissionPrompts: false,
@@ -489,11 +468,11 @@ describe('permission prompts', () => {
       actionId: 'tara:perm:allow',
       value: id,
       user: 'U1',
-      channel: 'C1',
+      channel: 'web-shop',
       messageTs: 'ts1',
     });
     expect(await waiting).toEqual({ behavior: 'allow', updatedInput: { command: 'npm test' } });
-    expect(chat.updates.at(-1)?.text).toBe('Bash: npm test: ✅ Allowed by <@U1> at 08:30');
+    expect(chat.updates.at(-1)?.text).toBe('Bash: npm test: ✅ Allowed at 08:30');
   });
 
   it('denies on a Deny tap and when nobody answers in time', async () => {
@@ -504,7 +483,7 @@ describe('permission prompts', () => {
       actionId: 'tara:perm:deny',
       value: a.id,
       user: 'U1',
-      channel: 'C1',
+      channel: 'web-shop',
       messageTs: 'ts1',
     });
     expect(await bridge.waitPermission(token, a.id, 10)).toMatchObject({ behavior: 'deny' });
@@ -590,25 +569,26 @@ describe('a decision resumes the session', () => {
     });
     bridge.onDecision = (m) => manager.handle(m);
 
-    await manager.handle({ channel: 'C1', threadTs: '100.1', ts: '100.1', user: 'U1', text: 'publish it' });
+    await manager.handle({
+      channel: 'web-shop',
+      threadTs: '100.1',
+      ts: '100.1',
+      user: 'U1',
+      text: 'publish it',
+    });
     expect(calls[0]?.args).toEqual(
       expect.arrayContaining(['--permission-prompt-tool', 'mcp__tara__permission']),
     );
     expect(calls[0]?.args.join(' ')).toContain('request_approval');
 
-    const approval = chat.blockPosts[0] as { ts: string };
-    await bridge.handleButton({
-      actionId: 'tara:approval:0',
-      value: 'id1',
-      user: 'U1',
-      channel: 'C1',
-      messageTs: approval.ts,
-    });
+    await approvals.decide('id1', { option: 'Approve', by: 'dashboard' });
     await approvals.settled();
     expect(calls).toHaveLength(2);
     expect(calls[1]?.args).toEqual(expect.arrayContaining(['--resume', 'sid']));
-    expect(calls[1]?.prompt).toBe('<@U1>: USER DECISION on "Publish post": Approve (tapped at 08:30)');
-    expect(chat.texts()).toContain('Published.');
+    expect(calls[1]?.prompt).toBe(
+      '## Message\n\nUSER DECISION on "Publish post": Approve (chosen on the Approvals page at 08:30)',
+    );
+    expect(chat.stream.text()).toContain('Published.');
   });
 });
 
@@ -656,7 +636,7 @@ describe('MCP server end to end', () => {
         arguments: { title: 'Raise price', details: '₹149 → ₹199', options: ['Do it', 'Skip'] },
       });
       expect(JSON.stringify(result.content)).toContain(
-        'Approval request posted in the Slack thread (buttons: Do it / Skip)',
+        'Approval request posted in this thread and on the Approvals page (options: Do it / Skip)',
       );
       expect(chat.blockPosts[0]?.text).toBe('Approval needed: Raise price');
 
