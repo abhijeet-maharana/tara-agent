@@ -236,7 +236,7 @@ describe('dashboard pages', () => {
   it('puts failing jobs first on the home page, with the dashboard switcher', async () => {
     const r = await html('/');
     expect(r.body).toContain('Needs attention');
-    expect(r.body).not.toContain('href="/inbox"');
+    expect(r.body).toContain('href="/inbox"');
     expect(r.body).toMatch(/SLA Report<\/a> failed/);
     expect(r.body).toContain('data-action="run" data-job="shop/sla"');
     expect(r.body).toContain('class="switch" href="https://shop.example/board"');

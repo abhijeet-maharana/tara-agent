@@ -26,7 +26,7 @@ tara-agent runs on your own server around the clock. It runs scheduled jobs, ans
 - **Many projects, one agent.** Every project keeps its own repo, instructions, skills and tools.
 
 **See everything**
-- **Web dashboard.** What's running, what needs you, failing jobs, the day's schedule, full transcripts of every run, and your repos' uncommitted changes. Works on a phone.
+- **Web dashboard.** What's running, what needs you, failing jobs, the day's schedule, full transcripts of every run, and your repos' uncommitted changes. Installs as an app on your phone, with an inbox, push for urgent items only and voice notes in chat.
 - **`tara-agent doctor`.** One command checks the config, every job's skill, required services, shared skills and the running agent's health checks.
 - **Project services and data.** `packages/kit` gives a project's own server its SQLite database with migrations, a data API (shown on the dashboard's **Data** tab and used by agents' data tools), a tara-agent client and HTTP access rules.
 - **Deploys, backups, host checks.** `deploy/` holds release folders with automatic rollback, encrypted off-site backups with a monthly restore test, and a heartbeat and cleanup for the host.

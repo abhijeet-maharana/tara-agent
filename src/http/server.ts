@@ -16,13 +16,14 @@ import type { IncomingMessage as ChatMessage, Logger } from '../sessions/manager
 import type { Store } from '../store/store.js';
 import { type Vault, VaultError } from '../vault/vault.js';
 import type { WebChat } from '../web/chat.js';
+import type { Push } from '../web/push.js';
 import { allowList } from './access.js';
 import { unlockPage } from './approvals.js';
 import type { Attention } from './attention.js';
 import { serverContext } from './context.js';
 import { type DashboardContext, errorPage, type HostModels, tabPage } from './dashboard.js';
 import { editPage, saveEdit, withData } from './data.js';
-import { Glance, type QuietHours } from './glance.js';
+import type { QuietHours } from './glance.js';
 import {
   ADMIN_COOKIE,
   ADMIN_COOKIE_ATTRS,
@@ -35,7 +36,9 @@ import {
 } from './guards.js';
 import { HttpError, pathParts, readBody, redirect, sendHtml, sendJson, sendText } from './io.js';
 import { locationReporter, passThrough } from './proxy.js';
+import { pwaFiles } from './pwa.js';
 import { match, type Route } from './router.js';
+import { appRoutes } from './routes/app.js';
 import { codeRoutes } from './routes/code.js';
 import { internalRoutes } from './routes/internal.js';
 import { itemRoutes } from './routes/items.js';
@@ -121,6 +124,12 @@ export interface HttpOptions {
   observe?: Pick<Observability, 'trends' | 'logs' | 'metrics'>;
   /** The shared Chromes (host `browsers`): the Browsers page shows them and what each project needs. */
   browsers?: HostConfig['browsers'];
+  /** Web Push for the installed app (src/web/push.ts): `/push/*`. */
+  push?: Pick<Push, 'publicKey' | 'subscribe' | 'unsubscribe' | 'send'>;
+  /** Speech-to-text for the chat boxes' mic (`POST /voice`); `format` is a file extension such as m4a. */
+  transcribe?: (audio: Buffer, format: string) => Promise<string | undefined>;
+  /** Starts a dashboard conversation in a project as its owner (`POST /chat`, the Inbox's chat box). */
+  startChat?: (project: string, text: string) => Promise<{ channel: string; ts: string }>;
   /** Enables the HTML pages (sessions, transcripts, jobs) for browsers. */
   dashboard?: {
     projects: Project[];
@@ -143,11 +152,22 @@ export interface HttpOptions {
  */
 /** Paths tara-agent serves itself; with a fallback, everything else is passed through. */
 const OWN_PATH =
-  /^\/(?:$|(?:health|metrics|reload|drain|attention|jobs|runs|sessions|schedule|approvals|queue|items|reminders|vault|unlock|code|internal|p|app|glance)(?:\/|$))/;
+  /^\/(?:$|(?:health|metrics|reload|drain|attention|jobs|runs|sessions|schedule|approvals|queue|items|reminders|vault|unlock|code|internal|p|app|glance|inbox|chat|voice|push|icons|sw\.js|manifest\.webmanifest)(?:\/|$))/;
 
 // Kept importable from here (tests and older callers).
 export { adminCookieValue, crossSite, trustedHost } from './guards.js';
 export { itemInput } from './routes/items.js';
+
+/**
+ * The page a browser without the HTTP token gets. Its form adds `?token=` to the address, which sets the
+ * cookie: an app installed on a phone's Home Screen has no address bar to type it into.
+ */
+const SIGN_IN = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#090d16"><link rel="manifest" href="/manifest.webmanifest"><title>Sign in</title></head>
+<body style="margin:0;background:#090d16;color:#cbd5e1;font:16px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:24px">
+<form method="get" style="max-width:420px;margin:12vh auto;display:grid;gap:12px"><h1 style="color:#f8fafc;font-size:20px;margin:0">Sign in</h1>
+<label for="token" style="color:#94a3b8">The dashboard's access token (TARA_HTTP_TOKEN)</label>
+<input id="token" name="token" type="password" autocomplete="current-password" required style="background:#111827;color:#f8fafc;border:1px solid #2e3e5c;border-radius:8px;padding:10px;font:inherit">
+<button style="background:#38bdf8;color:#04121c;border:0;border-radius:10px;padding:10px;font:inherit;font-weight:600">Open</button></form></body></html>`;
 
 /** Errors that carry their own HTTP status. */
 const statusOf = (err: unknown) =>
@@ -176,20 +196,7 @@ async function dispatch<T, X>(
 
 export async function startHttpServer(options: HttpOptions): Promise<Server> {
   const c = serverContext(options);
-  const { now } = c;
-  // The glance for desk panels (GET /glance).
-  const glance = new Glance({
-    attention: options.attention,
-    pending: () => (options.approvals ? options.store.items({ statuses: ['pending'], limit: 200 }) : []),
-    tasks: options.activity && (() => options.activity?.tasks() ?? []),
-    next: c.nextUp,
-    usage: c.usageNow,
-    projectTitle: c.projectTitle,
-    timeZone: c.timeZone,
-    quietHours: options.quietHours,
-    now,
-    log: options.log,
-  });
+  const { glance } = c;
 
   const api: Route<unknown>[] = [
     ...systemRoutes(c),
@@ -199,8 +206,11 @@ export async function startHttpServer(options: HttpOptions): Promise<Server> {
     ...(options.reminders ? reminderRoutes(c, options.reminders) : []),
     ...(options.code ? codeRoutes(c, options.code) : []),
     ...(options.vault ? vaultRoutes(c, options.vault) : []),
+    ...appRoutes(c),
   ];
   const internal = options.bridge ? internalRoutes(options.bridge) : undefined;
+  // The installed app's manifest, service worker and icons: public (see http/pwa.ts).
+  const pwa = options.dashboard ? pwaFiles(options.dashboard.agentName) : new Map();
   const pages = pageRoutes(c);
 
   const allowed = options.allowFrom ? allowList(options.allowFrom) : () => true;
@@ -406,6 +416,16 @@ export async function startHttpServer(options: HttpOptions): Promise<Server> {
     if (!admitted(req, res, true)) return;
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (fallback && !OWN_PATH.test(url.pathname)) return proxy(req, res, fallback, req.url ?? '/');
+    const file = req.method === 'GET' || req.method === 'HEAD' ? pwa.get(url.pathname) : undefined;
+    if (file) {
+      res.writeHead(200, {
+        'content-type': file.type,
+        // The service worker is checked for updates on every load; the rest may be kept a day.
+        'cache-control': url.pathname === '/sw.js' ? 'no-cache' : 'max-age=86400',
+      });
+      res.end(req.method === 'HEAD' ? undefined : file.body);
+      return;
+    }
     const internalPath = url.pathname.startsWith('/internal/');
     // A browser still holding the raw admin token in its cookie gets the derived key instead.
     const adminCookie = cookie(req, ADMIN_COOKIE);
@@ -453,12 +473,7 @@ export async function startHttpServer(options: HttpOptions): Promise<Server> {
     const ctx = c.pageContext();
     const wantsHtml =
       Boolean(ctx) && req.method === 'GET' && (req.headers.accept ?? '').includes('text/html');
-    if (wantsHtml && ctx && !tokenHolder(req) && !internalPath)
-      return sendHtml(
-        res,
-        401,
-        '<!doctype html><meta charset="utf-8"><title>Sign in</title><p style="font:16px sans-serif;padding:24px">Open this page once with <code>?token=&lt;TARA_HTTP_TOKEN&gt;</code> added to the address.</p>',
-      );
+    if (wantsHtml && ctx && !tokenHolder(req) && !internalPath) return sendHtml(res, 401, SIGN_IN);
     if (wantsHtml && ctx) {
       try {
         const html = (await dispatch(pages, req, url, ctx)).value;

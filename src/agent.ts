@@ -23,7 +23,7 @@ import { LoginReminder } from './health/login-reminder.js';
 import { HealthMonitor } from './health/monitor.js';
 import { Observability } from './health/observability.js';
 import { readOffsiteStatus } from './health/offsite.js';
-import { gatherAttention, githubPullRequests } from './http/attention.js';
+import { type AttentionSources, gatherAttention, githubPullRequests } from './http/attention.js';
 import { probeBrowser, projectBrowser } from './http/browser-usage.js';
 import { startHttpServer } from './http/server.js';
 import { oversizedMemory } from './memory/memory.js';
@@ -48,6 +48,8 @@ import { Store } from './store/store.js';
 import { zonedClock } from './util/time.js';
 import { Vault } from './vault/vault.js';
 import { deliveryOf, isWebChannel, RoutedChat, WebChat, webChannel, webProject } from './web/chat.js';
+import { Push } from './web/push.js';
+import { transcribeAudio } from './web/voice.js';
 
 export interface AgentOptions {
   /** The host config file (default `DEFAULT_HOST_CONFIG`). */
@@ -356,24 +358,49 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   };
   const readers = codeReaders(host, projects);
   const pullRequests = host.attention.github ? githubPullRequests() : undefined;
-  const attention = () =>
-    gatherAttention({
-      approvals: () => store.items({ statuses: ['pending', 'uncertain'], limit: 500 }),
-      permissions: () => bridge?.pendingPermissions() ?? [],
-      jobs: () =>
-        projects.flatMap(({ config: { name } }) =>
-          scheduler
-            .list(name)
-            .map((job) => ({ ...job, project: name, recent: store.jobRuns(name, job.id, 10) })),
-        ),
-      repos: readers,
-      pullRequests,
-      urgent: host.attention.urgent,
-      health: () =>
-        (health?.snapshot()?.checks ?? [])
-          .filter((c) => c.status === 'bad' && !c.unconfirmed && !c.key.startsWith('jobs:'))
-          .map((c) => ({ key: c.key, project: c.project, name: c.name, detail: c.detail, since: c.since })),
-    });
+  const attentionSources = {
+    approvals: () => store.items({ statuses: ['pending', 'uncertain'], limit: 500 }),
+    permissions: () => bridge?.pendingPermissions() ?? [],
+    jobs: () =>
+      projects.flatMap(({ config: { name } }) =>
+        scheduler
+          .list(name)
+          .map((job) => ({ ...job, project: name, recent: store.jobRuns(name, job.id, 10) })),
+      ),
+    repos: readers,
+    pullRequests,
+    urgent: host.attention.urgent,
+    health: () =>
+      (health?.snapshot()?.checks ?? [])
+        .filter((c) => c.status === 'bad' && !c.unconfirmed && !c.key.startsWith('jobs:'))
+        .map((c) => ({ key: c.key, project: c.project, name: c.name, detail: c.detail, since: c.since })),
+  } satisfies AttentionSources;
+  const attention = () => gatherAttention(attentionSources);
+  // Push for urgent items only (src/web/push.ts). Git and GitHub items are never urgent, so they aren't read.
+  const push =
+    host.push && host.http.enabled
+      ? new Push({
+          store,
+          stateDir: host.stateDir as string,
+          subject: host.push.subject,
+          attention: () => gatherAttention({ ...attentionSources, repos: [], pullRequests: undefined }),
+          projectTitle: (name) => projects.find((p) => p.config.name === name)?.config.title ?? name,
+          timeZone: host.timezone,
+          quietHours: host.http.quietHours,
+          log,
+        })
+      : undefined;
+  const voice = host.voice && { ...host.voice, apiKey: env.TARA_VOICE_API_KEY || undefined };
+  /** A conversation started from the Inbox: a dashboard thread in the project, as its owner. */
+  const startChat = async (name: string, text: string) => {
+    const project = projects.find((p) => p.config.name === name);
+    if (!project) throw new Error(`No project "${name}"`);
+    const channel = webChannel(name);
+    const user = project.config.owner ?? project.config.allowedUsers[0] ?? 'dashboard';
+    const ts = await web.post(channel, undefined, text, user);
+    void (manager as SessionManager).handle({ channel, threadTs: ts, ts, user, text });
+    return { channel, ts };
+  };
   // The Health page: tara-agent, each project's jobs, each project's own checks (src/health/).
   const dbFile = path.join(host.stateDir as string, 'tara.db');
   // The runs' Claude login, to warn days before it ends (runs inherit this process's CLAUDE_CONFIG_DIR),
@@ -503,6 +530,9 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         continueThread: (msg) => (manager as SessionManager).handle(msg),
         web,
         attention,
+        push,
+        transcribe: voice && ((audio, format) => transcribeAudio(audio, format, voice)),
+        startChat,
         activity,
         health,
         observe,
@@ -552,6 +582,10 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     void loginReminder.tick().catch((err: Error) => log.warn(`Login reminder: ${err.message}`));
   remindLogin();
   every(remindLogin, 15 * 60_000);
+  if (push) {
+    log.info(`Push: ${push.count} subscribed browser(s); urgent items only`);
+    every(() => void push.tick().catch((err: Error) => log.warn(`push: ${err.message}`)), 60_000);
+  }
   // The machine every 5 minutes, for the Trends view's charts.
   const sample = () => {
     try {

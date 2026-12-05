@@ -65,3 +65,15 @@ export const redirect = (res: ServerResponse, status: number, location: string) 
   res.writeHead(status, { location });
   res.end();
 };
+
+/** The raw body, up to `limit` bytes. */
+export async function readBytes(req: IncomingMessage, limit: number): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > limit) throw new HttpError(413, 'Body too large');
+    parts.push(chunk);
+  }
+  return Buffer.concat(parts);
+}

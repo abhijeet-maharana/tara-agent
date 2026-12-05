@@ -561,6 +561,11 @@ table.md th{background:var(--bg);color:var(--text-heading);font-weight:600}hr.md
 .overlay{position:fixed;inset:0;background:rgba(3,6,12,.6);display:grid;place-items:center;padding:16px;z-index:40}
 .dialog{width:100%;max-width:440px;background:var(--card-bg);border:1px solid var(--border-light);border-radius:14px;padding:20px;display:grid;gap:12px;box-shadow:0 20px 50px rgba(0,0,0,.4)}
 .dialog h2{margin:0;font-size:17px;color:var(--text-heading)}.dialog p{margin:0;color:var(--text-dim);font-size:14px}.dialog .input{min-width:0;width:100%}
+/* Inbox (http/inbox.ts) and the chat boxes' mic */
+.inbox-chat{position:static;margin:18px 0}.chat-project{min-width:0;max-width:55%;padding:4px 8px;font-size:13px}
+.btn[hidden]{display:none}.inbox-runs li{min-width:0}.inbox-runs a{flex-wrap:nowrap;min-width:0}.inbox-runs .tag,.inbox-runs a>.dim{flex:none}.inbox-runs .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+details.later{margin:4px 0 16px}details.later>summary{margin-bottom:8px}
+.mic.on{color:var(--red)}
 @media (max-width:760px){.shell{display:block}
 .sidebar{position:sticky;top:0;z-index:20;width:auto;height:auto;border-right:0;border-bottom:1px solid var(--border)}
 .brand{padding:12px 16px}.menu-btn{display:flex}.sidebar nav,.sidebar .switcher,.sidebar .side-foot{display:none}
@@ -608,6 +613,8 @@ const post = async (url, body) => {
   return j;
 };
 const reload = () => setTimeout(() => location.reload(), 900);
+// The installed app (http/pwa.ts): notifications and the offline page. Service workers need HTTPS.
+if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
 const TEXT = {
   run: ['Run "%" now?', 'It starts within a few seconds. Follow it under Sessions; its result is posted in Slack.', 'Run now'],
   pause: ['Pause "%"?', 'It stops running on its schedule until you resume it.', 'Pause'],
@@ -731,6 +738,7 @@ export const jobViewTabs = (view: JobsView, project?: string) => {
 
 export type Page =
   | 'Home'
+  | 'Inbox'
   | 'Approvals'
   | 'Queue'
   | 'Jobs'
@@ -776,6 +784,7 @@ export function layout(
   const nav = (
     [
       ['/', 'Home', '🏠', 0, ''],
+      ['/inbox', 'Inbox', '📥', 0, ''],
       ['/approvals', 'Approvals', '✅', waiting, 'waiting for a decision'],
       ['/queue', 'Queue', '📤', 0, ''],
       ['/jobs', 'Jobs', '⏱️', failing, 'failing jobs'],
@@ -816,6 +825,9 @@ export function layout(
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#090d16">
+<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="${esc(ctx.agentName)}">
 <title>${esc(title)} · ${esc(ctx.agentName)}</title>
 <style>${CSS}</style></head><body${opts.refresh ? ' data-refresh="1"' : ''}><div class="shell">
 <aside class="sidebar"><div class="brand"><span class="mark" aria-hidden="true">${esc(ctx.agentName.slice(0, 1).toUpperCase())}</span><span>${esc(ctx.agentName)}</span>
@@ -1557,6 +1569,8 @@ export function sessionPage(
     files?: Array<{ id: number; name: string; comment?: string }>;
     /** The Slack summary of a dashboard run (`<channel>:<ts>`), for a link to it. */
     slackSummary?: string;
+    /** Voice notes are transcribed (`POST /voice`): the reply box gets a mic. */
+    voice?: boolean;
   } = {},
 ): string {
   const { run, running } = opts;
@@ -1614,7 +1628,11 @@ export function sessionPage(
       : opts.canSay
         ? `<form class="composer" id="say" data-session="${esc(sessionId)}"><label class="sr-only" for="say-text">Reply</label>
 <textarea id="say-text" name="text" rows="1" placeholder="${running ? 'Reply… read when the current turn ends (type stop to stop it)' : 'Reply to continue this conversation…'}" required></textarea>
-<div class="composer-bar"><span>⌘/Ctrl + Enter to send</span><button type="submit" class="btn">Send</button></div></form>`
+<div class="composer-bar"><span>⌘/Ctrl + Enter to send</span><span class="actions">${
+            opts.voice
+              ? '<button type="button" class="btn quiet mic" data-mic aria-label="Record a voice note" title="Record a voice note">🎤</button>'
+              : ''
+          }<button type="submit" class="btn">Send</button></span></div></form>`
         : '<div class="empty spaced"><a href="/unlock">Unlock this browser</a> to reply in this session.</div>';
   return layout(
     ctx,
@@ -1623,8 +1641,11 @@ export function sessionPage(
     `${pageHead(title)}${head}${error}${live}${result}${files}${body}${say}`,
     {
       script:
-        [running ? LIVE_SCRIPT : session ? WATCH_SCRIPT : '', opts.canSay ? SAY_SCRIPT : ''].join('') ||
-        undefined,
+        [
+          running ? LIVE_SCRIPT : session ? WATCH_SCRIPT : '',
+          opts.canSay ? SAY_SCRIPT : '',
+          opts.canSay && opts.voice ? MIC_SCRIPT : '',
+        ].join('') || undefined,
     },
   );
 }
@@ -1652,6 +1673,52 @@ const SAY_SCRIPT = `
       setTimeout(() => location.reload(), 1500);
     } catch (err) { toast(err.message, { error: true }); button.disabled = false; }
   });
+})();
+`;
+
+/**
+ * The mic button of a chat box (`[data-mic]`): records a voice note, sends it to `POST /voice`, and
+ * puts the words in the box to check before sending.
+ */
+export const MIC_SCRIPT = `
+(() => {
+  const types = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'];
+  for (const btn of document.querySelectorAll('[data-mic]')) {
+    const box = btn.closest('form')?.querySelector('textarea');
+    if (!box || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { btn.hidden = true; continue; }
+    let rec, parts = [];
+    btn.addEventListener('click', async () => {
+      if (rec && rec.state === 'recording') return rec.stop();
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+      catch { return toast('The microphone is blocked for this page', { error: true }); }
+      const mimeType = types.find((t) => MediaRecorder.isTypeSupported(t));
+      rec = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      parts = [];
+      rec.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+      rec.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        btn.classList.remove('on');
+        btn.textContent = '…';
+        btn.disabled = true;
+        try {
+          const blob = new Blob(parts, { type: rec.mimeType || mimeType || 'audio/mp4' });
+          const r = await fetch('/voice', { method: 'POST', headers: { 'content-type': blob.type }, body: blob });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+          box.value = (box.value.trim() ? box.value.trim() + ' ' : '') + j.text;
+          box.dispatchEvent(new Event('input'));
+          box.focus();
+        } catch (err) { toast('Voice note: ' + err.message, { error: true }); }
+        btn.textContent = '🎤';
+        btn.disabled = false;
+      };
+      rec.start();
+      btn.classList.add('on');
+      btn.textContent = '■';
+      toast('Recording… tap ■ to stop');
+    });
+  }
 })();
 `;
 

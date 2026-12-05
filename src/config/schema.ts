@@ -444,6 +444,19 @@ export const hostConfigSchema = z.object({
     })
     .default({ github: true, urgent: [] }),
   /**
+   * Web Push for the dashboard installed as an app (src/web/push.ts): a notification for each new
+   * `urgent` item of `/attention`, held during `http.quietHours`. Needs the dashboard over HTTPS
+   * (`http.tls`). The VAPID keys are made on first start, in `<stateDir>/vapid.json`. Unset: off.
+   */
+  push: z
+    .object({
+      /** Who sends, for the push services (Apple's needs it): `mailto:you@example.com` or an `https:` URL. */
+      subject: z
+        .string()
+        .regex(/^(mailto:\S+@\S+|https:\/\/\S+)$/, 'Use mailto:<address> or an https:// URL'),
+    })
+    .optional(),
+  /**
    * The Health page (`/health` in a browser): tara-agent's own checks, every project's jobs, and each
    * project's `healthUrl`, checked every `intervalMinutes`. A check that turns red (twice in a row) or
    * recovers is posted once in the day's `Run Health Alert` thread of its project's channel.

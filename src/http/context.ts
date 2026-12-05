@@ -8,7 +8,7 @@ import { addDays, midnight } from '../util/time.js';
 import { ITEMS_LIMIT, isNotice } from './approvals.js';
 import { staleWork } from './code.js';
 import { type DashboardContext, type HomeUsage, jobState, type StaleRepo, tabbed } from './dashboard.js';
-import type { NextRun } from './glance.js';
+import { Glance, type NextRun } from './glance.js';
 import { ADMIN_COOKIE, adminCookieValue, cookie, localAddress, sameSecret } from './guards.js';
 import { DAY_MS, HttpError } from './io.js';
 import { MAX_RUNS_PER_DAY, type PlanJob, planDay } from './schedule.js';
@@ -341,8 +341,23 @@ export function serverContext(options: HttpOptions) {
     };
   };
 
+  // What needs the owner, read at most once a minute: the glance (`GET /glance`) and the Inbox page.
+  const glance = new Glance({
+    attention: options.attention,
+    pending: () => (options.approvals ? options.store.items({ statuses: ['pending'], limit: 200 }) : []),
+    tasks: options.activity && (() => options.activity?.tasks() ?? []),
+    next: nextUp,
+    usage: usageNow,
+    projectTitle,
+    timeZone,
+    quietHours: options.quietHours,
+    now,
+    log: options.log,
+  });
+
   return {
     options,
+    glance,
     now,
     started,
     timeZone,

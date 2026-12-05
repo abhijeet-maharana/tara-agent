@@ -25,12 +25,14 @@ import {
   jobsPage,
   jobWeeks,
   modelUses,
+  runHref,
   runPage,
   sessionPage,
   sessionsPage,
 } from '../dashboard.js';
 import { type DataPageView, type DataTable, dataCall, dataPage, editPage, withData } from '../data.js';
 import { healthPage } from '../health.js';
+import { inboxPage, runLabel, startingPage } from '../inbox.js';
 import { DAY_MS } from '../io.js';
 import { logsPage, trendsPage } from '../observe.js';
 import { queuePage } from '../queue.js';
@@ -207,6 +209,42 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
     });
   };
 
+  /** The Inbox: what needs you, a chat box and the latest job runs (see http/inbox.ts). */
+  const inbox = async ({ req }: RouteRequest, ctx: DashboardContext) => {
+    const at = now();
+    const attention = await c.glance.attentionNow();
+    const names = c.jobNames(namesOf(ctx));
+    const runs = store
+      .recentJobRuns(60)
+      .filter((r) => r.status !== 'silent' && r.status !== 'skipped' && r.endedAt >= at - 3 * DAY_MS)
+      .slice(0, 25)
+      .map((run) => {
+        // A run "needs you" while a card it raised waits for a decision.
+        const cut = run.threadKey?.indexOf(':') ?? -1;
+        const waiting =
+          cut > 0 &&
+          store
+            .itemsInThread(run.threadKey?.slice(0, cut) ?? '', run.threadKey?.slice(cut + 1) ?? '')
+            .some((i) => i.status === 'pending' || i.status === 'uncertain');
+        return {
+          run,
+          jobName: names.get(`${run.project}:${run.jobId}`) ?? run.jobId ?? 'Run',
+          label: runLabel(run, waiting),
+          href: runHref(run),
+        };
+      });
+    return inboxPage(ctx, {
+      attention,
+      runs,
+      projects: ctx.projects.map((p) => ({ name: p.config.name, title: p.config.title ?? p.config.name })),
+      canSay: c.canDecide(req),
+      chat: Boolean(options.startChat),
+      voice: Boolean(options.transcribe),
+      push: Boolean(options.push),
+      now: at,
+    });
+  };
+
   /** Each project's queues, read once per page. */
   const queueReader = () => {
     const configs = new Map<string, Record<string, QueueConfig>>();
@@ -366,11 +404,18 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
 
   return [
     route('GET /', home),
+    route('GET /inbox', inbox),
     route('GET /sessions', sessionsList),
     route('GET /sessions/:id', ({ req, params }, ctx) => sessionView(req, ctx, params.id ?? '')),
     // A dashboard thread's link (Slack summaries link here): its session's page.
     route('GET /t/:channel/:ts', ({ req, params }, ctx) => {
       const id = store.getSession(`${params.channel}:${params.ts}`)?.sessionId;
+      // A chat just started from the Inbox: its session comes when Claude starts.
+      const first =
+        !id && isWebChannel(params.channel)
+          ? store.webThread(params.channel, params.ts ?? '', { limit: 1 })[0]
+          : undefined;
+      if (first) return startingPage(ctx, first.text);
       if (!id) return errorPage(ctx, 404, 'This run has no session yet, or it was cleared.');
       return sessionView(req, ctx, id);
     }),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { transcribeAudio } from '../src/slack/voice.js';
+import { transcribeAudio } from '../src/web/voice.js';
 
 const options = { url: 'http://ai/v1/chat/completions', models: ['a', 'b'], apiKey: 'k' };
 const reply = (content: string) => Response.json({ choices: [{ message: { content } }] });

@@ -118,8 +118,14 @@ export class Glance {
 
   /** The glance, reading `/attention` first when the last read is over a minute old. */
   async read(): Promise<GlanceState> {
-    if (this.now() - this.attentionAt >= ATTENTION_MS) await this.refreshAttention();
+    await this.attentionNow();
     return this.state();
+  }
+
+  /** The last `/attention` read, read again first when it is over a minute old (also the Inbox page's). */
+  async attentionNow(): Promise<Attention | undefined> {
+    if (this.now() - this.attentionAt >= ATTENTION_MS) await this.refreshAttention();
+    return this.attention;
   }
 
   /** One `/attention` read at a time; a failed read keeps the last one. */

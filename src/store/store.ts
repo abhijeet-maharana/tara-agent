@@ -516,7 +516,25 @@ const MIGRATIONS = [
    ALTER TABLE vault_logins ADD COLUMN code_url TEXT;`,
   // The code address went: the run reads an emailed code itself, in the tab the vault hands it.
   `ALTER TABLE vault_logins DROP COLUMN code_url;`,
+  // Web Push (src/web/push.ts): the browsers that asked for notifications, and the urgent items already
+  // pushed, so a restart never pushes them again.
+  `CREATE TABLE push_subscriptions (
+     endpoint   TEXT PRIMARY KEY,
+     p256dh     TEXT NOT NULL,
+     auth       TEXT NOT NULL,
+     user_agent TEXT,
+     created_at INTEGER NOT NULL
+   );
+   CREATE TABLE push_sent (key TEXT PRIMARY KEY, at INTEGER NOT NULL);`,
 ];
+
+/** A browser that asked for Web Push notifications (its PushSubscription). */
+export interface PushSubscriptionRow {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+  userAgent?: string;
+  createdAt: number;
+}
 
 /** A saved login as stored (`secret` is sealed; see vault/crypto.ts). */
 export interface VaultRow {
@@ -2181,6 +2199,51 @@ export class Store {
     } finally {
       copy.close();
     }
+  }
+
+  savePushSubscription(sub: PushSubscriptionRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, created_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent`,
+      )
+      .run(sub.endpoint, sub.keys.p256dh, sub.keys.auth, sub.userAgent ?? null, sub.createdAt);
+  }
+
+  deletePushSubscription(endpoint: string): boolean {
+    return this.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(endpoint).changes > 0;
+  }
+
+  pushSubscriptions(): PushSubscriptionRow[] {
+    const rows = this.db.prepare('SELECT * FROM push_subscriptions ORDER BY created_at').all() as Array<{
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+      user_agent: string | null;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      endpoint: r.endpoint,
+      keys: { p256dh: r.p256dh, auth: r.auth },
+      ...(r.user_agent && { userAgent: r.user_agent }),
+      createdAt: r.created_at,
+    }));
+  }
+
+  /** Of these attention keys, the ones not pushed yet. */
+  unpushed(keys: string[]): string[] {
+    const seen = this.db.prepare('SELECT 1 FROM push_sent WHERE key = ?');
+    return keys.filter((k) => !seen.get(k));
+  }
+
+  markPushed(keys: string[], at: number): void {
+    const add = this.db.prepare('INSERT OR IGNORE INTO push_sent (key, at) VALUES (?, ?)');
+    for (const k of keys) add.run(k, at);
+  }
+
+  /** Forgets pushed keys older than `before`: an item still open by then is pushed once more. */
+  prunePushed(before: number): number {
+    return Number(this.db.prepare('DELETE FROM push_sent WHERE at < ?').run(before).changes);
   }
 
   vaultMeta(key: string): string | undefined {

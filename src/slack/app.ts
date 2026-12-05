@@ -1,9 +1,9 @@
 import { App, type BlockAction, type ButtonAction, LogLevel } from '@slack/bolt';
 import { parseScheduledRun } from '../scheduler/slack-trigger.js';
 import type { ChatPort, IncomingMessage, Logger } from '../sessions/manager.js';
+import { transcribeAudio, type VoiceOptions } from '../web/voice.js';
 import { sendWithFallback } from './format.js';
 import { StreamError, type StreamPort } from './reply.js';
-import { transcribeAudio, type VoiceOptions } from './voice.js';
 
 /** A tap on one of tara's buttons (action ids start with `tara:`). */
 export interface ButtonTap {
