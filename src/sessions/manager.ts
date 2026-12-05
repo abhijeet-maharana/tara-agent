@@ -6,7 +6,7 @@ import {
   type RunContext,
   wantsPermissionPrompts,
 } from '../bridge/bridge.js';
-import type { HostConfig, Project } from '../config/schema.js';
+import type { HostConfig, Project, RemoteMcpServer } from '../config/schema.js';
 import { memoryBlock } from '../memory/memory.js';
 import { buildAgyArgs } from '../runner/agy.js';
 import { buildClaudeArgs } from '../runner/args.js';
@@ -77,6 +77,8 @@ export interface ManagerDeps {
   threads?: Threads;
   /** Approval buttons, permission prompts and file uploads (tara's MCP tools). */
   bridge?: Bridge;
+  /** The project's remote MCP servers from the Vault page (src/vault/mcp-servers.ts). */
+  remoteMcpServers?: (project: string) => Record<string, RemoteMcpServer>;
   env?: NodeJS.ProcessEnv;
   log?: Logger;
   newSessionId?: () => string;
@@ -141,7 +143,7 @@ export class SessionManager {
 
     // "stop" stops whatever runs in this thread (a chat turn or a job) right away.
     if (isStopRequest(text)) {
-      if (!this.threads.stop(key)) await reply('Nothing is running in this thread.');
+      if (!this.threads.stop(key)) await reply('Nothing is running in this session.');
       return;
     }
 
@@ -276,7 +278,7 @@ export class SessionManager {
     );
     if (result === 'running') await reply(`🔄 *${job.name}* is already running.`);
     else if (result === 'started' && !ownThread)
-      await reply(`▶️ Started *${job.name}*. It runs in a conversation of its own (Sessions, or the Inbox).`);
+      await reply(`▶️ Started *${job.name}*. It runs in a session of its own (see Sessions or the Inbox).`);
   }
 
   /** Stops every running turn (used on shutdown). */
@@ -330,6 +332,8 @@ export class SessionManager {
       jobId,
     };
     const bridged = this.deps.bridge?.open(bridgeContext);
+    const remoteServers = this.deps.remoteMcpServers?.(name) ?? {};
+    const remote = Object.keys(remoteServers).length ? remoteServers : undefined;
     const appendSystemPrompt = [
       identityPrompt(host.agentName),
       BASE_PROMPT,
@@ -399,6 +403,7 @@ export class SessionManager {
             partialMessages: true,
           }),
         agy: agy && { mcpConfig: bridged?.mcpConfigPath, settings: agy.settings },
+        mcpServers: remote,
         cwd: project.dir,
         env,
         prompt,
@@ -490,6 +495,7 @@ export class SessionManager {
             bridge: bridged ? bridgeContext : undefined,
             allowedTools: project.config.allowedTools,
             env,
+            mcpServers: remote,
             reasons,
             channel: msg.channel,
             threadTs: msg.threadTs,
@@ -543,8 +549,7 @@ export class SessionManager {
       default: {
         if (/no conversation found/i.test(o.error ?? '')) {
           store.deleteSession(key);
-          summary =
-            '❌ This thread’s session no longer exists on the host. The next message starts a fresh one.';
+          summary = '❌ This session no longer exists on the host. The next message starts a fresh one.';
         } else {
           summary = `❌ Failed: ${(o.error ?? 'unknown error').slice(0, 800)}`;
         }

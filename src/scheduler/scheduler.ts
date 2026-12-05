@@ -106,6 +106,8 @@ export interface SchedulerDeps {
   probe?: (url: string) => Promise<boolean>;
   /** A run acting on an approved card stopped before it finished (`Approvals.unfinished`). */
   unfinished?: JobRunnerDeps['unfinished'];
+  /** The project's remote MCP servers from the Vault page, for every run. */
+  remoteMcpServers?: JobRunnerDeps['remoteMcpServers'];
 }
 
 interface Entry {
@@ -196,6 +198,17 @@ export class Scheduler implements JobControl {
       const key = jobKey(project, job.id);
       return slot === undefined ? [] : [{ id: job.id, key, slot, firstSeen: this.deps.store.firstSeen(key) }];
     });
+  }
+
+  /** The names of the project's jobs' own MCP servers (a Vault page server may not take one). */
+  jobServerNames(project: string): string[] {
+    return [
+      ...new Set(
+        [...this.entries.values()]
+          .filter((e) => e.scheduled.project.config.name === project)
+          .flatMap((e) => Object.keys(e.scheduled.job.mcpServers ?? {})),
+      ),
+    ];
   }
 
   agyPermissions(project: string, id: string): AgyPermissions | undefined {
@@ -588,6 +601,7 @@ export class Scheduler implements JobControl {
         gate: this.deps.gate,
         probe: this.deps.probe,
         unfinished: this.deps.unfinished,
+        remoteMcpServers: this.deps.remoteMcpServers,
         onWait: (waitingFor) => this.stages.set(key, waitingFor ? { waitingFor } : { startedAt: this.now() }),
       },
       named,

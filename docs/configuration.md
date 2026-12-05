@@ -85,7 +85,13 @@ Every setting tara-agent reads, plus the job conventions, approval tools, queues
 
 ## Jobs
 
-`<repo>/.tara/jobs.json`, reloaded within 30 seconds of a change:
+`<repo>/.tara/jobs.json`, reloaded within 30 seconds of a change. **Most jobs need only `skill` and `cron`**; every other key below is optional and has a sensible default.
+
+```json
+{ "jobs": [{ "skill": "order-sla-report", "cron": "45 10 * * *" }] }
+```
+
+A fuller file:
 
 ```json
 {
@@ -173,7 +179,7 @@ Every run happens in a **dashboard thread** of its project (`web-<project>`). It
 Other rules:
 
 - **Every slot runs at most once**, even across restarts. A job added while tara-agent was down doesn't run for past slots.
-- **Watching live:** the run's session page (Sessions, the Home page's running job, or the Inbox's runs list) shows its steps and text live, then the whole transcript, the files it sent, and a **Reply** box (an unlocked browser) that continues the session. A run that replies nothing keeps its thread, with the steps it took, its session, a `🔇 … · nothing to report` status line and a line saying Claude wrote no reply.
+- **Watching live:** the run's session page (Sessions, or the Inbox's "Running now" line and runs list) shows its steps and text live, then the whole transcript, the files it sent, and a **Reply** box (an unlocked browser) that continues the session. A run that replies nothing keeps its thread, with the steps it took, its session, a `🔇 … · nothing to report` status line and a line saying Claude wrote no reply.
 - **Results:** shown on the run's page and in the Inbox's **Runs** list (*needs you*, *failed* or *done*). A single run sends no notification. A job failing over and over (host `attention.urgent`) becomes an urgent item, which is pushed.
 - **Cards** a run leaves wait on the Approvals page. They also show in the run's thread with a **Decide on Approvals** link.
 - **Permission prompts** (which block their run) show in the thread with **Allow / Deny**, tapped on the page (an unlocked browser). A waiting prompt is urgent, so it is pushed.
@@ -292,6 +298,17 @@ Saved website logins that runs sign in with without seeing them (**Vault** page,
 
 Runs of those projects get two tools: `vault_logins` (id, service, account, sites; never a secret) and `vault_sign_in {login, url?}`. tara-agent opens its own tab in the project's Chrome (`.mcp.json` `--browserUrl`), fills each step it finds (account, password, authenticator code, including one-box-per-digit forms), submits, closes the tab and answers `signed-in`, `already-signed-in`, `captcha`, `needs-code`, `failed` or `wrong-site`. The session then holds in the shared Chrome, so the run reloads its own tab. A failed login waits 30 minutes for a person. See [security.md](security.md#vault-saved-logins).
 
+### Remote MCP servers
+
+The Vault page's **MCP servers** section adds an MCP server to a project without editing a file: a name, its address, the transport (Streamable HTTP, or SSE for older servers), an optional **bearer token** (sent as `Authorization: Bearer …`) and an on/off switch. Every run of the project gets the servers that are on, next to tara's own server: chat turns, job runs and their steps, and learning turns, on both harnesses (agy gets the address as `serverUrl`). **Test** connects with the saved address and token and lists the server's tools.
+
+- **Needs the vault on** (`TARA_VAULT_KEY`): the token is sealed with that key, like a login's password. Adding, changing, testing and deleting need an unlocked browser from another device; the page and `GET /vault/mcp` never show a token. Changes are in the Vault page's log.
+- **Remote servers only.** A server that starts a command (stdio) goes in the project's `.mcp.json` or a job's `mcpServers`, where it is reviewed in git.
+- **No OAuth.** A headless run can't finish an OAuth sign-in, so a server that needs one doesn't work here; use one that takes an API token.
+- **Addresses:** https, or plain http only to this machine, a private network or the tailnet (e.g. `http://desk.example.ts.net:9000/mcp`). No user or password in the address: use the token field.
+- **Names:** lowercase letters, digits, `_` and `-`; never `tara`, a name in the project's `.mcp.json`, or a name one of its jobs gives its own server.
+- A token the current key can't open (the key was changed) is left out of runs with a warning in the log.
+
 ## Approval tools
 
 Every run gets tara-agent's own MCP server alongside the repo's `.mcp.json` servers:
@@ -368,7 +385,7 @@ Approved drafts are sent through queues declared in `<repo>/.tara/queues.json`:
 
 **When items run**
 
-- One batch at a time per queue, oldest approval first. With `"reorder": true`, a person sets the order on the **Queue** page instead (drag a row, or **Top**, **↑**, **↓**, **Bottom** per item). Items approved after a move go to the end, unless they carry a `priority`: those go ahead of the first approved item ranked lower (or unranked). In a queue with `alternate`, an item moves among items of its own kind, because kinds take turns.
+- One batch at a time per queue, oldest approval first. With `"reorder": true`, a person sets the order on the **Approvals → Queued** tab instead (drag a row, or **Top**, **↑**, **↓**, **Bottom** per item). Items approved after a move go to the end, unless they carry a `priority`: those go ahead of the first approved item ranked lower (or unranked). In a queue with `alternate`, an item moves among items of its own kind, because kinds take turns.
 - `windows`: items run only while their window is open. `slots`: one batch per cron slot instead, rotating through the `alternate` kinds.
 - `fills`: instead of windows or slots, the queue runs only in the slots of the named queue that it leaves empty (nothing of its own due), e.g. `"channel": { "executor": { "skill": "publisher" }, "fills": "content" }` posts only on `content` slots with no approved item waiting. The filled queue must have `slots`.
 - `caps` (per day, per rolling week) and `gapMinutes` limit how fast items go out.
@@ -398,14 +415,14 @@ An item whose run started but never reported it (a restart mid-send, a run that 
 
 Open the HTTP address in a browser. Every page also answers JSON to tools.
 
-- **Home** (`/`): what's running, what needs attention (waiting approvals, failing or paused jobs), upcoming and recent runs. If a project has a `.tara/quotes.txt` (one line each; blank lines, `#` comments and a leading `- ` or `- [ ] ` are ignored), one line from all of them shows under the title, picked at random each time the page is opened or refreshed by hand (the 60 s auto-refresh keeps it). The file is read on every visit, so edits need no restart.
+- **Inbox** (`/`, and `/inbox` for the installed app): the start page. What's running (with Claude usage), what needs you in three tiers, the job runs of the last 3 days, what's coming up, which model does what (folded), and the chat box; see [Installed app](#installed-app). If a project has a `.tara/quotes.txt` (one line each; blank lines, `#` comments and a leading `- ` or `- [ ] ` are ignored), one line from all of them shows under the title, picked at random each time the page is opened. The file is read on every visit, so edits need no restart.
 - **Approvals** (`/approvals`): cards waiting for a person, and decisions from the last 30 days. Deciding needs the browser unlocked once on `/unlock` with `TARA_ADMIN_TOKEN`, from a device other than the server.
-- **Queue** (`/queue`): approved drafts waiting to run, in run order with the next slot or window. Each queue with `"reorder": true` has its own section (per kind with `alternate`), shown even when empty, with how many cards wait for approval. Drag a row (mouse or touch) or use **Top** / **↑** / **↓** / **Bottom** to choose what goes out first; **Cancel** drops one. Reordering needs the unlocked browser. Other queues are listed read-only under **Other queues**.
+- **Approvals → Queued** (`/queue`): approved drafts waiting to run, in run order with the next slot or window. Each queue with `"reorder": true` has its own section (per kind with `alternate`), shown even when empty, with how many cards wait for approval. Drag a row (mouse or touch) or use **Top** / **↑** / **↓** / **Bottom** to choose what goes out first; **Cancel** drops one. Reordering needs the unlocked browser. Other queues are listed read-only under **Other queues**.
 - **Jobs** (`/jobs`): every job, failing first, with schedule, recent results, **Run now**, **Pause** / **Resume**, and run history.
 - **Jobs → Timeline** (`/schedule`): a day's timeline with each job's planned length, queue slots, overlaps and free windows.
 - **Sessions** (`/sessions`, `/sessions/<id>`): every thread and job run, with full transcripts and tool calls.
 - **Runs** (`/runs/<id>`): one run's status, reply and script output.
-- **Vault** (`/vault`, with `TARA_VAULT_KEY`): saved website logins (no secrets shown), add, change, show (logged) and delete from an unlocked browser, logins from projects' `.tara/logins.json` not saved yet, and the log of every sign-in, reveal and change. See [Vault](#vault).
+- **Vault** (`/vault`, with `TARA_VAULT_KEY`): saved website logins (no secrets shown), add, change, show (logged) and delete from an unlocked browser, logins from projects' `.tara/logins.json` not saved yet, remote MCP servers per project (with a Test button), and the log of every sign-in, reveal and change. See [Vault](#vault) and [Remote MCP servers](#remote-mcp-servers).
 - **Code** (`/code`): uncommitted changes, diffs, file browser and search. See [code-view.md](code-view.md).
 - **Browsers** (`/browsers`): each Chrome in host `browsers` (up or not, version, open tabs, which projects' chats and jobs use it), then per project **the logins its browser needs**, from its `.tara/logins.json`: service, account, how it signs in, and the jobs and chats that used its sites over the last 30 days (read from the transcripts' browser tool calls). Sites opened in two or more sessions that no login or `public` entry covers are listed under it, so a missing login shows up; every site opened is folded below. **Logins more than one project needs** lists the same service and account in several projects: each Chrome profile those projects get must be signed in to it. The first visit after a restart reads every recent transcript, so the lists may be short for a minute.
 
@@ -421,7 +438,7 @@ Open the HTTP address in a browser. Every page also answers JSON to tools.
 
   `sites` are hosts; `*.example.com` covers example.com and its subdomains. `public` lists hosts the runs open that need no login.
 
-- **Health** (`/health`): is everything working? Every `health.intervalMinutes` tara-agent checks itself (the internet: whether the Claude API or GitHub answers; the Claude login, Claude runs ending in errors, the usage limit, runs stuck past `stuckMinutes`, disk, memory and load, each Chrome), each project's jobs (a jobs file that didn't load, a failing streak, a scheduled slot that never started or never finished), and each project's own `healthUrl` (or whether its dashboard answers). **Needs you** lists what is red or amber; below it every source with its checks, then every change of state over the last 7 days. The sidebar badge and Home count red checks; `GET /attention` lists them as `health` items.
+- **Health** (`/health`): is everything working? Every `health.intervalMinutes` tara-agent checks itself (the internet: whether the Claude API or GitHub answers; the Claude login, Claude runs ending in errors, the usage limit, runs stuck past `stuckMinutes`, disk, memory and load, each Chrome), each project's jobs (a jobs file that didn't load, a failing streak, a scheduled slot that never started or never finished), and each project's own `healthUrl` (or whether its dashboard answers). **Needs you** lists what is red or amber; below it every source with its checks, then every change of state over the last 7 days. The sidebar badge counts red checks; `GET /attention` lists them as `health` items.
 
   **Trends** (`/health/trends?days=7|14|30`): against the same number of days before, runs and failure rate, typical job length, API-equivalent cost and how many checks were up; runs per day by result and cost per day by project; the Claude usage window per hour; a jobs table (runs, failures, typical and slowest-5% length, whether the last 3 days ran longer, cost; failing or slowing jobs first); uptime strips of every check that had trouble; the machine's load, memory and disk (sampled every 5 minutes); and, when tara-agent runs in a VM whose host reports (`POST /vmhost/metrics`), the host's CPU temperature, the VM's share of its CPU and its memory. Every bar and line has a hover tip and a **Table** view.
 

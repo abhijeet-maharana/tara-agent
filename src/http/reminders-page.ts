@@ -89,7 +89,7 @@ export function remindersPage(
   });
   const body = `${STYLE}${pageHead(
     'Reminders',
-    'Reminders come as a push notification and a thread here at their time, with no Claude run. Tasks (▶️) start one run in a fresh thread at their time, then are gone. To add either, ask in a chat: "remind me on the 19th of every month to file GSTR-3B", "tomorrow at 9, post the weekly summary".',
+    'Reminders come as a push notification and a session here at their time, with no Claude run. Tasks (▶️) start one run in a new session at their time, then are gone. To add either, ask in a chat: "remind me on the 19th of every month to file GSTR-3B", "tomorrow at 9, post the weekly summary".',
   )}${sections.join('')}`;
   return layout(ctx, 'Reminders', 'Reminders', body, { refresh: true, script: SCRIPT });
 }

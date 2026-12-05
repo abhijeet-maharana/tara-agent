@@ -475,7 +475,7 @@ describe('SessionManager', () => {
     const { chat, calls, manager } = setup();
     await manager.handle(msg('stop'));
     expect(calls).toHaveLength(0);
-    expect(chat.texts()).toEqual(['Nothing is running in this thread.']);
+    expect(chat.texts()).toEqual(['Nothing is running in this session.']);
   });
 
   it('tells you a message waits for the running turn, then runs it next', async () => {

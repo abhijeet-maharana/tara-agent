@@ -1,7 +1,7 @@
 import type { QueueConfig } from '../config/schema.js';
 import { nextRun } from '../scheduler/queues.js';
 import type { Item } from '../store/store.js';
-import { kindLabel, mediaHtml } from './approvals.js';
+import { kindLabel, mediaHtml, queueTabs } from './approvals.js';
 import { type DashboardContext, esc, layout, md, pageHead, projectTag, relative, when } from './dashboard.js';
 
 /**
@@ -39,7 +39,7 @@ document.addEventListener('click', async (e) => {
   if (b.dataset.fold !== undefined) { const r = b.closest('.row'); b.setAttribute('aria-expanded', r.classList.toggle('open')); return; }
   if (b.dataset.move) { b.disabled = true; return moveTo(b.dataset.move, b.dataset.to); }
   if (b.dataset.cancel) {
-    if (!(await ask('Cancel "' + b.dataset.title + '"?', 'It will not run. Jarvis can propose it again.', 'Cancel it', true))) return;
+    if (!(await ask('Cancel "' + b.dataset.title + '"?', 'It will not run. ' + AGENT + ' can propose it again.', 'Cancel it', true))) return;
     try { await post('/items/' + b.dataset.cancel + '/cancel'); toast('Cancelled'); reload(); } catch (err) { toast(err.message, { error: true }); }
   }
 });
@@ -289,8 +289,8 @@ export function queuePage(ctx: DashboardContext, data: QueueData): string {
     ctx,
     'Queue',
     'Queue',
-    `${CSS}${pageHead('Queue', 'Approved drafts, in the order each queue runs them. Drag a row or use the arrows to choose what goes out first.')}
-${data.canDecide ? '' : '<div class="lock">This browser can look but not reorder. <a href="/unlock">Unlock it</a> once with the approvals key (only from your own phone or computer, never from Jarvis).</div>'}
+    `${CSS}${pageHead('Approvals', 'Approved drafts, in the order each queue sends them. Drag a row or use the arrows to choose what goes out first.')}${queueTabs(data.project)}
+${data.canDecide ? '' : '<div class="lock">This browser can look but not reorder. <a href="/unlock">Unlock it</a> once with the approvals key (only from your own phone or computer).</div>'}
 ${projectChips ? `<div class="toolbar"><div class="chips">${projectChips}</div></div>` : ''}
 ${ordered.join('') || '<div class="empty">No queue is set to be reordered. Add <code>"reorder": true</code> to a queue in its project\'s <code>.tara/queues.json</code>.</div>'}
 ${others.length ? `<details class="others"${othersStale ? ' open' : ''}><summary>Other queues · ${othersCount} approved, run in approval order</summary>${others.map(section).join('')}</details>` : ''}`,

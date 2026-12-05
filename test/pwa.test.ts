@@ -250,6 +250,26 @@ describe('app routes', () => {
     expect(html).toContain('rel="manifest"');
   });
 
+  it('folds several red health checks into one card and keeps the chat box last, outside the refreshed list', async () => {
+    const health = (name: string) =>
+      item({ key: `health:${name}:1`, kind: 'health', title: `${name} has a problem`, url: '/health' });
+    const { base } = await start({
+      startChat: async () => ({ channel: 'web-shop', ts: '1.000001' }),
+      attention: async () => ({ items: [item({}), health('Disk'), health('Cloudflare')], notes: [] }),
+    });
+    const html = await (
+      await fetch(`${base}/inbox`, { headers: { accept: 'text/html', ...unlocked } })
+    ).text();
+    expect(html).toContain('2 health checks failing');
+    expect(html).toContain('Disk · Cloudflare');
+    expect(html).not.toContain('Disk has a problem');
+    expect(html).toContain('2 need you');
+    const live = html.indexOf('id="inbox-live"');
+    const runs = html.indexOf('<h2>Runs</h2>');
+    expect(live).toBeGreaterThan(-1);
+    expect(html.indexOf('id="chat"')).toBeGreaterThan(runs);
+  });
+
   it('starts a chat, and shows it starting until its session exists', async () => {
     const asked: string[] = [];
     const { base, store } = await start({

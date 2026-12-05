@@ -60,6 +60,16 @@ export const mcpServerSchema = z.object({
 });
 export type McpServer = z.infer<typeof mcpServerSchema>;
 
+/** A remote MCP server added on the Vault page, in Claude's `--mcp-config` shape. */
+export interface RemoteMcpServer {
+  type: 'http' | 'sse';
+  url: string;
+  headers?: Record<string, string>;
+}
+
+/** Any MCP server a run gets next to tara's: a job's own (stdio) or a remote one. */
+export type RunMcpServer = McpServer | RemoteMcpServer;
+
 /**
  * One step of a job: a fresh session of the job's harness and model that runs before the main prompt,
  * with the job's MCP servers but no chat tools. Its reply goes into the main prompt. What it does is
@@ -315,7 +325,7 @@ export const hostConfigSchema = z.object({
     .default({ retryAfterFailureMinutes: 30, maxSignInsPerHour: 4 }),
   /**
    * The dashboard's address as the owner opens it, for links to runs (e.g. in pull requests).
-   * Unset: `http://<this machine's name>:<http.port>` (e.g. http://jarvis:4000 over Tailscale).
+   * Unset: `http://<this machine's name>:<http.port>` (e.g. http://desk:4000 over Tailscale).
    */
   dashboardUrl: z.string().url().optional(),
   /** Minimum gap between edits of the live status message. */
@@ -339,7 +349,7 @@ export const hostConfigSchema = z.object({
       allowFrom: z.array(z.string()).default(['127.0.0.0/8', '::1/128']),
       /**
        * Extra host names the dashboard is opened by, when bound beyond localhost. IP addresses,
-       * `localhost`, one-word names (`jarvis`), Tailscale names (`*.ts.net`) and the host of
+       * `localhost`, one-word names (`desk`), Tailscale names (`*.ts.net`) and the host of
        * `dashboardUrl` are always accepted; any other name in a request's Host is refused, which stops
        * DNS-rebinding pages from reaching the API.
        */

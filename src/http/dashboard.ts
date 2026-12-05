@@ -1,6 +1,6 @@
 import type { Project } from '../config/schema.js';
 import type { JobInfo } from '../scheduler/scheduler.js';
-import type { Item, SessionOverview, StoredRun } from '../store/store.js';
+import type { SessionOverview, StoredRun } from '../store/store.js';
 import { formatDuration } from '../web/format.js';
 import { cronText } from './cron-text.js';
 import { SWITCHER_CSS, TOKENS } from './look.js';
@@ -96,12 +96,6 @@ export const lengthOff = (planned: number | undefined, typical: number | undefin
   planned !== undefined && typical !== undefined && Math.abs(planned - typical) >= Math.max(5, planned * 0.5);
 
 /** A repo whose uncommitted changes have waited since an old last commit. */
-export interface StaleRepo {
-  name: string;
-  title: string;
-  files: number;
-  lastCommit: number;
-}
 
 /** How much of Claude's usage window is used, from the CLI's last report or the latest run. */
 export interface HomeUsage {
@@ -118,25 +112,13 @@ export interface HomeUsage {
 
 export interface HomeData {
   jobs: JobView[];
-  /** Latest job runs that did something (not "nothing to do"), one per job, newest first. */
-  latest: StoredRun[];
-  /** Runs in the last 24 hours that found nothing to do. */
-  quietRuns: number;
-  /** Waiting approval cards. */
-  pending: Item[];
   usage?: HomeUsage;
-  /** Repos with uncommitted changes and an old last commit (Code page). */
-  staleRepos?: StaleRepo[];
   uptimeSeconds: number;
   now: number;
   /** Which model does what (Models section); see modelUses. */
   models?: ModelUse[];
   /** Host `claude.effort`, shown next to the models. */
   effort?: string;
-  /** Red Health checks other than jobs (Home lists failing jobs itself); undefined when the page is off. */
-  health?: { problems: Array<{ name: string; where: string }>; watch: number };
-  /** One line from the projects' `.tara/quotes.txt`, picked at random for this visit (see quotes.ts). */
-  quote?: string;
   /**
    * Every run working now (`Activity`): jobs and their steps, chat turns (replies on the dashboard,
    * notes, decisions, scheduled tasks), learning turns. Undefined: only jobs are known.
@@ -400,7 +382,7 @@ const STATE: Record<JobState, { label: string; tone: string; card: string }> = {
 /** What a busy job that hasn't started waits for, in words. */
 export const waitText = (j: Pick<JobInfo, 'waitingFor' | 'locks'>) =>
   j.waitingFor === 'thread'
-    ? 'waiting for the reply working in its thread'
+    ? 'waiting for a reply still running in its session'
     : j.waitingFor === 'lock'
       ? `waiting for ${j.locks?.length ? j.locks.join(', ') : 'its locks'}`
       : 'waiting for a free job slot';
@@ -500,10 +482,9 @@ a.row:hover{border-color:var(--border-light);background:var(--card-hover)}.row .
 .fold-btn{all:unset;cursor:pointer;display:flex;gap:8px;align-items:baseline;min-width:0}
 .fold-btn::before{content:'▸';color:var(--text-dim);flex:none;transition:transform .15s}.open>* .fold-btn::before,.open .fold-btn::before{transform:rotate(90deg)}
 .fold-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
-.live .steps{list-style:none;margin:10px 0 0;padding:0;font-size:13px;display:grid;gap:3px;max-height:360px;overflow:auto}
-.live .steps li{display:flex;gap:10px;overflow-wrap:anywhere}.live .steps li.sub{padding-left:22px}.live .steps li.error{color:var(--red)}.live .steps li.running{color:var(--accent)}
-.live .steps .at{flex:none;min-width:58px;color:var(--text-dim);font-variant-numeric:tabular-nums}
-.live .live-text{margin:10px 0 0;white-space:pre-wrap;font-size:13px;color:var(--text-dim);max-height:180px;overflow:auto}.card[id]{scroll-margin-top:72px}
+.title-row{display:flex;align-items:flex-start;gap:12px}.title-row h1{flex:1;min-width:0;overflow-wrap:anywhere}.title-row .btn{flex:none;margin-top:4px}.msg .said{white-space:pre-wrap}.msg.live{border-left:3px solid var(--green)}.msg.live .who{display:flex;align-items:center;gap:6px}.msg.live .who b{color:var(--text-heading)}.msg.live .stop{margin-left:auto;min-height:26px;padding:2px 10px}
+.pulse{color:var(--green);animation:pulse 1.2s ease-in-out infinite}@keyframes pulse{50%{opacity:.25}}.msg.pending{opacity:.85}
+.card[id]{scroll-margin-top:72px}
 .card{background:var(--card-bg);border:1px solid var(--border);border-left:3px solid var(--rc,var(--border-light));border-radius:var(--radius);padding:13px 15px;margin-bottom:10px}
 .card.bad{--rc:var(--red)}.card.warn{--rc:var(--amber)}.card.ok{--rc:var(--green)}.card.accent{--rc:var(--accent)}
 .card-head{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}.card-head .grow{flex:1;min-width:0}
@@ -538,13 +519,14 @@ table.md th,table.md td{border:1px solid var(--border);padding:5px 9px;text-alig
 table.md th{background:var(--bg);color:var(--text-heading);font-weight:600}hr.md{border:0;border-top:1px solid var(--border);margin:12px 0}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .pager{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:16px 0 4px;font-size:13px}
-.composer{position:sticky;bottom:12px;z-index:5;margin:18px 0 6px;background:var(--card-bg);border:1px solid var(--border-light);border-radius:14px;padding:10px 12px 8px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
+.composer{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:5;margin:18px 0 6px;background:var(--card-bg);border:1px solid var(--border-light);border-radius:14px;padding:10px 12px 8px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
 .composer:focus-within{border-color:var(--accent)}
 .composer textarea{display:block;width:100%;min-height:44px;max-height:40vh;border:0;background:transparent;color:var(--text);font:inherit;font-size:15px;line-height:1.45;resize:none;outline:none;padding:2px 0}
 .composer-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:6px;font-size:12px;color:var(--text-dim)}
 .composer-bar .btn{min-width:84px;justify-content:center}
 .msg{margin:10px 0;padding:10px 12px;border-radius:var(--radius);background:var(--card-bg);border:1px solid var(--border);overflow-wrap:anywhere;font-size:14px}
-.msg.user{border-left:3px solid var(--accent)}.msg .who{font-size:12px;color:var(--text-dim);margin-bottom:4px}
+.msg.user{border-left:3px solid var(--accent)}.msg.me{margin-left:auto;max-width:85%;width:fit-content;min-width:min(260px,100%);background:var(--accent-dim);border:1px solid var(--accent);border-radius:14px 14px 4px 14px}.msg.me .who{color:var(--accent)}.msg.me details{margin-top:6px;font-size:12px;color:var(--text-dim)}
+.msg.claude{border-radius:14px 14px 14px 4px;border-left:3px solid var(--green)}.msg.claude .who{color:var(--green);font-weight:600}.msg .who{font-size:12px;color:var(--text-dim);margin-bottom:4px}
 .tool{margin:6px 0;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card-bg)}.tool.err summary{color:var(--red)}
 .toasts{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);display:grid;gap:8px;z-index:30;max-width:calc(100% - 32px)}
 .toast{display:flex;align-items:center;gap:12px;background:var(--card-bg);border:1px solid var(--border-light);border-radius:var(--radius);padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
@@ -553,7 +535,7 @@ table.md th{background:var(--bg);color:var(--text-heading);font-weight:600}hr.md
 .dialog{width:100%;max-width:440px;background:var(--card-bg);border:1px solid var(--border-light);border-radius:14px;padding:20px;display:grid;gap:12px;box-shadow:0 20px 50px rgba(0,0,0,.4)}
 .dialog h2{margin:0;font-size:17px;color:var(--text-heading)}.dialog p{margin:0;color:var(--text-dim);font-size:14px}.dialog .input{min-width:0;width:100%}
 /* Inbox (http/inbox.ts) and the chat boxes' mic */
-.inbox-chat{position:static;margin:18px 0}.chat-project{min-width:0;max-width:55%;padding:4px 8px;font-size:13px}
+.inbox-chat{margin:22px 0 0}.chat-project{min-width:0;max-width:55%;padding:4px 8px;font-size:13px}
 .btn[hidden]{display:none}.inbox-runs li{min-width:0}.inbox-runs a{flex-wrap:nowrap;min-width:0}.inbox-runs .tag,.inbox-runs a>.dim{flex:none}.inbox-runs .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 details.later{margin:4px 0 16px}details.later>summary{margin-bottom:8px}
 .mic.on{color:var(--red)}
@@ -565,6 +547,7 @@ details.later{margin:4px 0 16px}details.later>summary{margin-bottom:8px}
 .input{min-width:0;width:100%}.row{flex-wrap:wrap}.fields{grid-template-columns:1fr}
 .jobs-filters .chips{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 -16px;padding:0 16px;max-width:calc(100% + 32px)}.jobs-filters .chips::-webkit-scrollbar{display:none}
 .jobs-filters .chips>*{flex:none}.jobs-filters .toolbar{flex-direction:column;align-items:stretch}
+.composer textarea,.chat-project{font-size:16px}.inbox-runs a{min-height:44px;font-size:14px}.later>summary{padding:10px 0}
 [data-card] .card-head>.actions{width:100%}[data-card] .card-head>.actions .btn{flex:1;justify-content:center;min-height:40px}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 `;
@@ -604,6 +587,8 @@ const post = async (url, body) => {
   return j;
 };
 const reload = () => setTimeout(() => location.reload(), 900);
+// The agent's name, for page scripts' messages.
+const AGENT = document.body.dataset.agent || 'The agent';
 // The installed app (http/pwa.ts): notifications and the offline page. Service workers need HTTPS.
 if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
 const TEXT = {
@@ -632,17 +617,8 @@ document.querySelector('.menu-btn')?.addEventListener('click', (e) => {
   const open = document.querySelector('.sidebar').classList.toggle('open');
   e.currentTarget.setAttribute('aria-expanded', open);
 });
-// The Home quote changes when the page is opened or refreshed by hand, not on the auto-refresh.
-const quote = document.querySelector('.quote-text');
-try {
-  const kept = sessionStorage.getItem('tara-quote');
-  if (quote && kept && sessionStorage.getItem('tara-auto-reload')) quote.textContent = kept;
-  sessionStorage.removeItem('tara-auto-reload');
-  if (quote) sessionStorage.setItem('tara-quote', quote.textContent);
-} catch {}
 if (document.body.dataset.refresh) setInterval(() => {
   if (document.hidden || document.querySelector('.overlay, details[open], .input:focus, .toast, .dragging')) return;
-  try { sessionStorage.setItem('tara-auto-reload', '1'); } catch {}
   location.reload();
 }, 60000);
 `;
@@ -728,7 +704,6 @@ export const jobViewTabs = (view: JobsView, project?: string) => {
 };
 
 export type Page =
-  | 'Home'
   | 'Inbox'
   | 'Approvals'
   | 'Queue'
@@ -772,31 +747,31 @@ export function layout(
 ): string {
   const waiting = ctx.waiting ?? 0;
   const failing = ctx.failing ?? 0;
-  const nav = (
-    [
-      ['/', 'Home', '🏠', 0, ''],
-      ['/inbox', 'Inbox', '📥', 0, ''],
-      ['/approvals', 'Approvals', '✅', waiting, 'waiting for a decision'],
-      ['/queue', 'Queue', '📤', 0, ''],
-      ['/jobs', 'Jobs', '⏱️', failing, 'failing jobs'],
-      ['/sessions', 'Sessions', '💬', 0, ''],
-      ...(ctx.reminders ? ([['/reminders', 'Reminders', '⏰', 0, '']] as const) : []),
-      ...(ctx.code ? ([['/code', 'Code', '📝', 0, '']] as const) : []),
-      ...(ctx.browsers ? ([['/browsers', 'Browsers', '🌐', 0, '']] as const) : []),
-      ...(ctx.vault ? ([['/vault', 'Vault', '🔐', 0, '']] as const) : []),
-      ...(ctx.data ? ([['/data', 'Data', '🗄️', 0, '']] as const) : []),
-      ...(ctx.unhealthy !== undefined
-        ? ([['/health', 'Health', '❤️', ctx.unhealthy, 'health problems']] as const)
-        : []),
-    ] as const
-  )
-    .map(
-      ([href, label, icon, badge, hint]) =>
-        `<a href="${href}" class="nav-item${label === active ? ' on' : ''}"${label === active ? ' aria-current="page"' : ''}><span aria-hidden="true">${icon}</span><span>${label}</span>${
-          badge ? `<span class="badge" title="${badge} ${hint}">${badge}</span>` : ''
-        }</a>`,
-    )
-    .join('');
+  type NavItem = readonly [href: string, label: Page, icon: string, badge: number, hint: string];
+  // The pages used every day; the rest sit under "More".
+  const main: NavItem[] = [
+    ['/', 'Inbox', '📥', 0, ''],
+    ['/approvals', 'Approvals', '✅', waiting, 'waiting for a decision'],
+    ['/jobs', 'Jobs', '⏱️', failing, 'failing jobs'],
+    ['/sessions', 'Sessions', '💬', 0, ''],
+  ];
+  const more: NavItem[] = [
+    ...(ctx.unhealthy !== undefined
+      ? [['/health', 'Health', '❤️', ctx.unhealthy, 'health problems'] as const]
+      : []),
+    ...(ctx.reminders ? [['/reminders', 'Reminders', '⏰', 0, ''] as const] : []),
+    ...(ctx.code ? [['/code', 'Code', '📝', 0, ''] as const] : []),
+    ...(ctx.browsers ? [['/browsers', 'Browsers', '🌐', 0, ''] as const] : []),
+    ...(ctx.vault ? [['/vault', 'Vault', '🔐', 0, ''] as const] : []),
+    ...(ctx.data ? [['/data', 'Data', '🗄️', 0, ''] as const] : []),
+  ];
+  // The Queue is the Approvals page's "Queued" tab, so it marks Approvals.
+  const on = (label: Page) => label === active || (label === 'Approvals' && active === 'Queue');
+  const link = ([href, label, icon, badge, hint]: NavItem) =>
+    `<a href="${href}" class="nav-item${on(label) ? ' on' : ''}"${on(label) ? ' aria-current="page"' : ''}><span aria-hidden="true">${icon}</span><span>${label}</span>${
+      badge ? `<span class="badge" title="${badge} ${hint}">${badge}</span>` : ''
+    }</a>`;
+  const nav = `${main.map(link).join('')}${more.length ? `<div class="nav-group">More</div>${more.map(link).join('')}` : ''}`;
   // Each project's app pages, under the project's title; the tab script marks the current one.
   const tabs = tabbed(ctx.projects)
     .map((p) => {
@@ -820,7 +795,7 @@ export function layout(
 <meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="${esc(ctx.agentName)}">
 <title>${esc(title)} · ${esc(ctx.agentName)}</title>
-<style>${CSS}</style></head><body${opts.refresh ? ' data-refresh="1"' : ''}><div class="shell">
+<style>${CSS}</style></head><body data-agent="${esc(ctx.agentName)}"${opts.refresh ? ' data-refresh="1"' : ''}><div class="shell">
 <aside class="sidebar"><div class="brand"><span class="mark" aria-hidden="true">${esc(ctx.agentName.slice(0, 1).toUpperCase())}</span><span>${esc(ctx.agentName)}</span>
 <button type="button" class="menu-btn" aria-label="Menu" aria-expanded="false">${
     waiting + failing ? `<span class="badge">${waiting + failing}</span>` : ''
@@ -838,11 +813,6 @@ export const section = (title: string, body: string, opts: { sub?: string; more?
   `<section class="section"><div class="sec-head"><h2>${esc(title)}</h2>${opts.sub ? `<span>${esc(opts.sub)}</span>` : ''}${
     opts.more ?? ''
   }</div>${body}</section>`;
-
-const stat = (label: string, value: string | number, tone = '', href = '') =>
-  href
-    ? `<a class="stat ${tone}" href="${href}"><b>${esc(value)}</b><span>${esc(label)}</span></a>`
-    : `<div class="stat ${tone}"><b>${esc(value)}</b><span>${esc(label)}</span></div>`;
 
 /** "every 10m", for the frequent jobs line. */
 const every = (ms: number) => `every ${span(Math.round(ms / 60_000))}`;
@@ -928,21 +898,27 @@ function modelsSection(models: ModelUse[], effort?: string): string {
         )}</span></span><code>${esc(m.model)}</code></li>`,
     )
     .join('');
-  return section('Models', `<ul class="timeline models">${rows}</ul>`, {
-    sub: effort
+  // Folded: it's for looking up, not for every visit.
+  return `<details class="later models-box"><summary>Models <span class="dim">· ${esc(
+    effort
       ? `effort ${effort} unless a job sets its own`
       : "each model's default effort unless a job sets its own",
-  });
+  )}</span></summary><ul class="timeline models">${rows}</ul></details>`;
 }
 
-export function homePage(ctx: DashboardContext, data: HomeData): string {
+/** The start page's status parts (src/http/inbox.ts): what runs now, what comes up, which model does what. */
+export interface HomeParts {
+  /** "Running now", "Waiting to start", uptime, jobs on and Claude usage, in one bar. */
+  nowbar: string;
+  /** The next scheduled runs, frequent jobs on one line each. */
+  coming: string;
+  /** Which model does what, folded. */
+  models: string;
+}
+
+export function homeParts(ctx: DashboardContext, data: HomeData): HomeParts {
   const { jobs, now } = data;
-  // Notices only tell: one line for them, kept out of the counts and the cards to start with.
-  const pending = data.pending.filter((i) => i.kind !== 'notice');
-  const notices = data.pending.length - pending.length;
-  const runWaits = (i: Item) => i.mode === 'resume' && Boolean(i.jobId);
   const tz = ctx.timeZone;
-  const failing = jobs.filter((j) => jobState(j) === 'failing');
   const paused = jobs.filter((j) => !j.enabled);
   const running = jobs.filter((j) => j.running && !j.waitingFor);
   const waitingJobs = jobs.filter((j) => j.running && j.waitingFor);
@@ -951,7 +927,6 @@ export function homePage(ctx: DashboardContext, data: HomeData): string {
     .filter((j) => j.enabled && j.nextRun && j.everyMs === undefined)
     .sort((a, b) => (a.nextRun?.getTime() ?? 0) - (b.nextRun?.getTime() ?? 0))
     .slice(0, 8);
-  const names = new Map(jobs.map((j) => [`${j.project}:${j.id}`, j.name]));
   const uptime = span(Math.floor(data.uptimeSeconds / 60));
 
   // Every run working now (chats and learning turns too), each linking to its live session; a started
@@ -969,114 +944,21 @@ export function homePage(ctx: DashboardContext, data: HomeData): string {
   const waitingLinks = waitingJobs
     .map((j) => `<a href="/jobs#${anchor(j)}" title="${esc(waitText(j))}">${esc(j.name)}</a>`)
     .join(', ');
+  const usage = data.usage;
+  const usageText = usage
+    ? ` · <span class="${usage.share >= 0.9 ? 'bad' : usage.share >= 0.7 ? 'warn' : ''}">Claude usage ${Math.round(
+        usage.share * 100,
+      )}% (${esc(
+        usage.asOf !== undefined
+          ? `as of ${relative(usage.asOf, now)}`
+          : usage.resetsAt
+            ? `resets ${clock(usage.resetsAt, tz)}`
+            : (USAGE_WINDOW[usage.window ?? ''] ?? 'current window'),
+      )})</span>`
+    : '';
   const nowbar = `<div class="nowbar${busy ? ' live' : ''}"><b>${
     busy ? `● Running now: ${runningLinks}` : '○ Nothing running'
-  }</b>${waitingJobs.length ? `<span>⏳ Waiting to start: ${waitingLinks}</span>` : ''}<span class="dim">· up ${uptime} · ${jobs.length - paused.length} of ${jobs.length} jobs on</span></div>`;
-
-  const waiting = ctx.waiting ?? pending.length;
-  const usage = data.usage;
-  const usageStat = usage
-    ? stat(
-        `Claude usage · ${
-          usage.asOf !== undefined
-            ? `as of ${relative(usage.asOf, now)}`
-            : usage.resetsAt
-              ? `resets ${clock(usage.resetsAt, tz)}`
-              : (USAGE_WINDOW[usage.window ?? ''] ?? 'current window')
-        }`,
-        `${Math.round(usage.share * 100)}%`,
-        usage.share >= 0.9 ? 'bad' : usage.share >= 0.7 ? 'warn' : 'ok',
-      )
-    : '';
-  const stats = `<div class="stats">${stat('Waiting approvals', waiting, waiting ? 'warn' : 'ok', '/approvals')}${stat(
-    'Failing jobs',
-    failing.length,
-    failing.length ? 'bad' : 'ok',
-    '/jobs?state=failing',
-  )}${usageStat}</div>`;
-
-  // Waiting cards per project: what kinds, and how long the oldest has waited.
-  const byProject = new Map<string, Item[]>();
-  for (const item of pending) byProject.set(item.project, [...(byProject.get(item.project) ?? []), item]);
-  const approvalRows = [...byProject.entries()]
-    .sort((a, b) => b[1].length - a[1].length)
-    .map(([project, items]) => {
-      const kinds = new Map<string, number>();
-      for (const i of items) kinds.set(i.kind, (kinds.get(i.kind) ?? 0) + 1);
-      const sorted = [...kinds.entries()].sort((a, b) => b[1] - a[1]);
-      const shown = sorted.slice(0, 4).map(([k, n]) => plural(n, k));
-      if (sorted.length > 4) shown.push(`${sorted.slice(4).reduce((t, [, n]) => t + n, 0)} more`);
-      const oldest = Math.min(...items.map((i) => i.createdAt));
-      return `<a class="row" href="/approvals?project=${esc(project)}"><span class="dot warn"></span><span class="grow"><b class="title">${esc(
-        projectTitle(ctx, project),
-      )}: ${items.length} waiting</b><span class="meta"><span>${esc(shown.join(' · '))}</span><span>oldest ${esc(
-        relative(oldest, now).replace(' ago', ''),
-      )}</span></span></span><span class="dim">Approvals →</span></a>`;
-    });
-
-  const health = data.health;
-  const healthRows = health?.problems.length
-    ? [
-        `<a class="row" href="/health"><span class="dot bad"></span><span class="grow"><span class="title">${esc(
-          health.problems.length === 1
-            ? `${health.problems[0]?.name} has a problem`
-            : `${health.problems.length} health problems`,
-        )}</span><span class="meta"><span>${esc(
-          health.problems
-            .slice(0, 4)
-            .map((p) => (health.problems.length === 1 ? p.where : `${p.name} (${p.where})`))
-            .join(' · '),
-        )}</span></span></span><span class="dim">Health →</span></a>`,
-      ]
-    : [];
-  const attention = [
-    ...healthRows,
-    ...approvalRows,
-    ...(data.staleRepos ?? []).map(
-      (r) =>
-        `<a class="row" href="/code/${encodeURIComponent(r.name)}"><span class="dot warn"></span><span class="grow"><span class="title">${esc(r.title)}: ${r.files} ${
-          r.files === 1 ? 'file' : 'files'
-        } uncommitted</span><span class="meta"><span>last commit ${esc(relative(r.lastCommit, now))}</span></span></span><span class="dim">Code →</span></a>`,
-    ),
-    ...(notices
-      ? [
-          `<a class="row" href="/approvals#fyi"><span class="dot dim"></span><span class="grow"><span class="title">${notices} ${
-            notices === 1 ? 'notice' : 'notices'
-          } to glance at</span><span class="meta"><span>for your information, nothing to decide</span></span></span><span class="dim">See →</span></a>`,
-        ]
-      : []),
-    ...failing.map(
-      (
-        j,
-      ) => `<div class="row"><span class="dot bad"></span><span class="grow"><a class="title" href="/jobs#${anchor(j)}">${esc(j.name)}</a> failed ${esc(
-        relative(j.lastRunAt, now),
-      )}<span class="meta">${projectTag(ctx, j.project)}${
-        failureStreak(j.recent) > 1 ? `<span class="tag bad">${failureStreak(j.recent)} in a row</span>` : ''
-      }${j.lastError ? `<span>${esc(j.lastError.slice(0, 160))}</span>` : ''}</span></span>
-<span class="actions">${j.recent[0] ? `<a class="btn quiet" href="${runHref(j.recent[0])}">See what happened</a>` : ''}${actionButton(j, 'run', 'Run now', 'ghost')}</span></div>`,
-    ),
-    ...paused.map(
-      (j) =>
-        `<div class="row"><span class="dot warn"></span><span class="grow"><a class="title" href="/jobs#${anchor(j)}">${esc(j.name)}</a> is paused<span class="meta">${projectTag(
-          ctx,
-          j.project,
-        )}</span></span><span class="actions">${actionButton(j, 'resume', 'Resume', 'green')}</span></div>`,
-    ),
-  ].join('');
-
-  // The cards to start with: those a paused job run is waiting on, then the oldest.
-  const first = [...pending]
-    .sort((a, b) => Number(runWaits(b)) - Number(runWaits(a)) || a.createdAt - b.createdAt)
-    .slice(0, 3)
-    .map(
-      (i) =>
-        `<a class="row" href="/approvals?project=${esc(i.project)}#item-${esc(i.id)}"><span class="dot warn"></span><span class="grow"><span class="title">${esc(
-          i.title,
-        )}</span><span class="meta">${projectTag(ctx, i.project)}<span>${esc(plural(1, i.kind))}</span>${
-          runWaits(i) ? '<span class="tag warn">a run is waiting</span>' : ''
-        }<span>${esc(relative(i.createdAt, now))}</span></span></span></a>`,
-    )
-    .join('');
+  }</b>${waitingJobs.length ? `<span>⏳ Waiting to start: ${waitingLinks}</span>` : ''}<span class="dim">· up ${uptime} · ${jobs.length - paused.length} of ${jobs.length} jobs on${usageText}</span></div>`;
 
   const coming =
     upcoming.length || frequent.length
@@ -1099,42 +981,11 @@ export function homePage(ctx: DashboardContext, data: HomeData): string {
           .join('')}</ul>`
       : '<div class="empty">Nothing scheduled.</div>';
 
-  const quiet = data.quietRuns
-    ? `<li class="free"><span class="when"></span><span>${data.quietRuns} more ${
-        data.quietRuns === 1 ? 'run' : 'runs'
-      } in the last 24 hours found nothing to do</span></li>`
-    : '';
-  const ran =
-    data.latest.length || quiet
-      ? `<ul class="timeline">${data.latest
-          .map((r) => {
-            const line = headline(r);
-            return `<li><span class="when">${esc(relative(r.startedAt, now))}</span><span class="what"><a href="${runHref(r)}">${esc(
-              names.get(`${r.project}:${r.jobId}`) ?? r.jobId,
-            )}</a>${line ? `<span class="line" title="${esc(line)}">${esc(line)}</span>` : ''}</span>${runTag(r.status)}</li>`;
-          })
-          .join('')}${quiet}</ul>`
-      : '<div class="empty">No runs yet.</div>';
-
-  return layout(
-    ctx,
-    'Home',
-    'Home',
-    `${pageHead(ctx.agentName, `${esc(when(now, tz))} · times in ${esc(tz)}`)}${
-      data.quote
-        ? `<p class="quote"><span aria-hidden="true">✨</span> <span class="quote-text">${esc(data.quote)}</span></p>`
-        : ''
-    }${nowbar}${stats}
-${section(
-  'Needs attention',
-  attention ? `<div class="todo">${attention}</div>` : '<div class="clear">✓ Nothing needs attention.</div>',
-)}
-${first ? section('Start with these', `<div class="todo">${first}</div>`, { more: '<a class="more" href="/approvals">All approvals →</a>' }) : ''}
-${section('Just ran', ran, { more: '<a class="more" href="/jobs">All jobs →</a>' })}
-${section('Coming up', coming, { more: '<a class="more" href="/schedule">Timeline →</a>' })}
-${modelsSection(data.models ?? [], data.effort)}`,
-    { refresh: true },
-  );
+  return {
+    nowbar,
+    coming: section('Coming up', coming, { more: '<a class="more" href="/schedule">Timeline →</a>' }),
+    models: modelsSection(data.models ?? [], data.effort),
+  };
 }
 
 const STATE_ORDER: Record<JobState, number> = {
@@ -1417,11 +1268,12 @@ export function sessionsPage(
       // A chat's title is its message's first line (tara-agent adds context around it).
       const message = promptTitle(opts.preview?.(s.project, s.sessionId));
       const title =
-        kind === 'job'
+        s.title ??
+        (kind === 'job'
           ? (jobName ?? 'A job run with no record (stopped before it finished?)')
-          : (message ?? '(no message yet)');
+          : (message ?? '(no message yet)'));
       // What happened: a job run's first line, or "a reply" when the last turn was one in its thread.
-      const line = kind === 'job' && run ? (run.jobId ? headline(run) : 'Last: a reply in its thread') : '';
+      const line = kind === 'job' && run ? (run.jobId ? headline(run) : 'Last: a reply in its session') : '';
       const running = opts.runningThreads?.has(s.threadKey);
       const key = dayOf(at);
       const heading = key !== lastDay ? `<h3 class="day" data-day>${esc(dayLabel(key, at))}</h3>` : '';
@@ -1456,7 +1308,7 @@ ${run && !running ? `<span>${formatDuration(run.endedAt - run.startedAt)}</span>
     ctx,
     'Sessions',
     'Sessions',
-    `${pageHead('Sessions', 'Chats and job runs, newest first. Open one to read the whole conversation.')}
+    `${pageHead('Sessions', 'Chats and job runs, newest first. Open one to read all of it.')}
 <div class="toolbar"><div class="chips">${
       ctx.projects.length > 1
         ? chips('project', [
@@ -1525,6 +1377,13 @@ function entryHtml(e: TranscriptEntry, timeZone: string): string {
       ? `<details><summary>Context it was given (${chat.context.split('\n').length} lines)</summary>${md(chat.context)}</details>`
       : '';
     if (chat) rest = chat.message;
+    // tara-agent adds the run's folders after the message: folded with the context.
+    const cut = sender ? rest.search(/\n+Your folders:\n/) : -1;
+    const folders =
+      cut >= 0
+        ? `<details><summary>Folders it was given</summary>${md(rest.slice(cut).trim())}</details>`
+        : '';
+    if (cut >= 0) rest = rest.slice(0, cut);
     const found = script
       ? `<details><summary>What the check before the run found</summary><pre>${esc(script[2])}</pre></details>`
       : '';
@@ -1535,10 +1394,12 @@ function entryHtml(e: TranscriptEntry, timeZone: string): string {
         : 'The job’s instructions';
       return `<div class="msg user"><div class="who">Prompt${time}</div>${found}<details><summary>${what} (${rest.split('\n').length} lines)</summary>${md(rest)}</details></div>`;
     }
-    return `<div class="msg user"><div class="who">${sender ? 'Message' : 'Prompt'}${time}</div>${found}${context}${md(rest)}</div>`;
+    if (sender)
+      return `<div class="msg user me"><div class="who">You${time}</div>${found}<div class="said-body">${md(rest)}</div>${context}${folders}</div>`;
+    return `<div class="msg user"><div class="who">Prompt${time}</div>${found}${md(rest)}</div>`;
   }
   if (e.kind === 'assistant')
-    return `<div class="msg"><div class="who">Claude${time}</div>${md(e.text)}</div>`;
+    return `<div class="msg claude"><div class="who">Claude${time}</div>${md(e.text)}</div>`;
   return `<details class="tool${e.isError ? ' err' : ''}"><summary>${e.isError ? '❌' : '🔧'} ${esc(e.summary)}${time}</summary>
 <pre>${esc(e.input)}</pre>${e.result !== undefined ? `<div class="sub">Result</div><pre>${esc(e.result)}</pre>` : ''}</details>`;
 }
@@ -1564,10 +1425,16 @@ export function sessionPage(
     voice?: boolean;
     /** tara-agent's own posts in the thread, with their buttons (src/http/thread.ts). */
     notes?: { html: string; script?: string };
+    /** This browser may rename the conversation (`POST /sessions/<id>/title`). */
+    canRename?: boolean;
   } = {},
 ): string {
   const { run, running } = opts;
-  const title = opts.jobName ?? (entries ? promptTitle(firstPrompt(entries)) : undefined) ?? 'Conversation';
+  const title =
+    session?.title ??
+    opts.jobName ??
+    (entries ? promptTitle(firstPrompt(entries)) : undefined) ??
+    'Conversation';
   const project = session?.project ?? run?.project;
   const status = running
     ? '<span class="tag">● running</span>'
@@ -1586,24 +1453,24 @@ export function sessionPage(
     !running && run?.error && FAILED.includes(run.status)
       ? `<article class="card bad spaced"><div class="title">Error</div><pre>${esc(run.error)}</pre></article>`
       : '';
-  // What the run came to, first: its whole reply.
+  // What a job's run came to, first: its whole reply. A chat's reply is already its last message.
   const result =
-    !running && run?.output?.trim()
+    !running && run?.output?.trim() && (run.jobId || opts.jobName || !entries?.length)
       ? `<article class="card spaced${FAILED.includes(run.status) ? ' bad' : ''}"><div class="title">Result <span class="dim">${esc(when(run.endedAt, ctx.timeZone))}</span></div>${md(run.output)}</article>`
       : '';
-  const body = entries?.length
-    ? section('Conversation', entries.map((e) => entryHtml(e, ctx.timeZone)).join(''), {
-        sub: `${entries.filter((e) => e.kind === 'tool').length} steps`,
-      })
-    : `<div class="empty">${running ? 'The conversation shows here as the run writes it; reload to see more.' : 'No transcript for this session on this machine (old, or run on another CLI).'}</div>`;
-  // While it runs: its steps and the end of what it is writing, polled; the page reloads when it ends.
-  const live = running
-    ? `<section class="card accent live" id="live" data-session="${esc(sessionId)}" aria-live="polite"><div class="card-head"><div class="grow"><div class="title">● Working <span class="dim" id="live-clock"></span></div><div class="meta" id="live-meta">Connecting…</div></div>${
-        opts.canStop
-          ? '<div class="actions"><button type="button" class="btn danger" id="live-stop">Stop</button></div>'
-          : '<div class="actions"><a class="btn quiet" href="/unlock" title="Unlock this browser to stop runs from here">Unlock to stop</a></div>'
-      }</div><ol class="steps" id="live-steps"></ol><pre class="live-text" id="live-text" hidden></pre></section>`
-    : '';
+  // The end of the conversation, as in a chat: messages sent from this page (shown at once, before the run
+  // reads them) and, while a turn runs, Claude's reply as it is written (CHAT_SCRIPT fills #live).
+  const tail = `<div id="chat-tail" data-session="${esc(sessionId)}"${opts.canStop || opts.canSay ? ' data-stop="1"' : ''}${
+    running || !opts.jobName ? ' data-end="1"' : ''
+  }>${running ? `<section class="msg claude live" id="live" data-session="${esc(sessionId)}" aria-live="polite"></section>` : ''}</div>`;
+  // #entries is the transcript; while a turn runs, CHAT_SCRIPT adds what the run writes to it.
+  const list = `<div id="entries">${(entries ?? []).map((e) => entryHtml(e, ctx.timeZone)).join('')}</div>`;
+  const body =
+    entries?.length || running
+      ? section('Conversation', list + tail, {
+          sub: `${(entries ?? []).filter((e) => e.kind === 'tool').length} steps`,
+        })
+      : `<div class="empty">No transcript for this session on this machine (old, or run on another CLI).</div>${tail}`;
   const files = opts.files?.length
     ? `<article class="card spaced"><div class="title">Files</div><ul class="md">${opts.files
         .map(
@@ -1618,8 +1485,8 @@ export function sessionPage(
       ? ''
       : opts.canSay
         ? `<form class="composer" id="say" data-session="${esc(sessionId)}"><label class="sr-only" for="say-text">Reply</label>
-<textarea id="say-text" name="text" rows="1" placeholder="${running ? 'Reply… read when the current turn ends (type stop to stop it)' : 'Reply to continue this conversation…'}" required></textarea>
-<div class="composer-bar"><span>⌘/Ctrl + Enter to send</span><span class="actions">${
+<textarea id="say-text" name="text" rows="1" enterkeyhint="send" placeholder="${running ? 'Reply… read when the current turn ends (type stop to stop it)' : 'Reply to continue this session…'}" required></textarea>
+<div class="composer-bar"><span class="send-hint">Enter to send · Shift + Enter for a new line</span><span class="actions">${
             opts.voice
               ? '<button type="button" class="btn quiet mic" data-mic aria-label="Record a voice note" title="Record a voice note">🎤</button>'
               : ''
@@ -1629,44 +1496,18 @@ export function sessionPage(
     ctx,
     title,
     'Sessions',
-    `${pageHead(title)}${head}${opts.notes?.html ?? ''}${error}${live}${result}${files}${body}${say}`,
+    `${opts.canRename ? `<header class="page-head title-row"><h1 id="session-title">${esc(title)}</h1><button type="button" class="btn quiet" id="rename" data-session="${esc(sessionId)}" data-title="${esc(session?.title ?? '')}" title="Rename this conversation">✏️ Rename</button></header>` : pageHead(title)}${head}${opts.notes?.html ?? ''}${error}${result}${files}${body}${say}`,
     {
       script:
         [
-          running ? LIVE_SCRIPT : session ? WATCH_SCRIPT : '',
-          opts.canSay ? SAY_SCRIPT : '',
+          running || session ? CHAT_SCRIPT : '',
+          opts.canRename ? RENAME_SCRIPT : '',
           opts.canSay && opts.voice ? MIC_SCRIPT : '',
           opts.notes?.script ?? '',
         ].join('') || undefined,
     },
   );
 }
-
-/** The session page's reply box: posts `/sessions/<id>/say`, then reloads to show the turn running. */
-const SAY_SCRIPT = `
-(() => {
-  const form = document.getElementById('say');
-  if (!form) return;
-  const box = form.querySelector('textarea');
-  const fit = () => { box.style.height = 'auto'; box.style.height = box.scrollHeight + 'px'; };
-  box.addEventListener('input', fit);
-  box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) form.requestSubmit(); });
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const text = box.value.trim();
-    if (!text) return;
-    const button = form.querySelector('button');
-    button.disabled = true;
-    try {
-      await post('/sessions/' + encodeURIComponent(form.dataset.session) + '/say', { text });
-      box.value = '';
-      fit();
-      toast('Sent');
-      setTimeout(() => location.reload(), 1500);
-    } catch (err) { toast(err.message, { error: true }); button.disabled = false; }
-  });
-})();
-`;
 
 /**
  * The mic button of a chat box (`[data-mic]`): records a voice note, sends it to `POST /voice`, and
@@ -1714,79 +1555,183 @@ export const MIC_SCRIPT = `
 })();
 `;
 
-/**
- * An idle session's page: polls `/sessions/<id>/live` and reloads when a turn starts (a card decision,
- * this page's own reply box), so the live card shows without a manual reload. It waits
- * while the reply box holds a draft, so nothing typed is lost.
- */
-const WATCH_SCRIPT = `
+/** The session page's Rename: asks for a name, `POST /sessions/<id>/title`; an empty name clears it. */
+const RENAME_SCRIPT = `
 (() => {
-  const id = document.querySelector('[data-session]')?.dataset.session;
-  if (!id) return;
-  const url = '/sessions/' + encodeURIComponent(id) + '/live';
-  let misses = 0;
-  async function poll() {
+  const b = document.getElementById('rename');
+  b?.addEventListener('click', async () => {
+    const name = prompt('Name this session (empty: back to its first message)', b.dataset.title || document.getElementById('session-title').textContent);
+    if (name === null) return;
     try {
-      const r = await fetch(url);
-      const j = await r.json();
-      const draft = document.getElementById('say-text');
-      if (j.running && !(draft && draft.value.trim())) return location.reload();
-      misses = 0;
-    } catch { if (++misses > 20) return; }
-    setTimeout(poll, document.hidden ? 15000 : 4000);
-  }
-  setTimeout(poll, 4000);
+      await post('/sessions/' + encodeURIComponent(b.dataset.session) + '/title', { text: name });
+      location.reload();
+    } catch (err) { toast(err.message, { error: true }); }
+  });
 })();
 `;
 
-/** The running session's live card: polls `/sessions/<id>/live`, Stop posts `/sessions/<id>/stop`. */
-const LIVE_SCRIPT = `
+/**
+ * A session page as a chat. A message sent from the reply box shows at once at the end of the
+ * conversation (kept in sessionStorage until the page's transcript has it, so a reload keeps it), and
+ * Claude's reply grows below it as it is written: `/sessions/<id>/live` is polled every second while a
+ * turn runs (every 3 s while idle), with no reload, so a draft is never lost. When the turn ends the page
+ * reloads once to show the finished transcript, scrolled to the end. Stop posts `/sessions/<id>/stop`.
+ */
+const CHAT_SCRIPT = `
 (() => {
-  const box = document.getElementById('live');
-  if (!box) return;
-  const url = '/sessions/' + encodeURIComponent(box.dataset.session);
-  const $ = (id) => document.getElementById(id);
+  const tail = document.getElementById('chat-tail');
+  if (!tail) return;
+  const id = tail.dataset.session;
+  const url = '/sessions/' + encodeURIComponent(id);
+  const key = 'tara:pending:' + id;
+  const toEnd = () => requestAnimationFrame(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  const nearEnd = () => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 200;
   const fmt = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's'; };
-  let started = 0, misses = 0;
-  setInterval(() => { if (started) $('live-clock').textContent = fmt(Date.now() - started); }, 1000);
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; };
+
+  // Messages sent from here that the transcript doesn't show yet.
+  // Letters and digits only: markdown on the page changes the rest (links, **, line breaks).
+  const plain = (t) => (t || '').toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, '');
+  const said = () => [...document.querySelectorAll('.msg.me .said-body')].map((m) => plain(m.textContent));
+  let pending = [];
+  try { pending = JSON.parse(sessionStorage.getItem(key) || '[]'); } catch {}
+  const seen = said();
+  pending = pending.filter((p) => Date.now() - p.at < 15 * 60000 && !seen.some((t) => t.includes(plain(p.text).slice(0, 80))));
+  const save = () => { try { sessionStorage.setItem(key, JSON.stringify(pending)); } catch {} };
+  save();
+  const bubble = (p) => {
+    const m = el('div', 'msg user me pending');
+    m.append(el('div', 'who', 'You · ' + (p.state || 'sent')), el('div', 'said said-body', p.text));
+    return m;
+  };
+  for (const p of pending) tail.append(bubble(p));
+
+  // Claude's reply, live.
+  let box = document.getElementById('live');
+  let started = 0, misses = 0, timer, waitUntil = 0, wasRunning = Boolean(box);
+  const part = (name) => box.querySelector('[data-l="' + name + '"]');
+  function make() {
+    if (box && box.dataset.built) return;
+    if (!box) { box = el('section', 'msg claude live'); box.id = 'live'; box.setAttribute('aria-live', 'polite'); }
+    box.dataset.built = '1';
+    box.innerHTML = '<div class="who"><span class="pulse">●</span> <b>Claude</b> <span data-l="state">is thinking…</span> <span class="dim" data-l="clock"></span>'
+      + (tail.dataset.stop ? '<button type="button" class="btn quiet stop" data-l="stop">Stop</button>' : '<a class="btn quiet stop" href="/unlock" title="Unlock this browser to stop runs from here">Unlock to stop</a>') + '</div>'
+      + '<div class="said" data-l="text" hidden></div>';
+    tail.append(box);
+    part('stop')?.addEventListener('click', async (e) => {
+      if (!(await ask('Stop this run?', 'The work so far stays, and its session says it stopped.', 'Stop', true))) return;
+      e.target.disabled = true;
+      try { await post(url + '/stop'); toast('Stopping…'); }
+      catch (err) { toast(err.message, { error: true }); e.target.disabled = false; }
+    });
+  }
+  setInterval(() => { if (started && box) part('clock').textContent = fmt(Date.now() - started); }, 1000);
+  function render(t) {
+    const follow = nearEnd();
+    started = t.startedAt;
+    const last = t.steps[t.steps.length - 1];
+    const text = part('text');
+    const lastReply = [...document.querySelectorAll('.msg.claude')].pop();
+    const shown = t.text && lastReply && plain(lastReply.textContent).includes(plain(t.text).slice(0, 80));
+    text.hidden = !t.text || shown;
+    text.textContent = t.text;
+    part('state').textContent = t.text ? 'is writing…' : last && last.state === 'running' ? '· ' + last.text : 'is thinking…';
+    if (follow) toEnd();
+  }
+  // The conversation while a turn runs: the page is read again every 3 s and what is new in the
+  // transcript is added (a tool call whose result came in is replaced), so steps open like any other.
+  // Entries already shown stay as they are, open or not.
+  const entries = document.getElementById('entries');
+  let syncing = false, synced = 0;
+  async function sync() {
+    if (!entries || syncing || Date.now() - synced < 3000) return;
+    syncing = true;
+    synced = Date.now();
+    try {
+      const r = await fetch(location.pathname, { headers: { accept: 'text/html' } });
+      const fresh = r.ok && new DOMParser().parseFromString(await r.text(), 'text/html').getElementById('entries');
+      if (!fresh) return;
+      const follow = nearEnd();
+      const now = [...entries.children], next = [...fresh.children];
+      next.forEach((n, i) => {
+        const old = now[i];
+        if (!old) return entries.append(n);
+        if (old.tagName === 'DETAILS' && old.open) n.open = true;
+        if (old.outerHTML !== n.outerHTML) old.replaceWith(n);
+      });
+      const seenNow = said();
+      for (const m of tail.querySelectorAll('.msg.pending')) {
+        const t = plain(m.querySelector('.said-body')?.textContent).slice(0, 80);
+        if (seenNow.some((s) => s.includes(t))) m.remove();
+      }
+      if (follow) toEnd();
+    } catch {} finally { syncing = false; }
+  }
   async function poll() {
+    let running = false;
     try {
       const r = await fetch(url + '/live');
       const j = await r.json();
       if (!r.ok) throw new Error(j.error);
-      if (!j.running) return location.reload();
       misses = 0;
-      const t = j.task;
-      started = t.startedAt;
-      $('live-meta').textContent = t.stepCount + (t.stepCount === 1 ? ' step' : ' steps') + (t.stepCount > t.steps.length ? ' · the latest ' + t.steps.length + ' shown' : '');
-      const list = $('live-steps');
-      const atEnd = list.scrollTop + list.clientHeight >= list.scrollHeight - 8;
-      list.replaceChildren(...t.steps.map((s) => {
-        const li = document.createElement('li');
-        li.className = s.state + (s.depth ? ' sub' : '');
-        const at = document.createElement('span');
-        at.className = 'at';
-        at.textContent = fmt(s.at - t.startedAt);
-        li.append(at, (s.state === 'error' ? '✗ ' : s.state === 'running' ? '… ' : '') + s.text);
-        return li;
-      }));
-      if (atEnd) list.scrollTop = list.scrollHeight;
-      $('live-text').hidden = !t.text;
-      $('live-text').textContent = t.text;
+      running = j.running;
+      if (running) {
+        wasRunning = true;
+        make();
+        render(j.task);
+        sync();
+      } else if (wasRunning || (box && Date.now() > waitUntil)) {
+        // The turn ended (or never started): show the finished transcript, at the end.
+        sessionStorage.setItem('tara:to-end', id);
+        return location.reload();
+      }
     } catch {
-      $('live-meta').textContent = 'Lost touch with the run; retrying…';
-      if (++misses > 20) return;
+      if (box) part('state').textContent = '· lost touch with the run; retrying…';
+      if (++misses > 30) return;
     }
-    setTimeout(poll, document.hidden ? 10000 : 2500);
+    clearTimeout(timer);
+    timer = setTimeout(poll, document.hidden ? 10000 : running || box ? 1000 : 3000);
   }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { clearTimeout(timer); poll(); } });
+
+  // The reply box: the message shows at once, then Claude's bubble.
+  const form = document.getElementById('say');
+  if (form) {
+    const box2 = form.querySelector('textarea');
+    const fit = () => { box2.style.height = 'auto'; box2.style.height = box2.scrollHeight + 'px'; };
+    box2.addEventListener('input', fit);
+    box2.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      // Enter sends, on every device; Shift + Enter is a new line.
+      if (!e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+    });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const text = box2.value.trim();
+      if (!text) return;
+      const p = { text, at: Date.now(), state: wasRunning ? 'queued: Claude reads it when this turn ends' : 'sent' };
+      const m = bubble(p);
+      tail.insertBefore(m, wasRunning ? null : box && box.isConnected ? box : null);
+      box2.value = '';
+      fit();
+      toEnd();
+      try {
+        await post(url + '/say', { text });
+        pending.push(p);
+        save();
+        if (!wasRunning) { waitUntil = Date.now() + 60000; make(); toEnd(); clearTimeout(timer); poll(); }
+      } catch (err) {
+        m.remove();
+        box2.value = text;
+        fit();
+        toast(err.message, { error: true });
+      }
+    });
+  }
+
+  if (sessionStorage.getItem('tara:to-end') === id || tail.dataset.end) { sessionStorage.removeItem('tara:to-end'); toEnd(); }
+  if (box) make();
   poll();
-  const stop = $('live-stop');
-  stop?.addEventListener('click', async () => {
-    if (!(await ask('Stop this run?', 'The work so far stays, and its thread says it stopped.', 'Stop', true))) return;
-    stop.disabled = true;
-    try { await post(url + '/stop'); toast('Stopping…'); }
-    catch (err) { toast(err.message, { error: true }); stop.disabled = false; }
-  });
 })();
 `;
 

@@ -91,6 +91,8 @@ export interface SessionOverview extends SessionRow {
   lastRun?: StoredRun;
   /** The job whose thread this is, when any run in it belongs to a job (a reply in a job's thread too). */
   jobId?: string;
+  /** Its name (thread_titles), when it has one. */
+  title?: string;
 }
 
 export type HealthStatus = 'ok' | 'warn' | 'bad';
@@ -431,7 +433,7 @@ const MIGRATIONS = [
   // long the VM host's keyboard and mouse had been idle, i.e. whether someone was using it.
   `ALTER TABLE host_samples ADD COLUMN swap_used REAL;
    ALTER TABLE vmhost_samples ADD COLUMN idle_sec REAL;`,
-  // A waiting card's chat on the Approvals page: the owner's notes and Jarvis's answers to them.
+  // A waiting card's chat on the Approvals page: the owner's notes and the agent's answers to them.
   `CREATE TABLE item_chat (
      id      INTEGER PRIMARY KEY AUTOINCREMENT,
      item_id TEXT NOT NULL,
@@ -531,6 +533,27 @@ const MIGRATIONS = [
    ALTER TABLE inbox DROP COLUMN mention;
    ALTER TABLE inbox DROP COLUMN files;
    ALTER TABLE health_state DROP COLUMN alerted;`,
+  // A conversation's name, by thread: given by the namer (`auto`, src/web/namer.ts) or by the owner.
+  `CREATE TABLE thread_titles (
+     thread_key TEXT PRIMARY KEY,
+     title      TEXT NOT NULL,
+     by         TEXT NOT NULL,
+     at         INTEGER NOT NULL
+   );`,
+  // Remote MCP servers added on the Vault page (src/vault/mcp-servers.ts), per project; the token is
+  // encrypted with TARA_VAULT_KEY like a login's password.
+  `CREATE TABLE mcp_servers (
+     project    TEXT NOT NULL,
+     name       TEXT NOT NULL,
+     url        TEXT NOT NULL,
+     transport  TEXT NOT NULL,
+     token      TEXT,
+     enabled    INTEGER NOT NULL DEFAULT 1,
+     note       TEXT,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     PRIMARY KEY (project, name)
+   );`,
 ];
 
 /** A browser that asked for Web Push notifications (its PushSubscription). */
@@ -542,6 +565,19 @@ export interface PushSubscriptionRow {
 }
 
 /** A saved login as stored (`secret` is sealed; see vault/crypto.ts). */
+/** A remote MCP server of a project (`mcp_servers`); `token` is sealed with the vault key. */
+export interface McpServerRow {
+  project: string;
+  name: string;
+  url: string;
+  transport: 'http' | 'sse';
+  token?: string;
+  enabled: boolean;
+  note?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface VaultRow {
   /** Short fixed name, e.g. "meesho"; part of the encryption's bound data, so it never changes. */
   id: string;
@@ -968,7 +1004,8 @@ export class Store {
         `SELECT s.thread_key, s.project, s.session_id, s.model, s.started, s.harness, s.created_at, s.updated_at,
            (SELECT COUNT(*) FROM runs x WHERE x.thread_key = s.thread_key) AS turns,
            (SELECT id FROM runs x WHERE x.thread_key = s.thread_key AND x.kind != 'learn' ORDER BY x.started_at DESC LIMIT 1) AS last_run_id,
-           (SELECT job_id FROM runs x WHERE x.thread_key = s.thread_key AND x.job_id IS NOT NULL ORDER BY x.started_at LIMIT 1) AS job_id
+           (SELECT job_id FROM runs x WHERE x.thread_key = s.thread_key AND x.job_id IS NOT NULL ORDER BY x.started_at LIMIT 1) AS job_id,
+           (SELECT title FROM thread_titles t WHERE t.thread_key = s.thread_key) AS title
          FROM sessions s ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
          ORDER BY COALESCE((SELECT MAX(x.started_at) FROM runs x WHERE x.thread_key = s.thread_key), s.updated_at) DESC
          LIMIT ? OFFSET ?`,
@@ -986,7 +1023,33 @@ export class Store {
       turns: r.turns as number,
       lastRun: r.last_run_id ? this.getRun(r.last_run_id as number) : undefined,
       jobId: (r.job_id as string | null) ?? undefined,
+      title: (r.title as string | null) ?? undefined,
     }));
+  }
+
+  /** A thread's name, and who gave it. */
+  threadTitle(threadKey: string): { title: string; by: 'auto' | 'owner' } | undefined {
+    const r = this.db.prepare('SELECT title, by FROM thread_titles WHERE thread_key = ?').get(threadKey) as
+      | { title: string; by: 'auto' | 'owner' }
+      | undefined;
+    return r ? { title: r.title, by: r.by } : undefined;
+  }
+
+  /**
+   * Names a thread. The owner's name replaces any; the namer's (`auto`) never replaces one. No title: the
+   * thread goes back to its first message's line.
+   */
+  setThreadTitle(threadKey: string, title: string | undefined, by: 'auto' | 'owner', at = Date.now()): void {
+    if (!title) {
+      this.db.prepare('DELETE FROM thread_titles WHERE thread_key = ?').run(threadKey);
+      return;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO thread_titles (thread_key, title, by, at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(thread_key) DO ${by === 'owner' ? 'UPDATE SET title = excluded.title, by = excluded.by, at = excluded.at' : 'NOTHING'}`,
+      )
+      .run(threadKey, title, by, at);
   }
 
   /** How many sessions `sessionsOverview` would list without a limit (for its pages). */
@@ -2207,6 +2270,53 @@ export class Store {
       );
   }
 
+  mcpServerRows(project?: string): McpServerRow[] {
+    const rows = (
+      project
+        ? this.db.prepare('SELECT * FROM mcp_servers WHERE project = ? ORDER BY name').all(project)
+        : this.db.prepare('SELECT * FROM mcp_servers ORDER BY project, name').all()
+    ) as Record<string, unknown>[];
+    return rows.map(mcpServerRow);
+  }
+
+  mcpServerRow(project: string, name: string): McpServerRow | undefined {
+    const r = this.db
+      .prepare('SELECT * FROM mcp_servers WHERE project = ? AND name = ?')
+      .get(project, name) as Record<string, unknown> | undefined;
+    return r ? mcpServerRow(r) : undefined;
+  }
+
+  /** Adds or replaces a server (created_at kept). */
+  saveMcpServerRow(r: McpServerRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO mcp_servers (project, name, url, transport, token, enabled, note, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project, name) DO UPDATE SET url = excluded.url, transport = excluded.transport,
+           token = excluded.token, enabled = excluded.enabled, note = excluded.note,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        r.project,
+        r.name,
+        r.url,
+        r.transport,
+        r.token ?? null,
+        r.enabled ? 1 : 0,
+        r.note ?? null,
+        r.createdAt,
+        r.updatedAt,
+      );
+  }
+
+  deleteMcpServerRow(project: string, name: string): boolean {
+    return (
+      Number(
+        this.db.prepare('DELETE FROM mcp_servers WHERE project = ? AND name = ?').run(project, name).changes,
+      ) === 1
+    );
+  }
+
   deleteVaultLogin(id: string): boolean {
     return Number(this.db.prepare('DELETE FROM vault_logins WHERE id = ?').run(id).changes) === 1;
   }
@@ -2244,6 +2354,20 @@ export class Store {
   close(): void {
     this.db.close();
   }
+}
+
+function mcpServerRow(r: Record<string, unknown>): McpServerRow {
+  return {
+    project: r.project as string,
+    name: r.name as string,
+    url: r.url as string,
+    transport: r.transport === 'sse' ? 'sse' : 'http',
+    token: (r.token as string | null) ?? undefined,
+    enabled: r.enabled === 1,
+    note: (r.note as string | null) ?? undefined,
+    createdAt: r.created_at as number,
+    updatedAt: r.updated_at as number,
+  };
 }
 
 function vaultRow(r: Record<string, unknown>): VaultRow {

@@ -160,7 +160,14 @@ describe('runAgy', () => {
       options('echo', {
         systemPrompt: 'Your name is tara.',
         agy: { mcpConfig: mcp, settings: { permissions: { allow: ['mcp(tara_tara/*)'] } } },
-        mcpServers: { browser: { command: 'npx', args: ['mcp'], env: {} } },
+        mcpServers: {
+          browser: { command: 'npx', args: ['mcp'], env: {} },
+          tracker: {
+            type: 'http',
+            url: 'https://mcp.example.com/mcp',
+            headers: { Authorization: 'Bearer t' },
+          },
+        },
       }),
     );
     const seen = JSON.parse(outcome.text);
@@ -169,6 +176,11 @@ describe('runAgy', () => {
     expect(seen.args.slice(-2)).toEqual(['-p', '']);
     expect(JSON.parse(seen.mcp).mcpServers.tara.args).toEqual(['server.js']);
     expect(JSON.parse(seen.mcp).mcpServers.browser).toEqual({ command: 'npx', args: ['mcp'], env: {} });
+    // agy names a remote server's address serverUrl.
+    expect(JSON.parse(seen.mcp).mcpServers.tracker).toEqual({
+      serverUrl: 'https://mcp.example.com/mcp',
+      headers: { Authorization: 'Bearer t' },
+    });
     expect(seen.rules).toBe('Your name is tara.');
     expect(JSON.parse(seen.plugin)).toEqual({ name: 'tara' });
     expect(JSON.parse(seen.settings)).toEqual({ permissions: { allow: ['mcp(tara_tara/*)'] } });

@@ -572,7 +572,7 @@ export class Approvals {
 
   /**
    * One decision on a pending item. Approving seals what was approved; a paused run continues;
-   * Revise on a draft asks Jarvis for a new version and leaves the card waiting for it.
+   * Revise on a draft asks the agent for a new version and leaves the card waiting for it.
    */
   async decide(id: string, d: Decision): Promise<Item> {
     const { store } = this.deps;
@@ -944,7 +944,7 @@ export class Approvals {
     if (item.status !== 'pending') throw new ApprovalError(409, `Already ${item.status}`);
     if (!this.onChat) throw new ApprovalError(503, 'Chat is not running, so the note has nowhere to go');
     const project = this.project(item.project);
-    // A card no run proposed has no thread yet: Jarvis answers in a new `Run <Kind>` one.
+    // A card no run proposed has no thread yet: the agent answers in a new `Run <Kind>` one.
     const { channel, threadTs } = item.threadTs
       ? { channel: item.channel ?? webChannel(project.config.name), threadTs: item.threadTs }
       : await this.openCardThread(project, item);
@@ -1038,7 +1038,7 @@ export class Approvals {
   }
 
   /**
-   * The thread Jarvis acts in on a card no run or chat raised, once a person decides it, asks for a
+   * The thread the agent acts in on a card no run or chat raised, once a person decides it, asks for a
    * revise or sends a note: a `Run <Kind>` message (the only kind tara starts in a channel) with the
    * card's title as its first reply. Kept on the card, so its outcome and later notes go there too.
    */
@@ -1082,7 +1082,7 @@ export class Approvals {
         `[${project.config.name}] item ${item.id}: job ${item.jobId} no longer exists, continuing as a chat`,
       );
     }
-    // Proposed by a project server, not a run: Jarvis acts on it in a new `Run <Kind>` thread.
+    // Proposed by a project server, not a run: the agent acts on it in a new `Run <Kind>` thread.
     const where = item.threadTs
       ? {
           channel: item.channel ?? webChannel(project.config.name),
@@ -1127,13 +1127,13 @@ export class Approvals {
     const threadTs = await openRunThread(chat, channel, item.kind, project.config.words);
     const here = threadUrl?.(channel, threadTs);
     const there = from && threadUrl?.(from.channel, from.threadTs);
-    await chat.post(channel, threadTs, `📝 *${item.title}*${there ? ` · <${there}|earlier thread>` : ''}`);
+    await chat.post(channel, threadTs, `📝 *${item.title}*${there ? ` · <${there}|earlier session>` : ''}`);
     if (from)
       await chat
         .post(
           from.channel,
           from.threadTs,
-          `➡️ Your decision on "${item.title}" continues in ${here ? `<${here}|a new thread>` : 'a new thread'}`,
+          `➡️ Your decision on "${item.title}" continues in ${here ? `<${here}|a new session>` : 'a new session'}`,
         )
         .catch((err: Error) => this.deps.log.warn(`could not link the new thread: ${err.message}`));
     const earlier = from && store.getSession(threadKey(from.channel, from.threadTs));

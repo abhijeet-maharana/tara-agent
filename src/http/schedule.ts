@@ -236,7 +236,7 @@ export function schedulePage(
           s.run
             ? `<a href="${runHref(s.run)}">${runTag(s.run.status)}</a>`
             : live && opts.waiting?.has(`${s.project}:${s.id}`)
-              ? '<span class="tag dim" title="Started on time but waiting for a free job slot, its locks or its thread">⏳ waiting to start</span>'
+              ? '<span class="tag dim" title="Started on time but waiting for a free job slot, its locks or its session">⏳ waiting to start</span>'
               : live
                 ? `<a class="tag" href="${session ? `/sessions/${esc(session)}` : `/jobs#${anchor(s)}`}">● running now</a>`
                 : s.start < now && !s.queue

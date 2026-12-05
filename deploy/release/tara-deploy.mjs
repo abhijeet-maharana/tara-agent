@@ -2,7 +2,7 @@
 /**
  * tara-deploy: deploys one service of a project repo to its host, with automatic rollback.
  *
- *   node deploy/release/tara-deploy.mjs <service> [--repo <dir>] [--config <file>] [--host <ssh host>] [--no-activate]
+ *   node deploy/release/tara-deploy.mjs <service> [--repo <dir>] [--config <file>] [--host <ssh host>] [--no-activate] [--allow-dirty]
  *
  * Reads <repo>/.tara/deploy.json (default repo: the current folder; --config for another file, e.g.
  * deploy/release/tara-agent.json, which deploys tara-agent itself):
@@ -23,9 +23,10 @@
  * rolls back by itself when the new release isn't healthy. The code goes from this machine straight to
  * the release folder.
  *
- * On the host itself (host "local", or this machine's name) nothing goes over ssh, and only committed
- * files are deployed: the host's checkout may be writable by other users (the run user), so a copied
- * path with uncommitted changes stops the deploy.
+ * On the host itself (host "local", or this machine's name) nothing goes over ssh, and by default only
+ * committed files are deployed: the host's checkout may be writable by other users (the run user), so a
+ * copied path with uncommitted changes stops the deploy. `--allow-dirty` deploys them anyway and lists
+ * each one: use it only after reading `git diff` and knowing who made every change.
  */
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -49,8 +50,9 @@ const repo = path.resolve(opt('--repo') ?? '.');
 const hostArg = opt('--host');
 const configFile = path.resolve(repo, opt('--config') ?? path.join('.tara', 'deploy.json'));
 const noActivate = args.includes('--no-activate');
+const allowDirty = args.includes('--allow-dirty');
 const name = args.find((a) => !a.startsWith('--'));
-if (!name) fail('usage: tara-deploy.mjs <service> [--repo <dir>] [--config <file>] [--host <ssh host>] [--no-activate]');
+if (!name) fail('usage: tara-deploy.mjs <service> [--repo <dir>] [--config <file>] [--host <ssh host>] [--no-activate] [--allow-dirty]');
 
 let config;
 try {
@@ -80,7 +82,11 @@ if (local) {
     if (st.status !== 0) fail(`${c.from} is not in a git checkout: on the host itself only committed files are deployed`);
     return st.stdout.split('\n').filter(Boolean).map((line) => `  ${cwd}: ${line}`);
   });
-  if (dirty.length) fail(`Uncommitted changes in what would be deployed; commit them first:\n${dirty.join('\n')}`);
+  if (dirty.length && !allowDirty)
+    fail(
+      `Uncommitted changes in what would be deployed; commit them, or read the diff and pass --allow-dirty:\n${dirty.join('\n')}`,
+    );
+  if (dirty.length) console.log(`→ deploying uncommitted changes (--allow-dirty):\n${dirty.join('\n')}`);
 }
 
 // A command over ssh gets a bare PATH; on macOS that misses Homebrew's node and npm, and /usr/local/bin.

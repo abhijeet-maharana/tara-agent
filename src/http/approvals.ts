@@ -23,6 +23,14 @@ import {
 
 export type ApprovalsTab = 'waiting' | 'done';
 
+/** The Queue page's tabs: the same three as the Approvals page, with "Queued" on. */
+export const queueTabs = (project?: string) => {
+  const q = project ? `project=${encodeURIComponent(project)}` : '';
+  return `<div class="toolbar"><div class="chips"><a class="chip" href="/approvals${q ? `?${q}` : ''}">Waiting</a><a class="chip on" href="/queue${
+    q ? `?${q}` : ''
+  }" aria-current="page">Queued</a><a class="chip" href="/approvals?tab=done${q ? `&${q}` : ''}">Done</a></div></div>`;
+};
+
 export interface ApprovalsData {
   tab: ApprovalsTab;
   project?: string;
@@ -127,14 +135,14 @@ const decide = async (c, option, runNow, session) => {
     const r = await post('/items/' + c.dataset.item + '/decide', { option, fields: editedFields(c), reply, runNow: Boolean(runNow), seen: Number(c.dataset.version), session: mode, secret });
     if (box) box.value = '';
     if (option === 'Revise') {
-      // The card keeps waiting: it shows the request until Jarvis's new version replaces it.
+      // The card keeps waiting: it shows the request until the agent's new version replaces it.
       if (r.item?.updatedAt) c.dataset.version = r.item.updatedAt;
       let note = c.querySelector('.revising');
       if (!note) { note = document.createElement('div'); note.className = 'revising'; c.querySelector('.reply').before(note); }
-      note.textContent = '✏️ Revising: ' + reply + '. Jarvis is on it; this card updates when the new version is ready.';
+      note.textContent = '✏️ Revising: ' + reply + '. ' + AGENT + ' is on it; this card updates when the new version is ready.';
       c.querySelector('[data-reply]').value = '';
       c.querySelectorAll('button').forEach((b, i) => (b.disabled = was[i]));
-      return toast('Sent to Jarvis. The card stays here and updates with the new version.');
+      return toast('Sent to ' + AGENT + '. The card stays here and updates with the new version.');
     }
     toast(option + ': ' + c.dataset.title);
     c.remove();
@@ -151,7 +159,7 @@ document.addEventListener('click', async (e) => {
   if (b.dataset.fold !== undefined) { const c = card(b); const open = c.classList.toggle('open'); b.setAttribute('aria-expanded', open); return; }
   if (b.dataset.expand !== undefined) { const body = card(b).querySelector('.body'); body.classList.toggle('open'); b.textContent = body.classList.contains('open') ? 'Show less' : 'Show all'; return; }
   if (b.dataset.openNote !== undefined) { const c = card(b); c.classList.add('open'); c.querySelector('[data-fold]')?.setAttribute('aria-expanded', 'true'); c.querySelector('[data-reply]').focus(); return; }
-  // A note without a decision: to Jarvis in the card's session, whose page then shows the answer live.
+  // A note without a decision: to the agent in the card's session, whose page then shows the answer live.
   // The card keeps waiting here.
   if (b.dataset.note !== undefined) {
     const c = card(b), box = c.querySelector('[data-reply]'), text = box.value.trim();
@@ -161,7 +169,7 @@ document.addEventListener('click', async (e) => {
       const r = await post('/items/' + c.dataset.item + '/note', { text });
       box.value = '';
       if (r.session) { location.href = r.session; return; }
-      toast('Sent to Jarvis. The answer comes in the thread of this card.');
+      toast('Sent to ' + AGENT + '. The answer shows in the session of this card.');
     } catch (err) { toast(err.message, { error: true }); }
     b.disabled = false;
     return;
@@ -173,7 +181,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (b.dataset.cancel) {
-    if (!(await ask('Cancel "' + b.dataset.title + '"?', 'It will not run. Jarvis can propose it again.', 'Cancel it', true))) return;
+    if (!(await ask('Cancel "' + b.dataset.title + '"?', 'It will not run. ' + AGENT + ' can propose it again.', 'Cancel it', true))) return;
     try { await post('/items/' + b.dataset.cancel + '/cancel'); toast('Cancelled'); reload(); } catch (err) { toast(err.message, { error: true }); }
     return;
   }
@@ -346,7 +354,7 @@ function waitingCard(
           : '',
         `<button type="button" class="btn ${blocking ? 'ghost' : 'quiet'}" data-open-note>${blocking ? 'Fix it…' : item.mode === 'queue' ? 'Revise or ask…' : 'Ask…'}</button>`,
         session
-          ? `<a class="btn quiet" href="${esc(session)}" title="The conversation behind this card, live: watch it and write to Jarvis there">Open session ↗</a>`
+          ? `<a class="btn quiet" href="${esc(session)}" title="The session behind this card, live: watch it and write to ${esc(ctx.agentName)} there">Open session ↗</a>`
           : '',
       ].join('')
     : session
@@ -355,7 +363,9 @@ function waitingCard(
   // Why an option is off, next to it: the checks alone sit inside the folded card.
   const why = blocking
     ? `<div class="why">⛔ ${item.options[0] ? `${esc(item.options[0])} is off: ` : ''}${esc(blockers.join('; '))}.${
-        data.canDecide ? ' Tell Jarvis the fix with <b>Fix it…</b> (it makes a new version), or skip it.' : ''
+        data.canDecide
+          ? ` Tell ${esc(ctx.agentName)} the fix with <b>Fix it…</b> (it makes a new version), or skip it.`
+          : ''
       }</div>`
     : '';
   return `<article class="card item${blocking ? ' bad' : ''}${open ? ' open' : ''}" id="item-${esc(item.id)}" data-item="${esc(item.id)}" data-version="${item.updatedAt}" data-title="${esc(item.title)}"${
@@ -383,18 +393,18 @@ ${
 ${mediaHtml(item)}
 ${item.fields.length ? `<div class="fieldset">${item.fields.map((f) => fieldHtml(f, data.canDecide, item)).join('')}</div>` : ''}
 ${item.checks.length ? `<ul class="checks">${item.checks.map((c) => `<li class="${c.blocking ? 'bad' : 'warn'}">${esc(c.text)}</li>`).join('')}</ul>` : ''}
-${item.reply ? `<div class="revising">✏️ Revising: ${esc(item.reply)}. Jarvis is on it; this card updates when the new version is ready.</div>` : ''}
+${item.reply ? `<div class="revising">✏️ Revising: ${esc(item.reply)}. ${esc(ctx.agentName)} is on it; this card updates when the new version is ready.</div>` : ''}
 ${
   data.canDecide
     ? `<div class="reply"><textarea class="input" data-reply rows="2" placeholder="${
         item.mode === 'queue'
-          ? 'What should change (Revise: Jarvis makes a new version), or a question for Jarvis (Send)'
-          : 'A note or question for Jarvis'
-      }"></textarea><div class="actions"><button type="button" class="btn ghost" data-note title="Goes to Jarvis in the card's session, which then opens; the card keeps waiting">Send</button>${
+          ? `What should change (Revise: ${esc(ctx.agentName)} makes a new version), or a question for ${esc(ctx.agentName)} (Send)`
+          : `A note or question for ${esc(ctx.agentName)}`
+      }"></textarea><div class="actions"><button type="button" class="btn ghost" data-note title="Goes to ${esc(ctx.agentName)} in the card's session, which then opens; the card keeps waiting">Send</button>${
         item.mode === 'queue'
           ? '<button type="button" class="btn ghost" data-decide="Revise">Revise</button>'
           : ''
-      }<span class="dim hint">Send asks Jarvis without deciding and opens the session to see the answer live. Or pick an option: the note goes with your decision.</span></div></div>`
+      }<span class="dim hint">Send asks ${esc(ctx.agentName)} without deciding and opens the session to see the answer live. Or pick an option: the note goes with your decision.</span></div></div>`
     : ''
 }
 </div>
@@ -437,14 +447,14 @@ export function approvalsPage(ctx: DashboardContext, data: ApprovalsData): strin
     );
     return `/approvals${p.size ? `?${p}` : ''}`;
   };
-  const tabs = (['waiting', 'done'] as const)
-    .map(
-      (t) =>
-        `<a class="chip${data.tab === t ? ' on' : ''}" href="${link({ tab: t === 'waiting' ? '' : t, kind: '' })}">${
-          { waiting: 'Waiting', done: 'Done' }[t]
-        }<small>${data.counts[t] >= ITEMS_LIMIT ? `${ITEMS_LIMIT}+` : data.counts[t]}</small></a>`,
-    )
-    .join('');
+  const tab = (t: ApprovalsTab) =>
+    `<a class="chip${data.tab === t ? ' on' : ''}" href="${link({ tab: t === 'waiting' ? '' : t, kind: '' })}">${
+      { waiting: 'Waiting', done: 'Done' }[t]
+    }<small>${data.counts[t] >= ITEMS_LIMIT ? `${ITEMS_LIMIT}+` : data.counts[t]}</small></a>`;
+  // A draft's life in order: waiting for you, approved and in line (the Queue page), done.
+  const tabs = `${tab('waiting')}<a class="chip" href="/queue${
+    data.project ? `?project=${encodeURIComponent(data.project)}` : ''
+  }">Queued</a>${tab('done')}`;
   const projectChips =
     ctx.projects.length > 1
       ? [
@@ -557,8 +567,8 @@ export function approvalsPage(ctx: DashboardContext, data: ApprovalsData): strin
     'Approvals',
     'Approvals',
     `${CSS}${pageHead('Approvals', "Decide here. Paused runs continue with your answer; approved drafts run at their queue's time, one at a time.")}
-${data.canDecide ? '' : '<div class="lock">This browser can look but not decide. <a href="/unlock">Unlock it</a> once with the approvals key (only from your own phone or computer, never from Jarvis).</div>'}
-<div class="toolbar"><div class="chips">${tabs}<a class="chip" href="/queue">Scheduled → Queue</a></div></div>
+${data.canDecide ? '' : '<div class="lock">This browser can look but not decide. <a href="/unlock">Unlock it</a> once with the approvals key (only from your own phone or computer).</div>'}
+<div class="toolbar"><div class="chips">${tabs}</div></div>
 ${projectChips ? `<div class="toolbar"><div class="chips">${projectChips}</div></div>` : ''}
 ${kindChips ? `<div class="toolbar"><div class="chips">${kindChips}</div></div>` : ''}
 ${body}`,
@@ -572,7 +582,7 @@ export function unlockPage(ctx: DashboardContext, error?: string): string {
     ctx,
     'Unlock',
     'Approvals',
-    `${pageHead('Unlock this browser', 'Enter the approvals key (TARA_ADMIN_TOKEN) once. Only a person on their own device should do this: decisions are refused from Jarvis itself.')}
+    `${pageHead('Unlock this browser', 'Enter the approvals key (TARA_ADMIN_TOKEN) once. Only a person on their own device should do this: decisions are refused from the machine the agent runs on.')}
 ${error ? `<div class="alert">${esc(error)}</div>` : ''}
 <form method="post" action="/unlock" class="card" style="max-width:440px;display:grid;gap:10px">
 <label class="field">Approvals key<input class="input" type="password" name="token" autocomplete="current-password" required></label>

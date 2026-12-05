@@ -14,6 +14,7 @@ import type { Activity } from '../runner/activity.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
 import type { IncomingMessage as ChatMessage, Logger } from '../sessions/manager.js';
 import type { Store } from '../store/store.js';
+import type { McpServers } from '../vault/mcp-servers.js';
 import { type Vault, VaultError } from '../vault/vault.js';
 import type { WebChat } from '../web/chat.js';
 import type { Push } from '../web/push.js';
@@ -81,6 +82,8 @@ export interface HttpOptions {
   reminders?: Reminders;
   /** Saved website logins: the Vault page and its API (`/vault`). */
   vault?: Vault;
+  /** Remote MCP servers, on the Vault page (`/vault/mcp`). */
+  mcpServers?: McpServers;
   /**
    * TARA_ADMIN_TOKEN: the key a browser presents (as a cookie, set on /unlock) to decide approvals.
    * Unset = dashboard decisions are off.
@@ -132,6 +135,8 @@ export interface HttpOptions {
   transcribe?: (audio: Buffer, format: string) => Promise<string | undefined>;
   /** Starts a dashboard conversation in a project as its owner (`POST /chat`, the Inbox's chat box). */
   startChat?: (project: string, text: string) => Promise<{ channel: string; ts: string }>;
+  /** Names a dashboard chat that has none yet, in the background (src/web/namer.ts). */
+  nameChat?: (threadKey: string, from?: () => { message?: string; reply?: string }) => Promise<void>;
   /** `startChat` takes `auto` and picks the project itself (the host config's `picker`). */
   autoPick?: boolean;
   /** Enables the HTML pages (sessions, transcripts, jobs) for browsers. */
@@ -208,7 +213,7 @@ export async function startHttpServer(options: HttpOptions): Promise<Server> {
     ...(options.approvals ? itemRoutes(c, options.approvals) : []),
     ...(options.reminders ? reminderRoutes(c, options.reminders) : []),
     ...(options.code ? codeRoutes(c, options.code) : []),
-    ...(options.vault ? vaultRoutes(c, options.vault) : []),
+    ...(options.vault ? vaultRoutes(c, options.vault, options.mcpServers) : []),
     ...appRoutes(c),
   ];
   const internal = options.bridge ? internalRoutes(options.bridge) : undefined;

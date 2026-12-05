@@ -6,12 +6,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Project, QueueConfig } from '../src/config/schema.js';
 import { allowList } from '../src/http/access.js';
 import { approvalsPage, kindLabel, mediaHtml, safeMediaUrl } from '../src/http/approvals.js';
+import { gatherAttention } from '../src/http/attention.js';
 import { cronText } from '../src/http/cron-text.js';
 import {
   type DashboardContext,
   esc,
   headline,
-  homePage,
+  homeParts,
   type JobView,
   jobsPage,
   jobWeeks,
@@ -21,6 +22,7 @@ import {
   sessionPage,
   sessionsPage,
 } from '../src/http/dashboard.js';
+import { inboxPage } from '../src/http/inbox.js';
 import { queuePage } from '../src/http/queue.js';
 import { crossSite, startHttpServer } from '../src/http/server.js';
 import { firstPrompt, parseTranscript, promptTitle, transcriptPath } from '../src/http/transcript.js';
@@ -230,16 +232,16 @@ describe('dashboard pages', () => {
     expect((await html('/?project=shop')).body).toContain(`href="/sessions/${SID}"`);
   });
 
-  it('puts failing jobs first on the home page, with the dashboard switcher', async () => {
+  it('serves the Inbox as the start page, with the dashboard switcher and a short sidebar', async () => {
     const r = await html('/');
-    expect(r.body).toContain('Needs attention');
-    expect(r.body).toContain('href="/inbox"');
-    expect(r.body).toMatch(/SLA Report<\/a> failed/);
-    expect(r.body).toContain('data-action="run" data-job="shop/sla"');
+    expect(r.body).toContain('<title>Inbox · Jarvis</title>');
+    expect(r.body).toContain('href="/" class="nav-item on"');
+    expect(r.body).toContain('<h2>Coming up</h2>');
     expect(r.body).toContain('class="switch" href="https://shop.example/board"');
     expect(r.body).toContain('<span>Shop</span>'); // project title, not its name
-    expect(r.body).toContain('href="/runs/2"'); // "Just ran"
+    expect(r.body).not.toContain('href="/queue" class="nav-item'); // the Queue is a tab of Approvals
     expect(r.body).not.toContain('prefers-color-scheme');
+    expect((await html('/inbox')).body).toContain('<title>Inbox · Jarvis</title>'); // the installed app's start
   });
 
   it('shows the schedule and an HTML 404 for unknown pages', async () => {
@@ -580,7 +582,7 @@ describe('project tabs', () => {
   });
 });
 
-describe('home page', () => {
+describe('start page status', () => {
   const NOW = Date.parse('2026-11-10T05:00:00Z');
   const ctx: DashboardContext = {
     projects: [
@@ -616,37 +618,21 @@ describe('home page', () => {
   const item = (id: string, project: string, kind: string, mode: 'queue' | 'resume', age: number): Item =>
     ({ id, project, kind, mode, title: `Card ${id}`, createdAt: NOW - age * 60_000 }) as Item;
 
-  const page = homePage(ctx, {
-    jobs: [
-      job('ga4', { running: true, liveSessionId: 'live-1' }),
-      job('blog', { running: true, waitingFor: 'slot' }),
-      job('watch', { everyMs: 10 * 60_000 }),
-      job('daily'),
-    ],
-    latest: [
-      run(1, 'ga4', 'ok', { sessionId: 'sess-1', output: '📊 *GA4 weekly:* 841 sessions\n• more' }),
-      run(2, 'sla', 'failed', { error: 'login expired\nstack', output: 'Portal down' }),
-    ],
-    quietRuns: 12,
-    pending: [
-      item('a', 'jobs', 'ticket', 'queue', 600),
-      item('b', 'jobs', 'ticket', 'queue', 30),
-      item('c', 'jobs', 'email', 'queue', 20),
-      { ...item('d', 'shop', 'decision', 'resume', 5), jobId: 'daily' },
-      item('n1', 'jobs', 'notice', 'resume', 2),
-      item('n2', 'jobs', 'notice', 'resume', 3),
-    ],
-    usage: { share: 0.22, window: 'five_hour' },
-    uptimeSeconds: 600,
-    now: NOW,
-  });
+  const parts = (extra: Partial<Parameters<typeof homeParts>[1]> = {}) =>
+    homeParts(ctx, { jobs: [], uptimeSeconds: 600, now: NOW, ...extra });
+  const page = Object.values(
+    parts({
+      jobs: [
+        job('ga4', { running: true, liveSessionId: 'live-1' }),
+        job('blog', { running: true, waitingFor: 'slot' }),
+        job('watch', { everyMs: 10 * 60_000 }),
+        job('daily'),
+      ],
+      usage: { share: 0.22, window: 'five_hour' },
+    }),
+  ).join('');
 
-  it('links runs to their transcript, with the first line of what happened', () => {
-    expect(page).toContain(
-      'href="/sessions/sess-1">GA4</a><span class="line" title="📊 GA4 weekly: 841 sessions"',
-    );
-    expect(page).toContain('href="/runs/2">sla</a><span class="line" title="login expired"'); // no session: the run page
-    expect(page).toContain('12 more runs in the last 24 hours found nothing to do');
+  it('says what runs now and what waits to start', () => {
     expect(page).toContain('● Running now: <a href="/sessions/live-1">GA4</a></b>');
     expect(page).toContain(
       '⏳ Waiting to start: <a href="/jobs#job-shop-blog" title="waiting for a free job slot">BLOG</a>',
@@ -654,16 +640,9 @@ describe('home page', () => {
   });
 
   it('lists every run working now in "Running now": jobs, chats, learning turns', () => {
-    const base = {
-      jobs: [job('ga4', { running: true, liveSessionId: 'live-1' }), job('daily', { running: true })],
-      latest: [],
-      quietRuns: 0,
-      pending: [],
-      uptimeSeconds: 0,
-      now: NOW,
-    };
-    const live = homePage(ctx, {
-      ...base,
+    const jobs = [job('ga4', { running: true, liveSessionId: 'live-1' }), job('daily', { running: true })];
+    const live = parts({
+      jobs,
       live: [
         { kind: 'job', project: 'shop', title: 'GA4', jobId: 'ga4', href: '/t/web-shop/1.1' },
         {
@@ -674,40 +653,32 @@ describe('home page', () => {
         },
         { kind: 'learn', project: 'shop', title: 'Learning from This conversation', href: '/t/C1/3.3' },
       ],
-    });
+    }).nowbar;
     expect(live).toContain(
       '● Running now: <a href="/t/web-shop/1.1">⏱ GA4</a>, <a href="/t/C1/2.2">💬 let’s plan next week linkedin &amp; x post</a>, <a href="/t/C1/3.3">📝 Learning from This conversation</a>, <a href="/jobs#job-shop-daily">⏱ DAILY</a></b>',
     );
     // A reply being answered while no job runs: not "Nothing running".
-    const chatOnly = homePage(ctx, {
-      ...base,
-      jobs: [],
-      live: [{ kind: 'chat', project: 'shop', title: 'hello' }],
-    });
-    expect(chatOnly).toContain('● Running now: <span>💬 hello</span>');
-    expect(homePage(ctx, { ...base, jobs: [], live: [] })).toContain('○ Nothing running');
+    expect(parts({ live: [{ kind: 'chat', project: 'shop', title: 'hello' }] }).nowbar).toContain(
+      '● Running now: <span>💬 hello</span>',
+    );
+    expect(parts({ live: [] }).nowbar).toContain('○ Nothing running');
   });
 
   it('keeps frequent jobs out of "Coming up" and shows usage', () => {
     expect(page).toContain('Also every 10m</span><span><a href="/jobs#job-shop-watch">WATCH</a>');
     expect(page).toContain('<a href="/jobs#job-shop-daily">DAILY</a><span class="tag dim">Shop</span></li>');
     expect(page).not.toMatch(/<a href="\/jobs#job-shop-watch">WATCH<\/a><span class="tag/);
-    expect(page).toContain('<b>22%</b><span>Claude usage · 5h window</span>');
+    expect(page).toContain('Claude usage 22% (5h window)');
   });
 
-  it('breaks waiting approvals down by project and kind, and lists the cards to start with', () => {
-    expect(page).toContain(
-      'Support: 3 waiting</b><span class="meta"><span>2 tickets · 1 email</span><span>oldest 10h</span>',
-    );
-    expect(page.indexOf('Support: 3 waiting')).toBeLessThan(page.indexOf('Shop: 1 waiting'));
-    // A card a run waits on comes first, then the oldest.
-    const first = page.slice(page.indexOf('Start with these'));
-    expect(first.indexOf('#item-d')).toBeLessThan(first.indexOf('#item-a'));
-    expect(first).toContain('a run is waiting');
-    expect(first).not.toContain('#item-c');
-    // Notices: one line, out of the counts and the cards to start with.
-    expect(page).toContain('2 notices to glance at');
-    expect(first).not.toContain('#item-n1');
+  it('shows notices as one line on the Inbox, not as approvals waiting', async () => {
+    const base = { runs: [], projects: [], canSay: false, chat: false, voice: false, push: false, now: NOW };
+    expect(inboxPage(ctx, { ...base, notices: 2 })).toContain('2 notices to glance at');
+    const { items } = await gatherAttention({
+      approvals: () => [item('a', 'shop', 'email', 'queue', 5), item('n', 'shop', 'notice', 'resume', 2)],
+      jobs: () => [],
+    });
+    expect(items.map((i) => i.key)).toEqual(['approval:a']);
   });
 
   it('reads a headline out of Slack-style Markdown', () => {
@@ -778,21 +749,14 @@ describe('models section', () => {
     ]);
   });
 
-  it('shows on the home page with the effort', () => {
-    const page = homePage(
+  it('shows on the start page with the effort, folded', () => {
+    const page = homeParts(
       { projects, timeZone: 'UTC', agentName: 'Jarvis' },
-      {
-        jobs: [],
-        latest: [],
-        quietRuns: 0,
-        pending: [],
-        uptimeSeconds: 1,
-        now: 0,
-        models: modelUses(projects, jobs),
-        effort: 'high',
-      },
+      { jobs: [], uptimeSeconds: 1, now: 0, models: modelUses(projects, jobs), effort: 'high' },
+    ).models;
+    expect(page).toContain(
+      '<summary>Models <span class="dim">· effort high unless a job sets its own</span>',
     );
-    expect(page).toContain('<h2>Models</h2><span>effort high unless a job sets its own</span>');
     expect(page).toContain('<code>sonnet · max</code>');
     expect(page).toContain('<span class="when">Job steps</span>');
     expect(page).toContain('<code>agy · gemini-3-pro</code>');
@@ -879,11 +843,11 @@ describe('a running session', () => {
       r.text(),
     );
     expect(page).toContain(`id="live" data-session="${SESSION}"`);
-    expect(page).toContain('Unlock to stop');
+    expect(page).not.toContain('data-stop="1"');
     const unlocked = await fetch(`${base}/sessions/${SESSION}`, {
       headers: { accept: 'text/html', cookie: 'tara_admin=key' },
     }).then((r) => r.text());
-    expect(unlocked).toContain('id="live-stop"');
+    expect(unlocked).toContain('data-stop="1"');
 
     const live = (await fetch(`${base}/sessions/${SESSION}/live`).then((r) => r.json())) as {
       running: boolean;
@@ -1342,7 +1306,7 @@ describe('sessions page', () => {
       '⏱ Form Prep</span>\n<span class="meta"><span class="tag dim">Shop</span><span class="tag">● running</span>',
     );
     expect(page).not.toContain('Project memory');
-    expect(page).toContain('⏱ audit</span><span class="line">Last: a reply in its thread</span>');
+    expect(page).toContain('⏱ audit</span><span class="line">Last: a reply in its session</span>');
   });
 
   it('groups by day, marks running sessions and can be searched', () => {
@@ -1413,8 +1377,20 @@ describe('page scripts', () => {
     expect(parses(jobsPage(ctx, [], NOW))).toBeGreaterThan(0);
     expect(parses(sessionsPage(ctx, [], new Map(), {}, { now: NOW }))).toBeGreaterThan(0);
     expect(parses(sessionPage(ctx, undefined, 's', undefined, { running: true }))).toBeGreaterThan(0);
+    const status = homeParts(ctx, { jobs: [], uptimeSeconds: 0, now: NOW });
     expect(
-      parses(homePage(ctx, { jobs: [], latest: [], quietRuns: 0, pending: [], uptimeSeconds: 0, now: NOW })),
+      parses(
+        inboxPage(ctx, {
+          runs: [],
+          projects: [],
+          canSay: true,
+          chat: true,
+          voice: false,
+          push: false,
+          home: status,
+          now: NOW,
+        }),
+      ),
     ).toBeGreaterThan(0);
   });
 });

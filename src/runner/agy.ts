@@ -193,6 +193,16 @@ function share(p: string, runAs: RunAs | undefined, mode: number): void {
   chmodSync(p, mode);
 }
 
+/** agy names a remote server's address `serverUrl` (Claude: `type` + `url`); stdio entries are the same. */
+function agyServers(servers: RunOptions['mcpServers']): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(servers ?? {}).map(([name, s]) => [
+      name,
+      'url' in s ? { serverUrl: s.url, ...(s.headers && { headers: s.headers }) } : s,
+    ]),
+  );
+}
+
 /**
  * The per-run folder agy gets with `--add-dir`: a plugin `tara` with tara's MCP server and the system
  * prompt as its rules, and the settings file. Removed after the run.
@@ -211,7 +221,7 @@ function runFolder(options: RunOptions): { root: string; settings?: string; disp
   const tara = options.agy?.mcpConfig
     ? JSON.parse(readFileSync(options.agy.mcpConfig, 'utf8')).mcpServers
     : {};
-  const servers = { ...options.mcpServers, ...tara };
+  const servers = { ...agyServers(options.mcpServers), ...tara };
   if (Object.keys(servers).length)
     write(path.join(plugin, 'mcp_config.json'), JSON.stringify({ mcpServers: servers }));
   if (options.systemPrompt) write(path.join(plugin, 'rules', 'AGENTS.md'), options.systemPrompt);

@@ -159,7 +159,7 @@ describe('"run <job name>" in chat', () => {
     await manager.handle({ ...msg('run redis audit', '50.1'), ts: '100.2' });
     expect(triggered[0]?.[3]).toBeUndefined();
     expect(chat.texts()).toEqual([
-      '▶️ Started *Weekly Production Redis Health Audit*. It runs in a conversation of its own (Sessions, or the Inbox).',
+      '▶️ Started *Weekly Production Redis Health Audit*. It runs in a session of its own (see Sessions or the Inbox).',
     ]);
   });
 

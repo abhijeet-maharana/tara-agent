@@ -21,7 +21,7 @@ export class PullRequestError extends Error {}
 export interface PullRequestsDeps {
   repos: GithubRepo[];
   token: string;
-  /** Branches are `<agent name>/<name>`, e.g. jarvis/fix-otp-retry. */
+  /** Branches are `<agent name>/<name>`, e.g. tara/fix-otp-retry. */
   agentName: string;
   /** Where the git data lives (one bare repo per project), unreadable by the run user. */
   stateDir: string;
@@ -80,7 +80,7 @@ const MAX_FILES = 200;
 const NAME = /^[a-z0-9][a-z0-9-]{1,59}$/;
 const GIT_TIMEOUT_MS = 5 * 60_000;
 
-/** The branch's own part: "fix-otp", "jarvis/fix-otp" → "fix-otp". */
+/** The branch's own part: "fix-otp", "tara/fix-otp" → "fix-otp". */
 export function branchName(agentName: string, input: string): string {
   const prefix = `${slug(agentName)}/`;
   const name = input

@@ -31,6 +31,7 @@ tara-agent is one Node process per host. It never calls the Anthropic API: every
 | `src/bridge/bridge.ts` | Per-run MCP config and token, approval buttons, permission prompts, file uploads |
 | `src/mcp/server.ts` | The stdio MCP server Claude starts: `request_approval`, `request_privileged`, `run_with_secrets`, `send_file`, `permission`, items, jobs and reminders |
 | `src/secrets/` | Commands with secrets (`run_with_secrets`): allowlist, values on a pipe, masked output, session grants |
+| `src/vault/` | The Vault: saved website logins runs sign in with without seeing them (`vault.ts`, `sign-in.ts`, `crypto.ts`), and remote MCP servers per project whose tokens it seals (`mcp-servers.ts`), merged into every run's MCP servers next to tara's |
 | `src/privileged/` | Root actions through the root-owned helper `deploy/tara-priv.mjs` (list, plan, run) |
 | `src/http/server.ts`, `src/http/routes/` | The HTTP front door (`server.ts`: allowed networks, tokens and cookies, fallback and project-app proxies) and its route tables, one file per area, each listing its paths: `system` (health, drain, metrics), `jobs` (jobs, runs, queues, schedule), `sessions`, `items` (approval cards), `reminders`, `code`, `internal` (`/internal/*` for the MCP server) and `pages` (the dashboard's HTML). `context.ts` holds the lookups they share, `router.ts` the matcher |
 | `src/code/repo.ts`, `src/http/code.ts` | The Code page: read-only git status, diffs and files of each repo, through a private index copy ([code-view.md](code-view.md)) |

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import type { Harness, McpServer } from '../config/schema.js';
+import type { Harness, RunMcpServer } from '../config/schema.js';
 import { projectBrowser } from '../http/browser-usage.js';
 import { asUser, type RunAs, signalGroup } from './as-user.js';
 import { parseStreamLine, type RateLimit, type StreamEvent, type TokenUsage } from './stream.js';
@@ -36,7 +36,7 @@ export interface RunOptions {
   /** `agy` runs: tara's MCP config (from the bridge) and session-only settings (permissions). */
   agy?: { mcpConfig?: string; settings?: object };
   /** The job's own MCP servers (`${VAR}` already replaced), next to tara's. */
-  mcpServers?: Record<string, McpServer>;
+  mcpServers?: Record<string, RunMcpServer>;
 }
 
 /** What a run is for. Runs without one (e.g. learning after a session) aren't shown on Command. */
@@ -102,12 +102,13 @@ function beforeAllowedTools(args: string[], flag: string[]): string[] {
 }
 
 /**
- * Writes the job's MCP servers to their own config file for `--mcp-config` (variadic: the file goes
- * right after tara's config when there is one). Mode like the system prompt file; removed after the run.
+ * Writes the run's own MCP servers (the job's and the project's remote ones) to their own config file for
+ * `--mcp-config` (variadic: the file goes right after tara's config when there is one). Mode like the
+ * system prompt file (it may hold a remote server's token); removed after the run.
  */
 function withMcpServers(
   args: string[],
-  servers: Record<string, McpServer>,
+  servers: Record<string, RunMcpServer>,
   runAs: RunAs | undefined,
 ): { args: string[]; dispose: () => void } {
   const dir = mkdtempSync(path.join(tmpdir(), 'tara-mcp-job-'));

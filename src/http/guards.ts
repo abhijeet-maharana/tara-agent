@@ -42,7 +42,7 @@ const LOOPBACK_HOST = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])(:\d+)?$/i;
 
 /**
  * Whether a Host header names this machine in a way a website can't take over: an IP address,
- * `localhost`, a one-word name (`jarvis`), a Tailscale name (`*.ts.net`, whose DNS Tailscale runs) or a
+ * `localhost`, a one-word name (`desk`), a Tailscale name (`*.ts.net`, whose DNS Tailscale runs) or a
  * name in `extra`. A DNS-rebinding page has its own domain as the Host, so it is refused.
  */
 export function trustedHost(host: string, extra: readonly string[] = []): boolean {

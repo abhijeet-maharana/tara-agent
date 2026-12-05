@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Bridge, RunContext } from '../bridge/bridge.js';
-import type { HostConfig, ScheduledJob } from '../config/schema.js';
+import type { HostConfig, RemoteMcpServer, RunMcpServer, ScheduledJob } from '../config/schema.js';
 import { memoryBlock } from '../memory/memory.js';
 import { buildAgyArgs } from '../runner/agy.js';
 import { buildClaudeArgs } from '../runner/args.js';
@@ -96,6 +96,8 @@ export interface JobRunnerDeps {
   /** One run per thread, shared with chat turns. */
   threads: Threads;
   bridge?: Bridge;
+  /** The project's remote MCP servers from the Vault page (src/vault/mcp-servers.ts). */
+  remoteMcpServers?: (project: string) => Record<string, RemoteMcpServer>;
   env?: NodeJS.ProcessEnv;
   newSessionId?: () => string;
   now?: () => number;
@@ -318,13 +320,13 @@ export async function runJob(
       await chat.post(
         channel,
         rootTs,
-        `📝 *${trigger.card.title}*${there ? ` · <${there}|earlier thread>` : ''}`,
+        `📝 *${trigger.card.title}*${there ? ` · <${there}|earlier session>` : ''}`,
       );
       await chat
         .post(
           from.channel,
           from.threadTs,
-          `➡️ Your decision on "${trigger.card.title}" continues in ${here ? `<${here}|a new thread>` : 'a new thread'}`,
+          `➡️ Your decision on "${trigger.card.title}" continues in ${here ? `<${here}|a new session>` : 'a new session'}`,
         )
         .catch((err: Error) =>
           log.warn(`could not link the new thread from the earlier one: ${err.message}`),
@@ -412,7 +414,14 @@ export async function runJob(
       block = '';
     };
 
-    const mcpServers = expandMcpServers(job.mcpServers, env);
+    // The project's remote servers, then the job's own (a job's server wins a name clash).
+    const servers = {
+      ...deps.remoteMcpServers?.(project.config.name),
+      ...expandMcpServers(job.mcpServers, env),
+    };
+    const mcpServers: Record<string, RunMcpServer> | undefined = Object.keys(servers).length
+      ? servers
+      : undefined;
     // A fresh session starts from the project memory; a resumed one has it already.
     const withMemory = (prompt: string) => {
       const memory = memoryBlock(project, store, { now: now(), timeZone: deps.host.timezone });

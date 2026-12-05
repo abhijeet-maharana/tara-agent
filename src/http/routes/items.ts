@@ -77,7 +77,7 @@ export function itemInput(body: Record<string, unknown>): ProposeInput {
  *   GET  /items/<id>
  *   POST /items/<id>/decide            {option, fields?, reply?, runNow?, seen?, session?, secret?} (unlocked browser;
  *                                      `secret`: a secret-run card's typed value, never stored)
- *   POST /items/<id>/note              {text} a note to Jarvis in the card's thread (unlocked browser)
+ *   POST /items/<id>/note              {text} a note to the agent in the card's thread (unlocked browser)
  *   POST /items/<id>/withdraw          {reason?}
  *   POST /items/<id>/report            {status: done|failed|waiting, result?} for `external` queues
  *   POST /items/<id>/cancel, /move     {to: up|down|top|bottom|<place>} (unlocked browser)
@@ -188,7 +188,7 @@ export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknow
         }),
       };
     }),
-    // A note about a waiting card without deciding it: to Jarvis in the card's thread, whose session page
+    // A note about a waiting card without deciding it: to the agent in the card's thread, whose session page
     // (`session`) shows the answer live.
     route('POST /items/:id/note', async ({ req, params }) => {
       const id = params.id ?? '';

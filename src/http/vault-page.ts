@@ -1,4 +1,5 @@
 import type { VaultUse } from '../store/store.js';
+import type { McpServerView } from '../vault/mcp-servers.js';
 import type { VaultLogin } from '../vault/vault.js';
 import type { Login } from './browser-usage.js';
 import {
@@ -23,6 +24,8 @@ export interface VaultPageData {
   problem?: string;
   logins: VaultLogin[];
   uses: VaultUse[];
+  /** Remote MCP servers every run of their project gets (never a token). */
+  mcpServers: McpServerView[];
   /** Logins named in projects' `.tara/logins.json` that are not saved yet, to add in one tap. */
   suggestions: { project: string; login: Login }[];
   canEdit: boolean;
@@ -44,6 +47,7 @@ const STYLE = `<style>
 .uses th{color:var(--text-dim);font-weight:600}
 .uses td.detail{color:var(--text-dim);overflow-wrap:anywhere}
 .sugg{display:flex;flex-wrap:wrap;gap:6px}
+.mcp-tools{margin-top:6px;font-size:12px;color:var(--text-dim);overflow-wrap:anywhere}
 </style>`;
 
 const SCRIPT = `{
@@ -88,6 +92,56 @@ document.addEventListener('click', async (e) => {
       setTimeout(() => { box.replaceChildren(); box.hidden = true; }, 60000);
     } catch (err) { toast(err.message, { error: true }); }
   }
+});
+const mcpForm = document.getElementById('mcp-form');
+document.addEventListener('click', async (e) => {
+  const edit = e.target.closest('button[data-mcp-edit]');
+  if (edit) {
+    const d = JSON.parse(edit.dataset.mcpEdit);
+    mcpForm.reset();
+    for (const k of ['project', 'name', 'url', 'transport', 'note']) mcpForm.elements[k].value = d[k] ?? '';
+    mcpForm.elements.enabled.checked = d.enabled;
+    mcpForm.elements.project.disabled = true; mcpForm.elements.name.readOnly = true;
+    mcpForm.elements.token.placeholder = d.hasToken ? 'Saved; leave empty to keep it' : 'Optional';
+    mcpForm.querySelector('.clear-token').hidden = !d.hasToken;
+    document.getElementById('mcp-add').open = true;
+    mcpForm.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  const path = (b, what) => '/vault/mcp/' + encodeURIComponent(b.dataset.project) + '/' + encodeURIComponent(b.dataset.name) + '/' + what;
+  const del = e.target.closest('button[data-mcp-delete]');
+  if (del) {
+    if (!(await ask('Delete ' + del.dataset.name + '?', 'Runs of this project no longer get this server.', 'Delete', true))) return;
+    try { await post(path(del, 'delete'), {}); toast('Deleted'); reload(); }
+    catch (err) { toast(err.message, { error: true }); }
+    return;
+  }
+  const test = e.target.closest('button[data-mcp-test]');
+  if (test) {
+    const out = document.getElementById('mcp-tools-' + test.dataset.mcpTest);
+    test.disabled = true; out.hidden = false; out.textContent = 'Connecting…';
+    try {
+      const r = await post(path(test, 'test'), {});
+      out.textContent = r.ok ? (r.tools.length + ' tools: ' + (r.tools.join(', ') || 'none')) : ('Failed: ' + r.error);
+    } catch (err) { out.textContent = 'Failed: ' + err.message; }
+    test.disabled = false;
+  }
+});
+mcpForm?.addEventListener('reset', () => {
+  mcpForm.elements.project.disabled = false; mcpForm.elements.name.readOnly = false;
+  mcpForm.elements.token.placeholder = 'Optional'; mcpForm.querySelector('.clear-token').hidden = true;
+});
+mcpForm?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = mcpForm.elements;
+  const body = {
+    project: f.project.value, name: f.name.value, url: f.url.value, transport: f.transport.value,
+    token: f.token.value, clearToken: f.clearToken.checked, enabled: f.enabled.checked, note: f.note.value,
+  };
+  const btn = mcpForm.querySelector('button[type=submit]');
+  btn.disabled = true;
+  try { await post('/vault/mcp', body); f.token.value = ''; toast('Saved'); reload(); }
+  catch (err) { toast(err.message, { error: true }); btn.disabled = false; }
 });
 form?.addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -183,6 +237,54 @@ function formHtml(ctx: DashboardContext): string {
 </form></details>`;
 }
 
+function mcpRow(ctx: DashboardContext, m: McpServerView, d: VaultPageData, i: number): string {
+  const edit = {
+    project: m.project,
+    name: m.name,
+    url: m.url,
+    transport: m.transport,
+    note: m.note ?? '',
+    enabled: m.enabled,
+    hasToken: m.hasToken,
+  };
+  const ids = `data-project="${esc(m.project)}" data-name="${esc(m.name)}"`;
+  const buttons = d.canEdit
+    ? `<button type="button" class="btn ghost" data-mcp-test="${i}" ${ids}>Test</button>
+<button type="button" class="btn ghost" data-mcp-edit="${esc(JSON.stringify(edit))}">Edit</button>
+<button type="button" class="btn quiet" data-mcp-delete ${ids}>Delete</button>`
+    : '';
+  const state = m.unreadable ? 'bad' : m.enabled ? 'ok' : 'dim';
+  return `<div class="row vault"><span class="dot ${state}"></span><span class="grow">
+<span class="title">${esc(m.name)}</span> <span class="tag dim">${esc(projectTitle(ctx, m.project))}</span>${m.enabled ? '' : ' <span class="tag">Off</span>'}${
+    m.hasToken ? ' <span class="tag">🔑 Token</span>' : ''
+  }${m.unreadable ? ' <span class="tag bad">Token can\'t be opened with this key</span>' : ''}
+<span class="meta"><code>${esc(m.url)}</code><span>${m.transport === 'sse' ? 'SSE' : 'HTTP'}</span><span>changed ${esc(relative(m.updatedAt, d.now))}</span></span>${
+    m.note ? `<span class="meta">${esc(m.note)}</span>` : ''
+  }
+<div class="mcp-tools" id="mcp-tools-${i}" hidden></div>
+</span>${buttons}</div>`;
+}
+
+function mcpFormHtml(ctx: DashboardContext): string {
+  const projects = ctx.projects
+    .map((p) => `<option value="${esc(p.config.name)}">${esc(projectTitle(ctx, p.config.name))}</option>`)
+    .join('');
+  return `<details id="mcp-add" class="card"><summary><b>Add or change an MCP server</b></summary>
+<form id="mcp-form" class="vault-form" autocomplete="off">
+<div class="fields">
+<label class="field">Project<select class="input" name="project" required>${projects}</select></label>
+<label class="field">Name (short, fixed)<input class="input" name="name" required pattern="[a-z0-9][a-z0-9_-]{0,39}" placeholder="linear"></label>
+<label class="field">Address<input class="input" name="url" required type="url" placeholder="https://mcp.example.com/mcp"></label>
+<label class="field">Transport<select class="input" name="transport"><option value="http">Streamable HTTP</option><option value="sse">SSE (older servers)</option></select></label>
+<label class="field">Bearer token<input class="input" name="token" type="password" autocomplete="new-password" placeholder="Optional"><label class="clear-token hint" hidden><input type="checkbox" name="clearToken"> Remove the saved token</label></label>
+<label class="field">Note (no secrets)<input class="input" name="note" placeholder="e.g. read-only token"></label>
+</div>
+<label class="checks"><label><input type="checkbox" name="enabled" checked> On: every run of the project gets it</label></label>
+<p class="hint">Remote servers only (HTTP or SSE), with no token or a bearer token, sent as <code>Authorization: Bearer …</code>. Servers that need an OAuth sign-in don't work: a run can't finish one. Servers that start a command go in the project's <code>.mcp.json</code> or a job's <code>mcpServers</code>, where they are reviewed in git.</p>
+<div><button type="submit" class="btn">Save</button> <button type="reset" class="btn quiet">Clear</button></div>
+</form></details>`;
+}
+
 export function vaultPage(ctx: DashboardContext, d: VaultPageData): string {
   const head = pageHead(
     'Vault',
@@ -237,8 +339,14 @@ export function vaultPage(ctx: DashboardContext, d: VaultPageData): string {
         )
         .join('')}</tbody></table></div>`
     : '<p class="empty">Nothing yet.</p>';
+  const mcpList = d.mcpServers.length
+    ? `<div class="vault-list">${d.mcpServers.map((m, i) => mcpRow(ctx, m, d, i)).join('')}</div>`
+    : '<p class="empty">No MCP servers yet.</p>';
+  const mcp = `${section('MCP servers', mcpList, {
+    sub: `${d.mcpServers.length} saved · every run of the project gets the ones that are on`,
+  })}${d.canEdit ? mcpFormHtml(ctx) : ''}`;
   const body = `${STYLE}${head}${lock}${section('Saved logins', list, { sub: `${d.logins.length} saved` })}${
     d.canEdit ? formHtml(ctx) : ''
-  }${sugg}${section('Log', uses, { sub: 'sign-ins, reveals and changes' })}`;
+  }${sugg}${mcp}${section('Log', uses, { sub: 'sign-ins, reveals and changes' })}`;
   return layout(ctx, 'Vault', 'Vault', body, { script: d.canEdit ? SCRIPT : undefined });
 }

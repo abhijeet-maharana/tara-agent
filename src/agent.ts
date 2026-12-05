@@ -43,8 +43,10 @@ import { Threads } from './sessions/threads.js';
 import { backupDaily } from './store/backup.js';
 import { Store } from './store/store.js';
 import { zonedClock } from './util/time.js';
+import { McpServers } from './vault/mcp-servers.js';
 import { Vault } from './vault/vault.js';
-import { WebChat, webChannel } from './web/chat.js';
+import { isWebChannel, WebChat, webChannel } from './web/chat.js';
+import { chatNamer } from './web/namer.js';
 import { Push } from './web/push.js';
 import { chatStarter } from './web/start-chat.js';
 import { transcribeAudio } from './web/voice.js';
@@ -121,7 +123,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const runAs = host.claude.runAs ? resolveRunAs(host.claude.runAs) : undefined;
   if (runAs) log.info(`Claude runs as ${runAs.user} (${runAs.home})`);
   // The dashboard as you open it: host `dashboardUrl`, else this machine's name and port (e.g.
-  // http://jarvis:4000, which Tailscale's MagicDNS resolves on every device of the tailnet).
+  // http://desk:4000, which Tailscale's MagicDNS resolves on every device of the tailnet).
   const dashboardUrl = (
     host.dashboardUrl ?? (host.http.enabled ? `http://${hostname()}:${host.http.port}` : '')
   ).replace(/\/$/, '');
@@ -194,6 +196,20 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   });
   if (vault.on) log.info(`Vault: ${vault.list().length} saved logins`);
   else if (env.TARA_VAULT_KEY) log.error(`Vault: ${vault.problem}`);
+  // Remote MCP servers added on the Vault page; their tokens are sealed with the vault's key.
+  let scheduler: Scheduler | undefined;
+  const mcpServers = new McpServers({
+    store,
+    vault,
+    log,
+    projects: () =>
+      projects.map((p) => ({
+        name: p.config.name,
+        dir: p.dir,
+        jobServers: scheduler?.jobServerNames(p.config.name) ?? [],
+      })),
+  });
+  const remoteMcpServers = (project: string) => mcpServers.forRun(project);
   // Pull requests: the token stays here, runs only get the tools.
   const githubToken = env.TARA_GITHUB_TOKEN || undefined;
   if (host.github.length && !githubToken)
@@ -235,7 +251,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   }
   // Chat turns and job runs share threads: one Claude session at a time per thread.
   const threads = new Threads();
-  const scheduler = new Scheduler({
+  scheduler = new Scheduler({
     projects,
     host,
     store,
@@ -247,6 +263,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     threadUrl,
     gate: gateRunner(runAs),
     unfinished: (u) => approvals.unfinished(u),
+    remoteMcpServers,
   });
   manager = new SessionManager({
     projects,
@@ -257,6 +274,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     jobs: scheduler,
     threads,
     bridge,
+    remoteMcpServers,
     log,
   });
   const reminders = new Reminders({
@@ -339,6 +357,8 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       : undefined;
   const voice = host.voice && { ...host.voice, apiKey: env.TARA_VOICE_API_KEY || undefined };
   const picker = host.picker && { ...host.picker, apiKey: env.TARA_PICKER_API_KEY || undefined };
+  // Chats get a short name from the same small model once their first reply is in (src/web/namer.ts).
+  const nameChat = chatNamer({ store, model: picker });
   // Chats from the Inbox, "Auto" picking the project (src/web/start-chat.ts).
   const chats = chatStarter({
     projects,
@@ -456,6 +476,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         approvals,
         reminders,
         vault,
+        mcpServers,
         adminToken: env.TARA_ADMIN_TOKEN || undefined,
         readAs: runAs?.user,
         continueThread: (msg) => (manager as SessionManager).handle(msg),
@@ -472,6 +493,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         push,
         transcribe: voice && ((audio, format) => transcribeAudio(audio, format, voice)),
         startChat: chats.start,
+        nameChat: picker ? nameChat : undefined,
         autoPick: Boolean(picker) && projects.length > 1,
         activity,
         health,
@@ -583,7 +605,13 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const conversations = new Conversations(Math.max(0, ...host.browsers.map((b) => b.staleMinutes)) * 60_000);
   for (const t of activity.tasks()) conversations.update(t);
   activity.subscribe((e) => {
-    if (e.type === 'task') conversations.update(e.task);
+    if (e.type !== 'task') return;
+    conversations.update(e.task);
+    const { kind, status, thread } = e.task;
+    if (kind === 'chat' && status !== 'running' && thread && isWebChannel(thread.channel))
+      void nameChat(`${thread.channel}:${thread.ts}`).catch((err: Error) =>
+        log.warn(`naming a chat: ${err.message}`),
+      );
   });
   const tabSweeper = new TabSweeper({
     browsers: () =>

@@ -67,6 +67,17 @@ export function sessionRoutes(c: ServerContext): Route<unknown>[] {
       void send({ channel, threadTs, ts: threadTs, user: 'admin', text });
       return { ok: true, threadKey: session.threadKey };
     }),
+    // The session page's Rename: the owner's name for the conversation; empty goes back to the default.
+    route('POST /sessions/:id/title', async ({ req, params }) => {
+      c.human(req);
+      const title = str((await readJson(req)).text)
+        ?.replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+      const { session } = threadOf(params.id ?? '');
+      store.setThreadTitle(session.threadKey, title || undefined, 'owner');
+      return { ok: true, title: store.threadTitle(session.threadKey)?.title ?? null };
+    }),
     // The session page's reply box, from an unlocked browser.
     route('POST /sessions/:id/say', async ({ req, params }) => {
       c.human(req);
@@ -109,7 +120,7 @@ export function sessionRoutes(c: ServerContext): Route<unknown>[] {
             (e) => e.action_id === actionId && (e.value ?? '') === value,
           ),
       );
-      if (!message || !real) throw new HttpError(404, 'No such button in this thread');
+      if (!message || !real) throw new HttpError(404, 'No such button in this session');
       const done = await options.button({
         actionId,
         value,

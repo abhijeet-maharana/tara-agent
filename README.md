@@ -77,15 +77,17 @@ Create `<repo>/.tara/jobs.json`. tara-agent picks up changes within 30 seconds.
 }
 ```
 
-What the job does goes in its skill, `.claude/skills/order-report/SKILL.md`, under a section for the job:
+**A job is its skill.** `skill` is the job's id, and the job is named after it (`order-report` → *Order Report*). What the job does goes in that skill, `.claude/skills/order-report/SKILL.md`, under a `## Job` section:
 
 ```markdown
-## Job: `daily-report`
+## Job
 
 Check yesterday's late orders and summarise them.
 ```
 
-Type `run daily report` in the Inbox chat box to try it right away.
+To try it right away, press **Run now** on the Jobs page, or type `run order report` in the Inbox chat box.
+
+`skill` and `cron` are all most jobs need. Every other job option (model, time limits, a cheap `gate` check, steps) is optional: see [Jobs](docs/configuration.md#jobs).
 
 ## Run it as a service
 
@@ -151,18 +153,25 @@ No commands to remember: just write in the Inbox chat box, or tap 🎤 for a voi
 
 Open `http://127.0.0.1:4100` (or the address you set under `http`).
 
-![The Home page: what needs attention, coming up and just ran](docs/images/home.png)
-
 ![The Approvals page: a login request, decisions with your own options, and drafts waiting to go out](docs/images/approvals.png)
 
 | Page | Shows |
 |---|---|
-| **Inbox** | The installed app's home: what needs you (urgent, waiting, later), a chat box with voice notes, and the latest job runs |
-| **Home** | What's running (each links to its live transcript), Claude usage, what needs attention (waiting cards by project and kind, the cards to start with, failing and paused jobs), recent runs that did something with their first line (each opens its transcript), and what's coming up (jobs every 30 min or more often on one line) |
-| **Approvals** | Questions (paused runs first), drafts to send (Approve all per kind) and notices (Mark all seen), folded to one card line each; past decisions |
+| **Inbox** (`/`) | The start page: what's running and Claude usage, what needs you (urgent, waiting, later), the job runs of the last 3 days, what's coming up, and a chat box with voice notes |
+| **Approvals** | A draft's whole life in three tabs. **Waiting**: questions (paused runs first), drafts to send (Approve all per kind) and notices (Mark all seen). **Queued**: approved drafts in the order they go out. **Done**: past decisions |
 | **Jobs** | **List**: every job with its schedule, recent results, usage, **Run now** and **Pause**. **Timeline** (`/schedule`): a day of runs with queue slots, overlaps, free time and missed runs |
-| **Sessions** | Every conversation and job run, with full transcripts; a running one shows its steps live, with **Stop** |
-| **Code** | Each repo's uncommitted changes, diffs and files (read-only) |
+| **Sessions** | Every chat and job run, with full transcripts; a running one shows its steps live, with **Stop** |
+| **More** | Health, Reminders, Code (each repo's uncommitted changes, read-only), Browsers, Vault and Data, when they are set up |
+
+### Words the dashboard uses
+
+| Word | Means |
+|---|---|
+| **Session** | One conversation with Claude, on its own page: a chat you started, or a job run. You reply on its page to continue it |
+| **Run** | One time a job ran. Each run has a session |
+| **Approval** (card) | Something waiting for your decision: a question, or a draft to send |
+| **Queued** | An approved draft waiting for its queue's next send time |
+| **Notice** | A card that only tells you something; nothing to decide |
 
 ## Security
 

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Harness, HostConfig, JobConfig, McpServer, Project } from '../config/schema.js';
+import type { Harness, HostConfig, JobConfig, McpServer, Project, RunMcpServer } from '../config/schema.js';
 import { buildAgyArgs } from '../runner/agy.js';
 import { buildClaudeArgs } from '../runner/args.js';
 import type { Runner, RunOutcome } from '../runner/run.js';
@@ -64,7 +64,7 @@ export interface StepsInput {
   harness: Harness;
   env: NodeJS.ProcessEnv;
   folders: RunFolders;
-  mcpServers?: Record<string, McpServer>;
+  mcpServers?: Record<string, RunMcpServer>;
   signal: AbortSignal;
   /** The whole run's deadline (ms): no step runs past it. */
   deadline?: number;

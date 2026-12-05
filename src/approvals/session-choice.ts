@@ -61,7 +61,7 @@ export function sessionChoice(
   });
   if (size !== undefined && size >= CONTEXT_LARGE)
     return both('new', `large context (${tokens(size)} tokens)`);
-  if (turns >= TURNS_MANY) return both('new', `long thread (${turns} turns)`);
+  if (turns >= TURNS_MANY) return both('new', `long session (${turns} turns)`);
   if (idle >= IDLE_LONG_MS) return both('new', `session idle for ${days(idle)}`);
   if (!state) return both('continue', 'follow-up to the run that asked, still small');
   const facts = [

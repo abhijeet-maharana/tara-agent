@@ -48,7 +48,7 @@ describe('sessionChoice: where a decision is acted on', () => {
 
   it.each([
     ['a large context', state({ contextTokens: CONTEXT_LARGE }), /^large context \(100k tokens\)$/],
-    ['a long thread', state({ turns: TURNS_MANY }), /^long thread \(8 turns\)$/],
+    ['a long thread', state({ turns: TURNS_MANY }), /^long session \(8 turns\)$/],
     ['an idle session', state({ lastAt: NOW - IDLE_LONG_MS }), /^session idle for 3 days$/],
   ])('advises a new session for %s, and still offers to continue', (_, s, why) => {
     const choice = sessionChoice(card(), started, s, NOW);

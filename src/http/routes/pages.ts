@@ -20,7 +20,7 @@ import {
   anchor,
   type DashboardContext,
   errorPage,
-  homePage,
+  homeParts,
   type JobView,
   jobsPage,
   jobWeeks,
@@ -41,6 +41,7 @@ import { remindersPage } from '../reminders-page.js';
 import { makeRoute, type Route, type RouteRequest } from '../router.js';
 import { isDayKey, schedulePage } from '../schedule.js';
 import { BUTTONS_SCRIPT, isPickNote, threadNotes, threadPage } from '../thread.js';
+import { firstPrompt, splitMessage } from '../transcript.js';
 import { vaultPage } from '../vault-page.js';
 
 /** A dashboard page: its HTML, or undefined to fall through to the JSON API of the same path. */
@@ -61,7 +62,7 @@ const BROWSER_DAYS = 30;
 export function pageRoutes(c: ServerContext): PageRoute[] {
   const { options, now, timeZone } = c;
   const { store, scheduler } = options;
-  const { reminders, health, observe, approvals, browsers, code, vault } = options;
+  const { reminders, health, observe, approvals, browsers, code, vault, mcpServers } = options;
   const namesOf = (ctx: DashboardContext) => ctx.projects.map((p) => p.config.name);
   /** `?project=` when it is one of the dashboard's projects. */
   const projectParam = (url: URL, ctx: DashboardContext) => {
@@ -93,9 +94,24 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
         .filter((t) => t.status === 'running' && t.thread)
         .map((t) => [threadKey(t.thread?.channel ?? '', t.thread?.ts ?? ''), t.jobId] as const),
     );
+    const sessions = store.sessionsOverview({
+      project,
+      kind,
+      limit: SESSIONS_PAGE,
+      offset: (pageNo - 1) * SESSIONS_PAGE,
+    });
+    // Chats on this page without a name get one in the background; the list's refresh shows it.
+    for (const s of sessions)
+      if (!s.title && !s.jobId && !runningThreads.has(s.threadKey))
+        void options
+          .nameChat?.(s.threadKey, () => {
+            const first = c.preview(s.project, s.sessionId);
+            return { message: (first && splitMessage(first)?.message) ?? first, reply: s.lastRun?.output };
+          })
+          .catch(() => undefined);
     return sessionsPage(
       ctx,
-      store.sessionsOverview({ project, kind, limit: SESSIONS_PAGE, offset: (pageNo - 1) * SESSIONS_PAGE }),
+      sessions,
       c.jobNames(namesOf(ctx)),
       { project, kind },
       { preview: c.preview, runningThreads, now: now(), page: { at: pageNo, of: pages, total } },
@@ -129,6 +145,14 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
             .map((f) => ({ id: f.id, name: f.name, comment: f.comment }))
         : undefined;
     const canTap = Boolean(options.button) && c.canDecide(req);
+    // A chat opened before it had a name (or from before names): named now, shown from the next visit.
+    if (key && !session?.title && !jobId && !running)
+      void options
+        .nameChat?.(key, () => {
+          const first = entries ? firstPrompt(entries) : undefined;
+          return { message: (first && splitMessage(first)?.message) ?? first, reply: run?.output };
+        })
+        .catch(() => undefined);
     const notes =
       key && onDashboard
         ? {
@@ -143,16 +167,14 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       running,
       canStop: running && c.canDecide(req),
       canSay: session && options.continueThread ? c.canDecide(req) : undefined,
+      canRename: Boolean(session) && c.canDecide(req),
+      voice: Boolean(options.transcribe),
       files,
     });
   };
 
-  const home = async (r: RouteRequest, ctx: DashboardContext) => {
-    // `/?project=…` and `/?kind=…` were the sessions list before it moved to /sessions.
-    if (r.url.searchParams.has('project') || r.url.searchParams.has('kind')) return sessionsList(r, ctx);
-    const staleRepos = await c.staleRepos(now());
-    const at = now();
-    const runs = store.recentJobRuns(400);
+  /** What runs now, what comes up and which model does what: the Inbox's status parts. */
+  const homeData = (ctx: DashboardContext, at: number) => {
     // Jobs every half hour or more often: one line under "Coming up" instead of filling it.
     const every = new Map<string, number>();
     for (const p of namesOf(ctx))
@@ -176,12 +198,8 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
             ? `/jobs#${anchor({ project: t.project, id: t.jobId })}`
             : undefined,
       }));
-    const snap = health?.snapshot();
-    const sources = new Map((snap?.sources ?? []).map((x) => [x.id, x.title]));
-    const where = (key: string) => [...sources.entries()].find(([id]) => key.startsWith(`${id}:`))?.[1] ?? '';
-    return homePage(ctx, {
+    return homeParts(ctx, {
       live,
-      quote: pickQuote(loadQuotes(ctx.projects.map((p) => p.dir))),
       models: modelUses(ctx.projects, views, options.dashboard?.models),
       effort: options.dashboard?.models?.effort,
       jobs: views.map((j) => ({
@@ -189,41 +207,24 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
         everyMs: every.get(`${j.project}:${j.id}`),
         liveSessionId: j.startedAt ? c.liveJobSession(j.project, j.id, j.startedAt) : undefined,
       })),
-      // Each job's latest run that did something, so a job that ran three times doesn't fill the list.
-      latest: runs
-        .filter((run) => run.status !== 'silent' && run.status !== 'skipped')
-        .filter(
-          (run, i, all) => all.findIndex((x) => x.project === run.project && x.jobId === run.jobId) === i,
-        )
-        .slice(0, 8),
-      quietRuns: runs.filter(
-        (run) => (run.status === 'silent' || run.status === 'skipped') && run.startedAt >= at - DAY_MS,
-      ).length,
-      pending: approvals ? store.items({ statuses: ['pending'], limit: ITEMS_LIMIT }) : [],
       usage: c.usageNow(at),
-      health: health
-        ? {
-            problems: c
-              .redChecks()
-              .filter((check) => !check.key.startsWith('jobs:'))
-              .map((check) => ({ name: check.name, where: where(check.key) })),
-            watch: (snap?.checks ?? []).filter((check) => check.status === 'warn').length,
-          }
-        : undefined,
-      staleRepos,
       uptimeSeconds: Math.floor((at - c.started) / 1000),
       now: at,
     });
   };
 
-  /** The Inbox: what needs you, a chat box and the latest job runs (see http/inbox.ts). */
-  const inbox = async ({ req }: RouteRequest, ctx: DashboardContext) => {
+  /** The Inbox, the start page (`/` and the app's `/inbox`): what needs you, what runs, a chat box (see http/inbox.ts). */
+  const inbox = async (r: RouteRequest, ctx: DashboardContext) => {
+    // `/?project=…` and `/?kind=…` were the sessions list before it moved to /sessions.
+    if (r.url.searchParams.has('project') || r.url.searchParams.has('kind')) return sessionsList(r, ctx);
+    const { req } = r;
     const at = now();
     const attention = await c.glance.attentionNow();
     const names = c.jobNames(namesOf(ctx));
-    const runs = store
-      .recentJobRuns(60)
-      .filter((r) => r.status !== 'silent' && r.status !== 'skipped' && r.endedAt >= at - 3 * DAY_MS)
+    const recent = store.recentJobRuns(60).filter((run) => run.endedAt >= at - 3 * DAY_MS);
+    const quiet = (run: { status: string }) => run.status === 'silent' || run.status === 'skipped';
+    const runs = recent
+      .filter((run) => !quiet(run))
       .slice(0, 25)
       .map((run) => {
         // A run "needs you" while a card it raised waits for a decision.
@@ -243,6 +244,12 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
     return inboxPage(ctx, {
       attention,
       runs,
+      quietRuns: recent.filter((run) => quiet(run) && run.startedAt >= at - DAY_MS).length,
+      notices: approvals
+        ? store.items({ statuses: ['pending'], limit: ITEMS_LIMIT }).filter(isNotice).length
+        : 0,
+      home: homeData(ctx, at),
+      quote: pickQuote(loadQuotes(ctx.projects.map((p) => p.dir))),
       projects: ctx.projects.map((p) => ({ name: p.config.name, title: p.config.title ?? p.config.name })),
       canSay: c.canDecide(req),
       chat: Boolean(options.startChat),
@@ -411,7 +418,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
   };
 
   return [
-    route('GET /', home),
+    route('GET /', inbox),
     route('GET /inbox', inbox),
     route('GET /sessions', sessionsList),
     route('GET /sessions/:id', ({ req, params }, ctx) => sessionView(req, ctx, params.id ?? '')),
@@ -420,7 +427,8 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       const id = store.getSession(`${params.channel}:${params.ts}`)?.sessionId;
       if (id) return sessionView(req, ctx, id);
       const messages = isWebChannel(params.channel) ? store.webThread(params.channel, params.ts ?? '') : [];
-      if (!messages.length) return errorPage(ctx, 404, 'This thread has no session yet, or it was cleared.');
+      if (!messages.length)
+        return errorPage(ctx, 404, 'This session has not started yet, or it was cleared.');
       // A chat just started from the Inbox: only the person's message so far; its session comes soon.
       const at = now();
       if (messages.every((m) => m.user || isPickNote(m)) && at - (messages[0]?.createdAt ?? 0) < 5 * 60_000) {
@@ -470,6 +478,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
               problem: vault.problem,
               logins: saved,
               uses: vault.uses({ limit: 100 }),
+              mcpServers: mcpServers?.list() ?? [],
               suggestions,
               canEdit: c.canDecide(req),
               now: now(),

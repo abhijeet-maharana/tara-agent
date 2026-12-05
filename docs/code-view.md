@@ -6,7 +6,7 @@ See what changed in your repos from a phone: each repo's uncommitted changes, th
 
 | Page | Shows |
 |---|---|
-| `/code` | One row per repo: branch, how many files changed (+/− lines), last commit (amber when there are changes and it is over 3 days old; Home lists those repos too) |
+| `/code` | One row per repo: branch, how many files changed (+/− lines), last commit (amber when there are changes and it is over 3 days old; the Inbox lists repos with changes too) |
 | `/code/<repo>` | The changed files: **M** modified, **A** added, **D** deleted, **N** new and not added to git, **!** conflict; staged changes are marked in the tooltip. Grouped by folder (first two folders), closed when there are more than 30 changes |
 | `/code/<repo>/diff?path=` | The change against the last commit (staged and unstaged together), line numbers, wrapped for a phone. A new file shows as all added lines. First 2,000 lines |
 | `/code/<repo>/files?path=` | A folder: subfolders, files, and which of them changed |

@@ -158,6 +158,21 @@ export class Vault {
     return this.key;
   }
 
+  /** Encrypts another secret of tara-agent's (a remote MCP server's token), bound to `purpose`. */
+  sealValue(purpose: string, plain: string): string {
+    return seal(this.needKey(), purpose, plain);
+  }
+
+  /** Opens what `sealValue` made; throws when the key or the purpose doesn't match. */
+  openValue(purpose: string, sealed: string): string {
+    return open(this.needKey(), purpose, sealed);
+  }
+
+  /** Adds a line to the vault's log (also used for MCP server changes). */
+  log(u: Omit<VaultUse, 'id' | 'at'>): void {
+    this.logUse(u);
+  }
+
   private secretOf(row: VaultRow): Secret {
     const parsed = JSON.parse(open(this.needKey(), `login:${row.id}`, row.secret)) as Secret;
     if (typeof parsed.password !== 'string') throw new VaultKeyError('Damaged vault value');

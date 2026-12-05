@@ -1,5 +1,5 @@
 import type { Bridge, RunContext } from '../bridge/bridge.js';
-import type { HostConfig, McpServer, Project, SelfImprove } from '../config/schema.js';
+import type { HostConfig, Project, RunMcpServer, SelfImprove } from '../config/schema.js';
 import { buildClaudeArgs } from '../runner/args.js';
 import type { Runner, RunOutcome } from '../runner/run.js';
 import { isNoLesson, learnPrompt, type RunUse, type UsageNote } from '../scheduler/prompt.js';
@@ -110,7 +110,7 @@ export interface LearnRequest {
   /** The run's `--effort` when it isn't the host's (a job's own `effort`). */
   effort?: string;
   /** The job's own MCP servers, as the run had them, so the turn sees the same tools (and cache). */
-  mcpServers?: Record<string, McpServer>;
+  mcpServers?: Record<string, RunMcpServer>;
   /** What the run used, against the job's usual, so the turn can also make the next run cheaper. */
   usage?: UsageNote;
   /** The job step whose session this is: the turn changes only that step's part of the skill. */

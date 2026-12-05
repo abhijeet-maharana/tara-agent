@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { type DashboardContext, homePage } from '../src/http/dashboard.js';
+import type { DashboardContext } from '../src/http/dashboard.js';
+import { inboxPage } from '../src/http/inbox.js';
 import { loadQuotes, parseQuotes, pickQuote, QUOTES_FILE } from '../src/http/quotes.js';
 
 describe('quotes', () => {
@@ -27,12 +28,12 @@ describe('quotes', () => {
     expect(pickQuote([], () => 0)).toBeUndefined();
   });
 
-  it('shows the quote on Home, escaped, and nothing without one', () => {
+  it('shows the quote on the Inbox, escaped, and nothing without one', () => {
     const ctx: DashboardContext = { projects: [], timeZone: 'UTC', agentName: 'tara' };
-    const data = { jobs: [], latest: [], quietRuns: 0, pending: [], uptimeSeconds: 0, now: 0 };
-    expect(homePage(ctx, { ...data, quote: 'Do it <now>' })).toContain(
+    const data = { runs: [], projects: [], canSay: false, chat: false, voice: false, push: false, now: 0 };
+    expect(inboxPage(ctx, { ...data, quote: 'Do it <now>' })).toContain(
       '<span class="quote-text">Do it &lt;now&gt;</span>',
     );
-    expect(homePage(ctx, data)).not.toContain('class="quote"');
+    expect(inboxPage(ctx, data)).not.toContain('class="quote"');
   });
 });

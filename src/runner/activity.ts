@@ -48,7 +48,8 @@ export type ActivityEvent =
   | { type: 'usage'; usage: RateLimit };
 
 export const MAX_STEPS = 40;
-const MAX_TEXT = 600;
+/** Enough for most chat replies, which the session page shows whole as they are written. */
+const MAX_TEXT = 4000;
 /** Finished tasks kept for tabs that open later. */
 const KEEP_DONE = 12;
 /** Changes inside a run are sent at most this often; start and end go out at once. */

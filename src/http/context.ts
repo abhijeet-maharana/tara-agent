@@ -6,8 +6,7 @@ import type { Project, QueueConfig } from '../config/schema.js';
 import { threadKey } from '../sessions/manager.js';
 import { addDays, midnight } from '../util/time.js';
 import { ITEMS_LIMIT, isNotice } from './approvals.js';
-import { staleWork } from './code.js';
-import { type DashboardContext, type HomeUsage, jobState, type StaleRepo, tabbed } from './dashboard.js';
+import { type DashboardContext, type HomeUsage, jobState, tabbed } from './dashboard.js';
 import { Glance, type NextRun } from './glance.js';
 import { ADMIN_COOKIE, adminCookieValue, cookie, localAddress, sameSecret } from './guards.js';
 import { DAY_MS, HttpError } from './io.js';
@@ -296,18 +295,6 @@ export function serverContext(options: HttpOptions) {
     );
   };
 
-  /** Repos whose uncommitted changes have waited a while (the Code page's readers, cached), for Home. */
-  const staleRepos = async (at: number): Promise<StaleRepo[]> => {
-    const readers = options.code?.readers ?? [];
-    const statuses = await Promise.all(readers.map((r) => r.status().catch(() => undefined)));
-    return readers.flatMap((r, i) => {
-      const s = statuses[i];
-      return s && staleWork(s, at) && s.head
-        ? [{ name: r.repo.name, title: r.repo.title, files: s.changes.length, lastCommit: s.head.at }]
-        : [];
-    });
-  };
-
   /** The context every page needs, with the sidebar badge counts; undefined without the dashboard. */
   const pageContext = (): DashboardContext | undefined => {
     const dash = options.dashboard;
@@ -373,10 +360,8 @@ export function serverContext(options: HttpOptions) {
     human,
     canDecide,
     adminHeader,
-    redChecks,
     codeReader,
     searchAll,
-    staleRepos,
     pageContext,
   };
 }

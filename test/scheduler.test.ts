@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { HostConfig, Project, SelfImprove } from '../src/config/schema.js';
+import type { HostConfig, Project, RemoteMcpServer, SelfImprove } from '../src/config/schema.js';
 import { startHttpServer } from '../src/http/server.js';
 import type { RunOptions, RunOutcome } from '../src/runner/run.js';
 import type { GateRunner } from '../src/scheduler/gate.js';
@@ -73,6 +73,8 @@ function setup(opts: {
   gate?: GateRunner;
   /** Whether a `requires` URL answers. */
   probe?: (url: string) => Promise<boolean>;
+  /** The project's remote MCP servers (the Vault page's). */
+  remoteMcpServers?: (project: string) => Record<string, RemoteMcpServer>;
 }) {
   const chat = new FakeChat('ts');
   if (opts.stream) chat.stream = opts.stream;
@@ -100,6 +102,7 @@ function setup(opts: {
     newSessionId: () => 'sid',
     gate: opts.gate,
     probe: opts.probe,
+    remoteMcpServers: opts.remoteMcpServers,
     run: async (o) => {
       calls.push(o);
       await opts.during?.();
@@ -404,6 +407,37 @@ describe('Scheduler', () => {
       /## Step Output[\s\S]*### Home\nhome: 1 finding[\s\S]*### Cart\ncart: fine[\s\S]*Its "### Step" parts were done by the sessions before you/,
     );
     expect(main.mcpServers).toEqual(home.mcpServers);
+    await scheduler.stop();
+  });
+
+  it("gives every session the project's remote MCP servers; the job's own server wins a name clash", async () => {
+    const { calls, scheduler } = setup({
+      jobs: [
+        {
+          ...baseJob,
+          mcpServers: { browser: { command: 'npx', args: ['mcp'] } },
+          steps: [{ name: 'Home' }],
+        },
+      ],
+      replies: ['home: fine', 'Headline\n---\nDone'],
+      remoteMcpServers: (project): Record<string, RemoteMcpServer> =>
+        project === 'shop'
+          ? {
+              tracker: { type: 'http', url: 'https://mcp.example.com/mcp' },
+              browser: { type: 'http', url: 'https://other.example.com/' },
+            }
+          : {},
+    });
+    scheduler.start();
+    scheduler.trigger('shop', 'sla', 'U1');
+    await scheduler.idle();
+    const [step, main] = calls as [RunOptions, RunOptions];
+    const want = {
+      tracker: { type: 'http', url: 'https://mcp.example.com/mcp' },
+      browser: { command: 'npx', args: ['mcp'], env: {} },
+    };
+    expect(step.mcpServers).toEqual(want);
+    expect(main.mcpServers).toEqual(want);
     await scheduler.stop();
   });
 

@@ -61,7 +61,7 @@ export function systemRoutes(c: ServerContext): Route<unknown>[] {
       };
     }),
     // Before a restart: stop starting scheduled and queue runs, let running work finish, then restart
-    // once `/health` says `idle`. Needs x-tara-admin (the deploy reads it as root, like jarvis-doctor).
+    // once `/health` says `idle`. Needs x-tara-admin (the deploy reads it as root, like a host repair script).
     ...(drain
       ? [
           route('POST /drain', async ({ req }) => {

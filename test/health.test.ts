@@ -707,7 +707,7 @@ describe('projectChecks and sources', () => {
 });
 
 describe('Health in the dashboard', () => {
-  it('serves the page, the JSON and Check again; Home and attention show red checks', async () => {
+  it('serves the page, the JSON and Check again; the Inbox and attention show red checks', async () => {
     const store = new Store(':memory:');
     let status: Check['status'] = 'ok';
     const monitor = new HealthMonitor({
@@ -769,8 +769,9 @@ describe('Health in the dashboard', () => {
       const snap = (await fetch(`${base}/health/checks`).then((r) => r.json())) as { checks: Check[] };
       expect(snap.checks[0]).toMatchObject({ name: 'WhatsApp', status: 'bad' });
 
+      // The Inbox (the start page) lists red checks through attention (below); its sidebar counts them.
       const home = await fetch(`${base}/`, { headers: { accept: 'text/html' } }).then((r) => r.text());
-      expect(home).toContain('WhatsApp has a problem');
+      expect(home).toMatch(/href="\/health" class="nav-item">.*?<span class="badge"[^>]*>1</s);
     } finally {
       server.close();
     }

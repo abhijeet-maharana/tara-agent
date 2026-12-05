@@ -57,7 +57,7 @@ document.querySelectorAll('form[data-ask]').forEach((f) => f.addEventListener('s
     f.question.value = '';
     const t = document.createElement('div');
     t.className = 'clear';
-    t.innerHTML = 'Asked' + (j.url ? ': <a href="' + j.url + '">open the conversation</a>' : '. The answer comes under Sessions.');
+    t.innerHTML = 'Asked' + (j.url ? ': <a href="' + j.url + '">open the session</a>' : '. The answer comes under Sessions.');
     f.replaceWith(t);
   } catch (err) { toast(err.message, { error: true }); b.disabled = false; }
 }));
@@ -284,7 +284,7 @@ function askBox(
     return `<p class="dim" style="margin-top:18px;font-size:13px"><a href="/unlock">Unlock this browser</a> to ask ${esc(about)}.</p>`;
   return `<form class="ask card" data-ask="${repoUrl(repo, 'ask')}" data-path="${esc(file)}">
 <label class="field">Ask about ${esc(about)}<textarea class="input" name="question" required placeholder="${esc(placeholder)}"></textarea></label>
-<div class="actions"><button type="submit" class="btn">Ask</button><span class="dim" style="font-size:12.5px">Starts a conversation in the project.</span></div></form>`;
+<div class="actions"><button type="submit" class="btn">Ask</button><span class="dim" style="font-size:12.5px">Starts a session in the project.</span></div></form>`;
 }
 
 export function codeDiffPage(

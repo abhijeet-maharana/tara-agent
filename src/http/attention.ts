@@ -107,14 +107,16 @@ export async function gatherAttention(src: AttentionSources): Promise<Attention>
   const items: AttentionItem[] = [];
   const notes: string[] = [];
 
-  for (const a of src.approvals())
+  // Notices only tell: the Inbox shows them as one line, not as something waiting for a decision.
+  for (const a of src.approvals().filter((i) => i.kind !== 'notice'))
     items.push({
       key: `approval:${a.id}`,
       tier: 'waiting',
       kind: 'approval',
       project: a.project,
       title: a.status === 'uncertain' ? `Did it go out? ${a.title}` : `Approval waiting: ${a.title}`,
-      url: '/approvals',
+      // Straight to its card, opened (src/http/approvals.ts reads #item-…).
+      url: `/approvals#item-${encodeURIComponent(a.id)}`,
       at: a.createdAt,
     });
 

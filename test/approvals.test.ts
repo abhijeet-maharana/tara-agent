@@ -1538,7 +1538,7 @@ describe('closing options and the project hook', () => {
   });
 });
 
-describe('a decision on a card with handoff notes acts in a new thread', () => {
+describe('a decision on a card with handoff notes acts in a new session', () => {
   it('hands a job card to a fresh run of the job with the notes, never resuming; a plain no runs nothing', async () => {
     const { project, store, approvals, jobs } = setup();
     const fresh: Array<{ jobId: string; text: string; handoff?: string; from: object; declined: boolean }> =
@@ -1580,7 +1580,7 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
     ]);
   });
 
-  it('says on the Slack card that the decision continues in a new thread', async () => {
+  it('says on the Slack card that the decision continues in a new session', async () => {
     const { project, chat, approvals } = setup();
     await approvals.requestDecision(
       { project, channel: 'web-shop', threadTs: '91.1' },
@@ -1622,7 +1622,10 @@ describe('a decision on a card with handoff notes acts in a new thread', () => {
       expect.objectContaining({ thread: run?.ts, text: '📝 *Send the invoice*' }),
     );
     expect(chat.posts).toContainEqual(
-      expect.objectContaining({ thread: '92.1', text: expect.stringContaining('continues in a new thread') }),
+      expect.objectContaining({
+        thread: '92.1',
+        text: expect.stringContaining('continues in a new session'),
+      }),
     );
     expect(chats).toHaveLength(1);
     expect(chats[0]).toMatchObject({ channel: 'web-shop', threadTs: run?.ts });
@@ -1705,7 +1708,10 @@ describe('acting on a decision as the job', () => {
     const newThread = runs[1]?.ts as string;
     expect(store.getSession(`web-shop:${newThread}`)).toMatchObject({ sessionId: 'sid2', started: true });
     expect(chat.posts).toContainEqual(
-      expect.objectContaining({ thread: first, text: expect.stringContaining(`/${newThread}|a new thread`) }),
+      expect.objectContaining({
+        thread: first,
+        text: expect.stringContaining(`/${newThread}|a new session`),
+      }),
     );
     expect(chat.posts).toContainEqual(
       expect.objectContaining({ thread: newThread, text: expect.stringContaining('*Cut bids*') }),
