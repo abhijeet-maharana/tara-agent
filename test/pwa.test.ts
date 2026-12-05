@@ -79,7 +79,7 @@ describe('push', () => {
     expect(sent).toEqual([
       {
         endpoint: SUB.endpoint,
-        body: { title: 'Sync failed', body: 'shop', url: '/inbox', tag: 'job-failing:shop/sync:1' },
+        body: { title: 'Sync failed', body: 'shop', url: '/approvals', tag: 'job-failing:shop/sync:1' },
       },
     ]);
     expect(await push.tick()).toBe(0);
@@ -108,7 +108,7 @@ describe('push', () => {
     expect(sent).toEqual([]);
     now = Date.parse('2026-12-06T07:01:00Z');
     expect(await push.tick()).toBe(2);
-    expect(JSON.parse(sent[0] as string)).toMatchObject({ title: '2 urgent items', url: '/inbox' });
+    expect(JSON.parse(sent[0] as string)).toMatchObject({ title: '2 urgent items', url: '/approvals' });
   });
 
   it('drops subscriptions the push service says are gone, and retries when nothing got through', async () => {
@@ -234,7 +234,7 @@ describe('app routes', () => {
     expect(await res.text()).toContain('name="token"');
   });
 
-  it('shows the Inbox in tiers, with the chat box and the mic for an unlocked browser', async () => {
+  it('shows the Inbox with one line for the Approvals page, the chat box and the mic for an unlocked browser', async () => {
     const { base } = await start({
       startChat: async () => ({ channel: 'web-shop', ts: '1.000001' }),
       transcribe: async () => 'hi',
@@ -242,15 +242,14 @@ describe('app routes', () => {
     const html = await (
       await fetch(`${base}/inbox`, { headers: { accept: 'text/html', ...unlocked } })
     ).text();
-    expect(html).toContain('<h2>Urgent</h2>');
-    expect(html).toContain('<h2>Waiting</h2>');
-    expect(html).toContain('Post on X');
+    expect(html).toContain('1 to decide · 1 failing job');
+    expect(html).not.toContain('Post on X'); // decided on the Approvals page
     expect(html).toContain('id="chat"');
     expect(html).toContain('data-mic');
     expect(html).toContain('rel="manifest"');
   });
 
-  it('folds several red health checks into one card and keeps the chat box last, outside the refreshed list', async () => {
+  it('counts red health checks in the Approvals line and keeps the chat box last, outside the refreshed list', async () => {
     const health = (name: string) =>
       item({ key: `health:${name}:1`, kind: 'health', title: `${name} has a problem`, url: '/health' });
     const { base } = await start({
@@ -260,10 +259,9 @@ describe('app routes', () => {
     const html = await (
       await fetch(`${base}/inbox`, { headers: { accept: 'text/html', ...unlocked } })
     ).text();
-    expect(html).toContain('2 health checks failing');
-    expect(html).toContain('Disk · Cloudflare');
+    expect(html).toContain('1 failing job · 2 health problems');
     expect(html).not.toContain('Disk has a problem');
-    expect(html).toContain('2 need you');
+    expect(html).toContain('3 need you');
     const live = html.indexOf('id="inbox-live"');
     const runs = html.indexOf('<h2>Runs</h2>');
     expect(live).toBeGreaterThan(-1);

@@ -554,6 +554,9 @@ const MIGRATIONS = [
      updated_at INTEGER NOT NULL,
      PRIMARY KEY (project, name)
    );`,
+  // Failing jobs and red health checks the owner skipped (Approvals → Problems), by attention key. The
+  // key holds the failure streak or the time it turned red, so failing again shows a new item.
+  `CREATE TABLE skipped_attention (key TEXT PRIMARY KEY, by TEXT NOT NULL, at INTEGER NOT NULL);`,
 ];
 
 /** A browser that asked for Web Push notifications (its PushSubscription). */
@@ -2208,6 +2211,19 @@ export class Store {
   markPushed(keys: string[], at: number): void {
     const add = this.db.prepare('INSERT OR IGNORE INTO push_sent (key, at) VALUES (?, ?)');
     for (const k of keys) add.run(k, at);
+  }
+
+  /** Hides an attention item until its key changes (it fails again); skips older than 90 days are forgotten. */
+  skipAttention(key: string, by: string, at: number): void {
+    this.db.prepare('DELETE FROM skipped_attention WHERE at < ?').run(at - 90 * 86_400_000);
+    this.db
+      .prepare('INSERT OR REPLACE INTO skipped_attention (key, by, at) VALUES (?, ?, ?)')
+      .run(key, by, at);
+  }
+
+  skippedAttention(): Set<string> {
+    const rows = this.db.prepare('SELECT key FROM skipped_attention').all() as Array<{ key: string }>;
+    return new Set(rows.map((r) => r.key));
   }
 
   /** Forgets pushed keys older than `before`: an item still open by then is pushed once more. */

@@ -18,7 +18,7 @@ import {
 } from './health/checks.js';
 import { claudeLoginReader } from './health/claude-login.js';
 import { readLogFiles } from './health/journal.js';
-import { HealthMonitor } from './health/monitor.js';
+import { HealthMonitor, problemChecks } from './health/monitor.js';
 import { Observability } from './health/observability.js';
 import { readOffsiteStatus } from './health/offsite.js';
 import { type AttentionSources, gatherAttention, githubPullRequests } from './http/attention.js';
@@ -328,17 +328,18 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     repos: readers,
     pullRequests,
     urgent: host.attention.urgent,
+    skipped: () => store.skippedAttention(),
     health: () =>
-      (health?.snapshot()?.checks ?? [])
-        .filter((c) => c.status === 'bad' && !c.unconfirmed && !c.key.startsWith('jobs:'))
-        .map((c) => ({
-          key: c.key,
-          project: c.project,
-          name: c.name,
-          detail: c.detail,
-          since: c.since,
-          quiet: c.quiet,
-        })),
+      problemChecks(health?.snapshot()?.checks ?? []).map((c) => ({
+        key: c.key,
+        project: c.project,
+        name: c.name,
+        status: c.status,
+        detail: c.detail,
+        since: c.since,
+        quiet: c.quiet,
+        link: c.link,
+      })),
   } satisfies AttentionSources;
   const attention = () => gatherAttention(attentionSources);
   // Push for urgent items only (src/web/push.ts). Git and GitHub items are never urgent, so they aren't read.

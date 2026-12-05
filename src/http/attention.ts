@@ -34,6 +34,10 @@ export interface AttentionItem {
   detail?: string;
   url?: string;
   at?: number;
+  /** A health check that needs a look soon (amber), not broken: a softer card, never pushed. */
+  warn?: boolean;
+  /** A health check's own page (a site to sign in to, a service's dashboard). */
+  link?: string;
 }
 
 export interface Attention {
@@ -67,20 +71,27 @@ export interface PullRequest {
 export interface AttentionSources {
   /** Pending approval items. */
   approvals: () => Item[];
+  /** Keys the owner skipped (a failing job, a red health check): left out until they change. */
+  skipped?: () => Set<string>;
   /** Permission prompts a run waits on: urgent (pushed), since the run is stopped until answered. */
   permissions?: () => Array<{ project: string; title: string; at: number; url?: string }>;
   jobs: () => AttentionJob[];
   repos?: RepoReader[];
   pullRequests?: () => Promise<PullRequest[]>;
   urgent?: UrgentRule[];
-  /** Confirmed red Health checks other than jobs (jobs come from `jobs`); those not `quiet` are urgent (pushed). */
+  /**
+   * Health checks that need a person (`problemChecks`): red ones not `quiet` are urgent (pushed); amber
+   * ones (`status: 'warn'`) wait under Later, so they show on Approvals but are never pushed or counted.
+   */
   health?: () => Array<{
     key: string;
     project?: string;
     name: string;
+    status?: 'ok' | 'warn' | 'bad';
     detail: string;
     since: number;
     quiet?: boolean;
+    link?: string;
   }>;
 }
 
@@ -152,21 +163,26 @@ export async function gatherAttention(src: AttentionSources): Promise<Attention>
       project: job.project,
       title: streak > 1 ? `${job.name} failed ${streak} times in a row` : `${job.name} failed`,
       detail: job.lastError?.slice(0, 300),
+      url: '/approvals#problems',
       at: job.lastRunAt?.getTime(),
     });
   }
 
-  for (const h of src.health?.() ?? [])
+  for (const h of src.health?.() ?? []) {
+    const warn = h.status === 'warn';
     items.push({
       key: `health:${h.key}:${h.since}`,
-      tier: h.quiet ? 'waiting' : 'urgent',
+      tier: warn ? 'later' : h.quiet ? 'waiting' : 'urgent',
       kind: 'health',
       ...(h.project && { project: h.project }),
-      title: `${h.name} has a problem`,
+      title: warn ? `${h.name} needs a look` : `${h.name} has a problem`,
       detail: h.detail.slice(0, 300),
-      url: '/health',
+      url: '/approvals#problems',
       at: h.since,
+      ...(warn && { warn: true }),
+      ...(h.link && { link: h.link }),
     });
+  }
 
   const statuses = await Promise.all(
     (src.repos ?? []).map(async (r) => ({
@@ -198,8 +214,10 @@ export async function gatherAttention(src: AttentionSources): Promise<Attention>
     }
   }
 
-  items.sort((a, b) => TIER_ORDER[a.tier] - TIER_ORDER[b.tier] || (b.at ?? 0) - (a.at ?? 0));
-  return { items, notes };
+  const skipped = src.skipped?.() ?? new Set<string>();
+  const kept = items.filter((i) => !skipped.has(i.key));
+  kept.sort((a, b) => TIER_ORDER[a.tier] - TIER_ORDER[b.tier] || (b.at ?? 0) - (a.at ?? 0));
+  return { items: kept, notes };
 }
 
 function prItem(pr: PullRequest): AttentionItem | undefined {

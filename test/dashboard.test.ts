@@ -671,14 +671,74 @@ describe('start page status', () => {
     expect(page).toContain('Claude usage 22% (5h window)');
   });
 
-  it('shows notices as one line on the Inbox, not as approvals waiting', async () => {
-    const base = { runs: [], projects: [], canSay: false, chat: false, voice: false, push: false, now: NOW };
-    expect(inboxPage(ctx, { ...base, notices: 2 })).toContain('2 notices to glance at');
+  it('sends approvals, failing jobs and health problems to the Approvals page, as one line here', () => {
+    const page = inboxPage(ctx, {
+      runs: [],
+      projects: [],
+      canSay: true,
+      chat: false,
+      voice: false,
+      push: false,
+      now: NOW,
+      waiting: { cards: 3, notices: 2 },
+      attention: {
+        notes: [],
+        items: [
+          {
+            key: 'job-failing:shop/sla:3',
+            tier: 'urgent',
+            kind: 'job-failing',
+            project: 'shop',
+            title: 'SLA failed',
+          },
+          { key: 'health:disk:1', tier: 'urgent', kind: 'health', title: 'Disk has a problem' },
+          {
+            key: 'approval:q',
+            tier: 'waiting',
+            kind: 'approval',
+            project: 'shop',
+            title: 'Approval waiting: Card q',
+          },
+          {
+            key: 'permission:1',
+            tier: 'urgent',
+            kind: 'permission',
+            project: 'shop',
+            title: 'A run asks to use Bash',
+            url: '/t/web-shop/1',
+          },
+        ],
+      },
+    });
+    expect(page).toContain('3 to decide · 1 failing job · 1 health problem · 2 notices');
+    expect(page).toContain('href="/approvals"');
+    expect(page).not.toContain('SLA failed');
+    expect(page).not.toContain('Approval waiting: Card q');
+    expect(page).toContain('A run asks to use Bash'); // a permission prompt is answered on its session page
+    expect(page).toContain('6 need you');
+  });
+
+  it('keeps notices out of attention: they wait on the Approvals page', async () => {
     const { items } = await gatherAttention({
       approvals: () => [item('a', 'shop', 'email', 'queue', 5), item('n', 'shop', 'notice', 'resume', 2)],
       jobs: () => [],
     });
     expect(items.map((i) => i.key)).toEqual(['approval:a']);
+  });
+
+  it('leaves out skipped problems until their key changes (failing again)', async () => {
+    const store = new Store(':memory:');
+    store.skipAttention('health:disk:100', 'owner', NOW);
+    const health = (since: number) => [{ key: 'disk', name: 'Disk', detail: '95%', since }];
+    const read = (since: number) =>
+      gatherAttention({
+        approvals: () => [],
+        jobs: () => [],
+        skipped: () => store.skippedAttention(),
+        health: () => health(since),
+      });
+    expect((await read(100)).items).toEqual([]);
+    expect((await read(200)).items.map((i) => i.key)).toEqual(['health:disk:200']); // red again: back
   });
 
   it('reads a headline out of Slack-style Markdown', () => {
@@ -952,6 +1012,125 @@ describe('approvals page', () => {
     jobNames: new Map([['shop:scout', 'Morning Scout']]),
   });
   const at = (text: string) => page.indexOf(text);
+
+  it('shows failing jobs and health problems first, as cards with what can be done', () => {
+    const withProblems = approvalsPage(ctx, {
+      tab: 'waiting',
+      items: [card('q1', 'decision', 'resume', 1)],
+      counts: { waiting: 1, done: 0 },
+      queues: () => ({}),
+      canDecide: true,
+      now: NOW,
+      problems: [
+        {
+          key: 'health:disk:1',
+          tier: 'urgent',
+          kind: 'health',
+          title: 'Disk has a problem',
+          detail: '95% used',
+        },
+        {
+          key: 'job-failing:shop/sla:2',
+          tier: 'urgent',
+          kind: 'job-failing',
+          project: 'shop',
+          title: 'SLA failed 2 times in a row',
+          detail: 'login <expired>',
+        },
+      ],
+    });
+    const p = (t: string) => withProblems.indexOf(t);
+    expect(p('id="problems"')).toBeLessThan(p('Needs your answer'));
+    expect(p('SLA failed 2 times')).toBeLessThan(p('Disk has a problem')); // jobs first
+    expect(withProblems).toContain('data-action="run" data-job="shop/sla" data-name="SLA">Run now');
+    expect(withProblems).toContain('<pre>login &lt;expired&gt;</pre>');
+    expect(withProblems).toContain('data-recheck>Check again');
+    expect(withProblems).toContain('href="/health">Open Health');
+    expect(withProblems).toContain('data-skip="job-failing:shop/sla:2"');
+    const locked = approvalsPage(ctx, {
+      tab: 'waiting',
+      items: [],
+      counts: { waiting: 0, done: 0 },
+      queues: () => ({}),
+      canDecide: false,
+      now: NOW,
+      problems: [{ key: 'health:disk:1', tier: 'urgent', kind: 'health', title: 'Disk has a problem' }],
+    });
+    expect(locked).not.toContain('data-recheck>');
+    expect(locked).not.toContain('data-skip=');
+    expect(locked).not.toContain('Nothing waiting for you');
+  });
+
+  it('gives health cards their fixes: Open its page, Run a missed job, Fix with Claude; amber ones last', () => {
+    const html = approvalsPage(ctx, {
+      tab: 'waiting',
+      items: [],
+      counts: { waiting: 0, done: 0 },
+      queues: () => ({}),
+      canDecide: true,
+      now: NOW,
+      problems: [
+        {
+          key: 'health:jobs:shop:skills:1',
+          tier: 'later',
+          kind: 'health',
+          project: 'shop',
+          title: 'Skill size needs a look',
+          warn: true,
+        },
+        {
+          key: 'health:project:shop:Logins:Store:1',
+          tier: 'urgent',
+          kind: 'health',
+          project: 'shop',
+          title: 'Store has a problem',
+          detail: 'Signed out',
+          link: 'https://store.example.com/login',
+        },
+        {
+          key: 'health:jobs:shop:slot:scout:1',
+          tier: 'later',
+          kind: 'health',
+          project: 'shop',
+          title: 'Morning Scout needs a look',
+          warn: true,
+        },
+        {
+          key: 'health:tara:restore-test:1',
+          tier: 'urgent',
+          kind: 'health',
+          title: 'Restore test has a problem',
+        },
+      ],
+    });
+    const at = (t: string) => html.indexOf(t);
+    expect(at('Store has a problem')).toBeLessThan(at('Skill size needs a look')); // red before amber
+    expect(html).toContain('class="card item warn" data-problem="health:jobs:shop:skills:1"');
+    expect(html).toContain(
+      'href="https://store.example.com/login" target="_blank" rel="noopener">Open store.example.com',
+    );
+    expect(html).toContain('data-action="run" data-job="shop/scout" data-name="Morning Scout">Run now');
+    expect(html).toContain('data-project="shop">Fix with Claude');
+    expect(html).toContain('data-project="auto">Fix with Claude'); // no project: Auto picks one
+    expect(html).toContain('Store has a problem (project shop), as the Health page says: Signed out');
+    const locked = approvalsPage(ctx, {
+      tab: 'waiting',
+      items: [],
+      counts: { waiting: 0, done: 0 },
+      queues: () => ({}),
+      canDecide: false,
+      now: NOW,
+      problems: [
+        {
+          key: 'health:tara:restore-test:1',
+          tier: 'urgent',
+          kind: 'health',
+          title: 'Restore test has a problem',
+        },
+      ],
+    });
+    expect(locked).not.toContain('data-fix=');
+  });
 
   it('puts questions first (paused runs, then the oldest), then notices, then drafts by kind', () => {
     expect(at('Needs your answer')).toBeLessThan(at('For your information'));
@@ -1359,6 +1538,7 @@ describe('page scripts', () => {
           queues: () => ({}),
           canDecide: true,
           now: NOW,
+          problems: [{ key: 'health:disk:1', tier: 'urgent', kind: 'health', title: 'Disk has a problem' }],
         }),
       ),
     ).toBeGreaterThan(0);
@@ -1385,9 +1565,10 @@ describe('page scripts', () => {
           projects: [],
           canSay: true,
           chat: true,
-          voice: false,
-          push: false,
+          voice: true,
+          push: true,
           home: status,
+          waiting: { cards: 1, notices: 0 },
           now: NOW,
         }),
       ),

@@ -89,13 +89,13 @@ export function payloadFor(items: AttentionItem[], projectTitle = (n: string) =>
       title: first.title,
       body:
         [first.project && projectTitle(first.project), first.detail].filter(Boolean).join(': ') || undefined,
-      url: first.url ?? '/inbox',
+      url: first.url ?? '/approvals',
       tag: first.key,
     };
   return {
     title: `${items.length} urgent items`,
     body: items.map((i) => `• ${i.title}`).join('\n'),
-    url: '/inbox',
+    url: '/approvals',
     tag: 'urgent',
   };
 }

@@ -1,4 +1,10 @@
-import { ago, type CheckView, type HealthSnapshot, type HealthStatus } from '../health/monitor.js';
+import {
+  ago,
+  type CheckView,
+  type HealthSnapshot,
+  type HealthStatus,
+  problemChecks,
+} from '../health/monitor.js';
 import type { HealthEvent } from '../store/store.js';
 import { type DashboardContext, esc, layout, pageHead, section } from './dashboard.js';
 import { healthTabs } from './observe.js';
@@ -11,18 +17,13 @@ export interface HealthPageData {
   label: (key: string) => string;
   uptimeSeconds: number;
   now: number;
+  /** Health cards on Approvals → Problems right now (the rest of `problemChecks` were skipped). */
+  cards?: number;
 }
 
 const STYLE = `<style>
-.health-rows{display:flex;flex-direction:column;gap:6px}
-.health-rows .row{align-items:flex-start}
-.health-rows .row .dot{margin-top:6px}
-.health-rows .row.ok{padding:8px 14px}
-.health-rows .row.ok .title{font-weight:500}
 .hgroup{margin:14px 0 6px;font-size:12px;color:var(--text-dim);text-transform:uppercase;letter-spacing:.05em}
 .hgroup:first-child{margin-top:0}
-.hdetail{color:var(--text);font-size:13.5px;margin-top:2px;overflow-wrap:anywhere}
-.row.ok .hdetail{color:var(--text-dim)}
 .head-actions{display:flex;gap:8px;align-items:center;margin:-6px 0 18px}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:6px}
 .tile{display:flex;gap:9px;align-items:flex-start;min-width:0;padding:8px 12px;background:var(--card-bg);border:1px solid var(--border);border-left:3px solid var(--rc,var(--border));border-radius:var(--radius);color:var(--text);text-decoration:none}
@@ -48,24 +49,6 @@ function when(ms: number, ctx: DashboardContext): string {
     hour: '2-digit',
     minute: '2-digit',
   }).format(ms);
-}
-
-function row(c: CheckView, now: number, opts: { source?: string } = {}): string {
-  const status = c.unconfirmed ? 'warn' : c.status;
-  const name = c.link
-    ? `<a class="title" href="${esc(c.link)}" target="_blank" rel="noopener">${esc(c.name)}</a>`
-    : `<span class="title">${esc(c.name)}</span>`;
-  const meta = [
-    opts.source ? esc(opts.source) : '',
-    c.status !== 'ok' && !c.unconfirmed ? `${WORD[c.status].toLowerCase()} for ${ago(now - c.since)}` : '',
-    c.unconfirmed ? 'just failed once: checking again before it counts' : '',
-    c.outages ? `${plural(c.outages, 'outage')} in 7 days` : '',
-  ].filter(Boolean);
-  return `<div class="row ${c.status === 'ok' ? 'ok' : ''}" data-key="${esc(c.key)}"><span class="dot ${DOT[status]}" role="img" aria-label="${
-    WORD[status]
-  }"></span><span class="grow">${name}${c.detail ? `<div class="hdetail">${esc(c.detail)}</div>` : ''}${
-    meta.length ? `<div class="meta">${meta.map((m) => `<span>${m}</span>`).join('')}</div>` : ''
-  }</span></div>`;
 }
 
 /** A check in one compact line (the source sections): name, and its detail cut to one line. */
@@ -116,17 +99,14 @@ export function healthPage(ctx: DashboardContext, data: HealthPageData): string 
       ? `⚠️ ${watch.length} to watch, nothing broken`
       : '✅ Everything is fine';
   const sub = `${summary} · checked ${ago(data.now - s.checkedAt)} ago · ${esc(up)}`;
-  const titles = new Map(s.sources.map((x) => [x.id, x.title]));
-  const sourceOf = (c: CheckView) =>
-    titles.get(s.sources.find((x) => c.key.startsWith(`${x.id}:`))?.id ?? '') ?? '';
-
-  const problems = [...bad, ...watch];
-  const problemsPart = problems.length
-    ? section(
-        'Needs you',
-        `<div class="health-rows">${problems.map((c) => row(c, data.now, { source: `${sourceOf(c)}${c.group && c.group !== sourceOf(c) ? ` · ${c.group}` : ''}` })).join('')}</div>`,
-        { sub: 'red ones (but slow problems) are pushed as urgent' },
-      )
+  // Problems are cards on Approvals (with Fix with Claude, Run now, Skip): this page only points there.
+  const open = problemChecks(s.checks).length;
+  const cards = Math.min(data.cards ?? open, open);
+  const skipped = open - cards;
+  const toApprovals = open
+    ? `<a class="card waiting-line ${bad.length ? 'bad' : 'warn'}" href="/approvals#problems"><span class="title">${
+        cards ? `${plural(cards, 'card')} to deal with on Approvals` : 'Nothing on Approvals'
+      }${skipped ? ` · ${skipped} skipped until ${skipped === 1 ? 'it fails' : 'they fail'} again` : ''}</span><span class="dim">Approvals →</span></a>`
     : '';
 
   const sources = s.sources
@@ -154,7 +134,7 @@ export function healthPage(ctx: DashboardContext, data: HealthPageData): string 
     { sub: 'every change of state' },
   );
 
-  const body = `${STYLE}${pageHead('Health', sub)}${healthTabs('now')}<div class="head-actions"><button type="button" class="btn ghost" id="recheck">Check again</button></div>${problemsPart}${sources}${historyPart}`;
+  const body = `${STYLE}${pageHead('Health', sub)}${healthTabs('now')}<div class="head-actions"><button type="button" class="btn ghost" id="recheck">Check again</button></div>${toApprovals}${sources}${historyPart}`;
   const script = `
 document.getElementById('recheck')?.addEventListener('click', async (e) => {
   const b = e.currentTarget; b.disabled = true; b.textContent = 'Checking…';

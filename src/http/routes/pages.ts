@@ -213,6 +213,13 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
     });
   };
 
+  /** Cards waiting for a decision and notices, for the Inbox's line about the Approvals page. */
+  const waitingCounts = () => {
+    const items = store.items({ statuses: ['pending', 'uncertain'], limit: ITEMS_LIMIT });
+    const notices = items.filter(isNotice).length;
+    return { cards: items.length - notices, notices };
+  };
+
   /** The Inbox, the start page (`/` and the app's `/inbox`): what needs you, what runs, a chat box (see http/inbox.ts). */
   const inbox = async (r: RouteRequest, ctx: DashboardContext) => {
     // `/?project=…` and `/?kind=…` were the sessions list before it moved to /sessions.
@@ -245,9 +252,8 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       attention,
       runs,
       quietRuns: recent.filter((run) => quiet(run) && run.startedAt >= at - DAY_MS).length,
-      notices: approvals
-        ? store.items({ statuses: ['pending'], limit: ITEMS_LIMIT }).filter(isNotice).length
-        : 0,
+      // What waits on the Approvals page, as one line here.
+      waiting: approvals ? waitingCounts() : undefined,
       home: homeData(ctx, at),
       quote: pickQuote(loadQuotes(ctx.projects.map((p) => p.dir))),
       projects: ctx.projects.map((p) => ({ name: p.config.name, title: p.config.title ?? p.config.name })),
@@ -269,7 +275,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
     };
   };
 
-  const approvalsList = ({ req, url }: RouteRequest, ctx: DashboardContext) => {
+  const approvalsList = async ({ req, url }: RouteRequest, ctx: DashboardContext) => {
     const at = now();
     const project = projectParam(url, ctx);
     const tab: ApprovalsTab = url.searchParams.get('tab') === 'done' ? 'done' : 'waiting';
@@ -295,6 +301,13 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       jobNames: c.jobNames(namesOf(ctx)),
       queues: queueReader(),
       canDecide: c.canDecide(req),
+      // Failing jobs and red health checks, as cards (of the chosen project, when one is).
+      problems:
+        tab === 'waiting'
+          ? ((await c.glance.attentionNow())?.items ?? []).filter(
+              (i) => (i.kind === 'job-failing' || i.kind === 'health') && (!project || i.project === project),
+            )
+          : undefined,
       now: at,
     });
   };
@@ -495,15 +508,17 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       : []),
     ...(health
       ? [
-          route('GET /health', (_r, ctx) =>
-            healthPage(ctx, {
+          route('GET /health', async (_r, ctx) => {
+            const attention = await c.glance.attentionNow();
+            return healthPage(ctx, {
               snapshot: health.snapshot(),
               history: health.history(7),
               label: (key) => health.label(key),
               uptimeSeconds: Math.floor((now() - c.started) / 1000),
               now: now(),
-            }),
-          ),
+              cards: attention?.items.filter((i) => i.kind === 'health').length,
+            });
+          }),
         ]
       : []),
     ...(observe

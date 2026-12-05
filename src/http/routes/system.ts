@@ -81,7 +81,21 @@ export function systemRoutes(c: ServerContext): Route<unknown>[] {
           }),
         ]
       : []),
-    ...(attention ? [route('GET /attention', () => attention())] : []),
+    ...(attention
+      ? [
+          route('GET /attention', () => attention()),
+          // Skip a failing job or red health check (Approvals → Problems) until it fails again.
+          route('POST /attention/skip', async ({ req }) => {
+            const by = c.human(req);
+            const { key } = await readJson(req, 2_000);
+            if (typeof key !== 'string' || key.length > 300 || !/^(job-failing|health):/.test(key))
+              throw new HttpError(400, 'key must be a failing job or health check');
+            options.store.skipAttention(key, by, now());
+            await c.glance.refreshAttention();
+            return { ok: true };
+          }),
+        ]
+      : []),
     route('POST /vmhost/metrics', async ({ req }) => {
       try {
         options.store.addVmHostSample(parseVmHostSample(await readJson(req, 4_000), now()));

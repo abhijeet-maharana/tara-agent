@@ -17,8 +17,9 @@ import {
 } from './dashboard.js';
 
 /**
- * The Inbox (`/`, and `/inbox` for the installed app): the one start page. What runs now, what needs
- * the owner in the three tiers of `/attention` (urgent, waiting, later), the latest job runs marked
+ * The Inbox (`/`, and `/inbox` for the installed app): the one start page. What runs now, one line for
+ * what waits on the Approvals page (cards, failing jobs, health problems: decided and fixed there), the
+ * rest of `/attention` (permission prompts, pull requests; Later folded), the latest job runs marked
  * "needs you", "failed" or "done", what comes up next, a box to start a chat, and the switch for push
  * notifications (src/web/push.ts).
  */
@@ -39,8 +40,8 @@ export interface InboxView {
   runs: InboxRun[];
   /** Runs in the last 24 hours that found nothing to do: one line under the runs. */
   quietRuns?: number;
-  /** Waiting notices (cards that only tell): one line that opens them. */
-  notices?: number;
+  /** What waits on the Approvals page: cards to decide and notices. Undefined without approvals. */
+  waiting?: { cards: number; notices: number };
   /** Running now, coming up, models (homeParts). */
   home?: HomeParts;
   /** One line from the projects' `.tara/quotes.txt`, picked at random for this visit (see quotes.ts). */
@@ -85,39 +86,56 @@ function itemHref(i: AttentionItem): string | undefined {
   return undefined;
 }
 
-function itemCard(ctx: DashboardContext, i: AttentionItem, tone: string, now: number): string {
+function itemCard(
+  ctx: DashboardContext,
+  i: AttentionItem,
+  tone: string,
+  now: number,
+  canAct = false,
+): string {
   const href = itemHref(i);
   const external = href && /^https?:/.test(href);
   const title = href
     ? `<a class="title" href="${esc(href)}"${external ? ' target="_blank" rel="noopener"' : ''}>${esc(i.title)}</a>`
     : `<span class="title">${esc(i.title)}</span>`;
-  return `<article class="card${tone ? ` ${tone}` : ''}">${title}<div class="meta">${
+  // A paused job can be resumed from here (the layout script handles data-action).
+  const job = /^job-paused:([^/]+)\/([^:]+)/.exec(i.key);
+  const action =
+    canAct && job
+      ? `<div class="actions"><button type="button" class="btn green" data-action="resume" data-job="${esc(job[1] as string)}/${esc(
+          job[2] as string,
+        )}" data-name="${esc(i.title.replace(/ is paused$/, ''))}">Resume</button></div>`
+      : '';
+  return `<article class="card${tone ? ` ${tone}` : ''}"><div class="card-head"><div class="grow">${title}<div class="meta">${
     i.project ? projectTag(ctx, i.project) : ''
   }${i.at ? `<span>${esc(relative(i.at, now))}</span>` : ''}</div>${
     i.detail ? `<div class="meta">${esc(i.detail.split('\n')[0] ?? '')}</div>` : ''
-  }</article>`;
-}
-
-/** Two or more red health checks show as one card that opens the Health page, so job failures stay in sight. */
-function healthCard(list: AttentionItem[], tone: string, now: number): string {
-  const names = list.map((i) => i.title.replace(/ has a problem$/, ''));
-  const since = Math.min(...list.map((i) => i.at ?? now));
-  return `<article class="card${tone ? ` ${tone}` : ''}"><a class="title" href="/health">${list.length} health checks failing</a><div class="meta">${esc(
-    names.join(' · '),
-  )}</div><div class="meta"><span>since ${esc(relative(since, now))}</span></div></article>`;
-}
-
-/** One tier's cards, health checks folded into one when there are several. */
-function tierCards(ctx: DashboardContext, list: AttentionItem[], tone: string, now: number): string[] {
-  const health = list.filter((i) => i.kind === 'health');
-  if (health.length < 2) return list.map((i) => itemCard(ctx, i, tone, now));
-  const rest = list.filter((i) => i.kind !== 'health').map((i) => itemCard(ctx, i, tone, now));
-  return [...rest, healthCard(health, tone, now)];
+  }</div>${action}</div></article>`;
 }
 
 export function inboxPage(ctx: DashboardContext, v: InboxView): string {
-  const items = v.attention?.items ?? [];
-  let open = 0;
+  // Approvals, failing jobs and health problems are dealt with on the Approvals page: one line here.
+  const all = v.attention?.items ?? [];
+  const onApprovals = (i: AttentionItem) =>
+    i.kind === 'approval' || i.kind === 'job-failing' || i.kind === 'health';
+  const items = all.filter((i) => !onApprovals(i));
+  const failing = all.filter((i) => i.kind === 'job-failing').length;
+  const health = all.filter((i) => i.kind === 'health' && !i.warn).length;
+  const watch = all.filter((i) => i.kind === 'health' && i.warn).length;
+  const cards = v.waiting?.cards ?? all.filter((i) => i.kind === 'approval').length;
+  const parts = [
+    cards && `${cards} to decide`,
+    failing && `${failing} failing ${failing === 1 ? 'job' : 'jobs'}`,
+    health && `${health} health ${health === 1 ? 'problem' : 'problems'}`,
+    watch && `${watch} to watch`,
+    v.waiting?.notices && `${v.waiting.notices} ${v.waiting.notices === 1 ? 'notice' : 'notices'}`,
+  ].filter(Boolean);
+  let open = cards + failing + health;
+  const summary = parts.length
+    ? `<a class="card waiting-line ${failing || health ? 'bad' : 'warn'}" href="/approvals"><span class="title">${esc(
+        parts.join(' · '),
+      )}</span><span class="dim">Approvals →</span></a>`
+    : '';
   const tiers = v.attention
     ? TIERS.map(({ tier, title, tone }) => {
         const list = items.filter((i) => i.tier === tier);
@@ -125,11 +143,12 @@ export function inboxPage(ctx: DashboardContext, v: InboxView): string {
         // Later is only told when asked: folded.
         if (tier === 'later')
           return `<details class="later"><summary>Later (${list.length})</summary>${list
-            .map((i) => itemCard(ctx, i, tone, v.now))
+            .map((i) => itemCard(ctx, i, tone, v.now, v.canSay))
             .join('')}</details>`;
-        const cards = tierCards(ctx, list, tone, v.now);
-        open += cards.length;
-        return section(title, cards.join(''), { sub: String(cards.length) });
+        open += list.length;
+        return section(title, list.map((i) => itemCard(ctx, i, tone, v.now)).join(''), {
+          sub: String(list.length),
+        });
       }).join('')
     : '<div class="empty">Reading what needs you…</div>';
   const clear =
@@ -169,11 +188,6 @@ export function inboxPage(ctx: DashboardContext, v: InboxView): string {
   const quietLine = v.quietRuns
     ? `<div class="meta">${v.quietRuns} more ${v.quietRuns === 1 ? 'run' : 'runs'} in the last 24 hours found nothing to do</div>`
     : '';
-  const noticeLine = v.notices
-    ? `<article class="card"><a class="title" href="/approvals#fyi">${v.notices} ${
-        v.notices === 1 ? 'notice' : 'notices'
-      } to glance at</a><div class="meta">for your information, nothing to decide</div></article>`
-    : '';
 
   const push = v.push
     ? `<section class="section"><div class="card" id="push" data-can="${v.canSay ? '1' : ''}"><div class="card-head"><div class="grow"><div class="title">Notifications</div><div class="meta" id="push-state">Only urgent items, and none in quiet hours.</div></div><div class="actions"><button type="button" class="btn ghost" id="push-test" hidden>Send a test</button><button type="button" class="btn" id="push-on" hidden>Turn on</button></div></div></div></section>`
@@ -189,11 +203,13 @@ export function inboxPage(ctx: DashboardContext, v: InboxView): string {
       v.quote
         ? `<p class="quote"><span aria-hidden="true">✨</span> <span class="quote-text">${esc(v.quote)}</span></p>`
         : ''
-    }${v.home?.nowbar ?? ''}${clear}${tiers}${noticeLine}${notes}${section('Runs', feed + quietLine, {
+    }${v.home?.nowbar ?? ''}${clear}${summary}${tiers}${notes}${section('Runs', feed + quietLine, {
       sub: 'last 3 days',
       more: '<a class="more" href="/jobs">All jobs →</a>',
     })}${v.home ? v.home.coming + v.home.models : ''}</div>${push}${chat}`,
-    { script: `${INBOX_SCRIPT}${v.voice ? MIC_SCRIPT : ''}${v.push ? PUSH_SCRIPT : ''}` },
+    {
+      script: `${INBOX_SCRIPT}${v.voice ? MIC_SCRIPT : ''}${v.push ? PUSH_SCRIPT : ''}`,
+    },
   );
 }
 
@@ -223,6 +239,7 @@ const INBOX_SCRIPT = `
     } catch {}
   };
   setInterval(refresh, 20000);
+
   document.addEventListener('visibilitychange', refresh);
 })();
 (() => {

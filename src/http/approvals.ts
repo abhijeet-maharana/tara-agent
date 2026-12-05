@@ -3,7 +3,10 @@ import type { QueueConfig } from '../config/schema.js';
 import { nextRun } from '../scheduler/queues.js';
 import { SECRET_FINGERPRINT_FIELD, SECRET_INPUT_FIELD, SECRET_RUN_KIND } from '../secrets/secret-runs.js';
 import type { Item } from '../store/store.js';
+import { AUTO_PROJECT } from '../web/picker.js';
+import type { AttentionItem } from './attention.js';
 import {
+  anchor,
   type DashboardContext,
   esc,
   layout,
@@ -22,6 +25,8 @@ import {
  */
 
 export type ApprovalsTab = 'waiting' | 'done';
+// The Waiting tab also holds failing jobs and red health checks (Problems), so everything that needs a
+// person is dealt with on this one page; the Inbox only counts them.
 
 /** The Queue page's tabs: the same three as the Approvals page, with "Queued" on. */
 export const queueTabs = (project?: string) => {
@@ -47,6 +52,73 @@ export interface ApprovalsData {
   jobNames?: Map<string, string>;
   /** Each waiting card's advice on where its decision is acted on (a new session or the same one), by id. */
   advice?: Map<string, SessionChoice | undefined>;
+  /** Failing jobs and red health checks (from `/attention`), shown as cards first on the Waiting tab. */
+  problems?: AttentionItem[];
+}
+
+/** A health check's prompt for Fix with Claude: what is wrong, and to say the step when it needs a person. */
+export function fixPrompt(p: Pick<AttentionItem, 'title' | 'detail' | 'project'>): string {
+  return `${p.title}${p.project ? ` (project ${p.project})` : ''}, as the Health page says: ${
+    p.detail ?? 'no detail'
+  }\nFind the cause and fix it. If only I can do it (a sign-in, a command that needs sudo), tell me the exact step.`;
+}
+
+/**
+ * A failing job or a health check (red, or amber: needs a look soon) as a card, like an approval card:
+ * what is wrong, since when, the error, and what can be done (Run now, Open, Fix with Claude, Check
+ * again). It goes away on its own once it is fixed.
+ */
+function problemCard(ctx: DashboardContext, p: AttentionItem, canAct: boolean, now: number): string {
+  // A failing job, or a health check about a job's missed start: both can be run now.
+  const job = /^job-failing:([^/]+)\/([^:]+)/.exec(p.key) ?? /^health:jobs:([^:]+):slot:([^:]+):/.exec(p.key);
+  const failing = p.kind === 'job-failing';
+  const name = p.title.replace(/ (failed|has a problem|needs a look).*$/, '');
+  const run =
+    job && canAct
+      ? `<button type="button" class="btn ghost" data-action="run" data-job="${esc(job[1] as string)}/${esc(job[2] as string)}" data-name="${esc(name)}">Run now</button>`
+      : '';
+  let host = '';
+  try {
+    host = p.link ? new URL(p.link).host : '';
+  } catch {}
+  const open = host
+    ? `<a class="btn ghost" href="${esc(p.link as string)}" target="_blank" rel="noopener">Open ${esc(host)}</a>`
+    : '';
+  const fix =
+    !failing && canAct
+      ? `<button type="button" class="btn ghost" data-fix="${esc(fixPrompt(p))}" data-project="${esc(p.project ?? AUTO_PROJECT)}">Fix with Claude</button>`
+      : '';
+  const rest = failing
+    ? `<a class="btn quiet" href="/jobs#${anchor({ project: job?.[1] as string, id: job?.[2] as string })}">See its runs</a>`
+    : `${canAct ? '<button type="button" class="btn quiet" data-recheck>Check again</button>' : ''}<a class="btn quiet" href="/health">Open Health</a>`;
+  // Skip hides it until it fails again (a new streak, or red again after being fine).
+  const skip = canAct
+    ? `<button type="button" class="btn quiet" data-skip="${esc(p.key)}" title="Hide it until it fails again">Skip</button>`
+    : '';
+  return `<article class="card item ${p.warn ? 'warn' : 'bad'}" data-problem="${esc(p.key)}">
+<div class="card-head"><div class="grow"><span class="title">${esc(p.title)}</span>
+<div class="meta">${p.project ? projectTag(ctx, p.project) : ''}<span>${failing ? 'job' : p.warn ? 'health check · needs a look soon' : 'health check'}</span>${
+    p.at ? `<span>since ${esc(relative(p.at, now))}</span>` : ''
+  }</div></div></div>
+${p.detail ? `<pre>${esc(p.detail)}</pre>` : ''}
+<div class="actions">${run}${open}${fix}${rest}${skip}</div></article>`;
+}
+
+/** The Problems section: failing jobs first, then health checks. */
+function problemsSection(
+  ctx: DashboardContext,
+  problems: AttentionItem[],
+  canAct: boolean,
+  now: number,
+): string {
+  if (!problems.length) return '';
+  const order = (p: AttentionItem) => (p.kind === 'job-failing' ? 0 : p.warn ? 2 : 1);
+  const cards = [...problems]
+    .sort((a, b) => order(a) - order(b))
+    .map((p) => problemCard(ctx, p, canAct, now));
+  return `<div data-group id="problems">${section('Problems', cards.join(''), {
+    sub: `${problems.length} · failing jobs, then red and amber health checks; each goes away once fixed, or Skip it until it fails again`,
+  })}</div>`;
 }
 
 /**
@@ -112,8 +184,34 @@ const STATUS_TONE: Record<string, string> = {
   cancelled: 'dim',
 };
 
-const SCRIPT = `
+const APPROVALS_SCRIPT = `
 const card = (el) => el.closest('[data-item]');
+// A problem's Skip: hidden until it fails again.
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-skip]');
+  if (!b) return;
+  b.disabled = true;
+  try {
+    await post('/attention/skip', { key: b.dataset.skip });
+    b.closest('[data-problem]').remove();
+    toast('Skipped. It comes back if it fails again.');
+  } catch (err) { toast(err.message, { error: true }); b.disabled = false; }
+});
+// A health card's Fix with Claude: a new chat about it, opened.
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-fix]');
+  if (!b) return;
+  b.disabled = true;
+  try { const r = await post('/chat', { project: b.dataset.project, text: b.dataset.fix }); location.href = r.url; }
+  catch (err) { toast(err.message, { error: true }); b.disabled = false; }
+});
+// A health card's Check again: runs every check now, then shows the result.
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-recheck]');
+  if (!b) return;
+  b.disabled = true;
+  try { await post('/health/check'); toast('Checked again'); reload(); } catch (err) { toast(err.message, { error: true }); b.disabled = false; }
+});
 const editedFields = (c) => {
   const out = {};
   c.querySelectorAll('[data-field]').forEach((f) => {
@@ -221,7 +319,7 @@ document.addEventListener('change', (e) => {
 });
 `;
 
-const CSS = `<style>
+const APPROVALS_CSS = `<style>
 .item .handoff{margin-top:8px;font-size:13px}.item .handoff>summary{cursor:pointer;color:var(--text-dim)}.item .body{margin-top:8px;font-size:14px;overflow-wrap:anywhere}.item .body.long:not(.open){max-height:260px;overflow:hidden;-webkit-mask-image:linear-gradient(#000 75%,transparent);mask-image:linear-gradient(#000 75%,transparent)}
 .btn.expand{margin-top:6px}
 .media{display:flex;gap:8px;overflow-x:auto;margin-top:10px;align-items:flex-start}.media img,.media video{height:180px;border-radius:8px;border:1px solid var(--border);background:var(--bg)}.media video{height:min(62vh,520px);max-width:100%;aspect-ratio:9/16;background:#000;object-fit:contain}
@@ -434,6 +532,82 @@ function doneRow(ctx: DashboardContext, item: Item, data: ApprovalsData, multi: 
   }</span></div>`;
 }
 
+/**
+ * The Waiting tab's cards, by section: sends that may have gone out, questions, notices, drafts by kind.
+ * Empty when nothing waits.
+ */
+function waitingSections(ctx: DashboardContext, data: ApprovalsData, multi: boolean, items: Item[]): string {
+  let shown = items;
+  const oldest = (a: Item, b: Item) => a.createdAt - b.createdAt;
+  // Sends whose run never said how it went: first, they may have gone out.
+  const unsure = shown.filter((i) => i.status === 'uncertain');
+  shown = shown.filter((i) => i.status !== 'uncertain');
+  // Only a card or two on screen (a filter): open them.
+  const openAll = shown.length <= 2;
+  const cards = (items: Item[]) => items.map((i) => waitingCard(ctx, i, data, multi, openAll)).join('');
+  // Questions: a paused run (or a script) needs an answer. The runs that wait come first, then the oldest.
+  const questions = shown
+    .filter((i) => i.mode !== 'queue' && !isNotice(i))
+    .sort((a, b) => Number(runWaits(b)) - Number(runWaits(a)) || oldest(a, b));
+  // Drafts that go out once approved, by kind (most first), each kind with its Approve all.
+  const drafts = shown.filter((i) => i.mode === 'queue');
+  const inKind = (k: string) => drafts.filter((i) => i.kind === k);
+  const draftKinds = [...new Set(drafts.map((i) => i.kind))].sort(
+    (a, b) => inKind(b).length - inKind(a).length,
+  );
+  const notices = shown.filter((i) => i.mode !== 'queue' && isNotice(i)).sort(oldest);
+  const seen = notices[0]?.options[0];
+  return [
+    problemsSection(ctx, data.problems ?? [], data.canDecide, data.now),
+    unsure.length
+      ? `<div data-group>${section(
+          'Did these go out?',
+          unsure.map((i) => uncertainCard(ctx, i, data, multi)).join(''),
+          { sub: `${unsure.length} · their run stopped before saying; never sent again on its own` },
+        )}</div>`
+      : '',
+    questions.length
+      ? `<div data-group>${section('Needs your answer', cards(questions), {
+          sub: `${questions.length} · paused runs first, then the oldest`,
+        })}</div>`
+      : '',
+    notices.length
+      ? `<div data-group id="fyi">${section('For your information', cards(notices), {
+          sub: `${notices.length} · not counted as waiting`,
+          more:
+            data.canDecide && seen && notices.length > 1
+              ? `<button type="button" class="btn ghost more" data-bulk="${esc(seen)}" data-notice data-label="Mark all ${esc(seen.toLowerCase())}">Mark all ${esc(seen.toLowerCase())}</button>`
+              : '',
+        })}</div>`
+      : '',
+    draftKinds.length
+      ? `<section class="section"><div class="sec-head"><h2>Drafts to send</h2><span>${drafts.length} · go out at their queue's time once approved</span></div>${draftKinds
+          .map((k) => {
+            // Ranked drafts (a proposer's priority) first, highest first; the rest oldest first.
+            const group = inKind(k).sort(
+              (a, b) =>
+                Number(b.priority !== undefined) - Number(a.priority !== undefined) ||
+                (b.priority ?? 0) - (a.priority ?? 0) ||
+                oldest(a, b),
+            );
+            const clean = group.filter((i) => !i.checks.some((c) => c.blocking));
+            const label = `Approve all ${clean.length}`;
+            const bulk =
+              data.canDecide && clean.length > 1 && group[0]?.options[0]
+                ? `<button type="button" class="btn ghost more" data-bulk="${esc(group[0].options[0])}" data-label="${esc(label)}">${esc(label)}</button>`
+                : '';
+            const stuck = group.length - clean.length;
+            const head = `<h3>${esc(kindLabel(k))}</h3><span>${group.length}${stuck ? ` · ${stuck} need a fix` : ''}</span>${bulk}`;
+            // Several drafts of one kind: one card with a row each (tap a row to open it), not a stack of cards.
+            return group.length > 1
+              ? `<div data-group class="card merged"><div class="sec-head sub-head">${head}</div>${cards(group)}</div>`
+              : `<div data-group><div class="sec-head sub-head">${head}</div>${cards(group)}</div>`;
+          })
+          .join('')}</section>`
+      : '',
+  ].join('');
+}
+
 export function approvalsPage(ctx: DashboardContext, data: ApprovalsData): string {
   const multi = !data.project && ctx.projects.length > 1;
   const link = (q: Partial<Record<'tab' | 'project' | 'kind', string | undefined>>) => {
@@ -484,77 +658,11 @@ export function approvalsPage(ctx: DashboardContext, data: ApprovalsData): strin
             : ''
         }`
       : '';
-  let shown = data.kind ? data.items.filter((i) => i.kind === data.kind) : data.items;
+  const shown = data.kind ? data.items.filter((i) => i.kind === data.kind) : data.items;
 
   let body: string;
   if (data.tab === 'waiting') {
-    const oldest = (a: Item, b: Item) => a.createdAt - b.createdAt;
-    // Sends whose run never said how it went: first, they may have gone out.
-    const unsure = shown.filter((i) => i.status === 'uncertain');
-    shown = shown.filter((i) => i.status !== 'uncertain');
-    // Only a card or two on screen (a filter): open them.
-    const openAll = shown.length <= 2;
-    const cards = (items: Item[]) => items.map((i) => waitingCard(ctx, i, data, multi, openAll)).join('');
-    // Questions: a paused run (or a script) needs an answer. The runs that wait come first, then the oldest.
-    const questions = shown
-      .filter((i) => i.mode !== 'queue' && !isNotice(i))
-      .sort((a, b) => Number(runWaits(b)) - Number(runWaits(a)) || oldest(a, b));
-    // Drafts that go out once approved, by kind (most first), each kind with its Approve all.
-    const drafts = shown.filter((i) => i.mode === 'queue');
-    const inKind = (k: string) => drafts.filter((i) => i.kind === k);
-    const draftKinds = [...new Set(drafts.map((i) => i.kind))].sort(
-      (a, b) => inKind(b).length - inKind(a).length,
-    );
-    const notices = shown.filter((i) => i.mode !== 'queue' && isNotice(i)).sort(oldest);
-    const seen = notices[0]?.options[0];
-    body = [
-      unsure.length
-        ? `<div data-group>${section(
-            'Did these go out?',
-            unsure.map((i) => uncertainCard(ctx, i, data, multi)).join(''),
-            { sub: `${unsure.length} · their run stopped before saying; never sent again on its own` },
-          )}</div>`
-        : '',
-      questions.length
-        ? `<div data-group>${section('Needs your answer', cards(questions), {
-            sub: `${questions.length} · paused runs first, then the oldest`,
-          })}</div>`
-        : '',
-      notices.length
-        ? `<div data-group id="fyi">${section('For your information', cards(notices), {
-            sub: `${notices.length} · not counted as waiting`,
-            more:
-              data.canDecide && seen && notices.length > 1
-                ? `<button type="button" class="btn ghost more" data-bulk="${esc(seen)}" data-notice data-label="Mark all ${esc(seen.toLowerCase())}">Mark all ${esc(seen.toLowerCase())}</button>`
-                : '',
-          })}</div>`
-        : '',
-      draftKinds.length
-        ? `<section class="section"><div class="sec-head"><h2>Drafts to send</h2><span>${drafts.length} · go out at their queue's time once approved</span></div>${draftKinds
-            .map((k) => {
-              // Ranked drafts (a proposer's priority) first, highest first; the rest oldest first.
-              const group = inKind(k).sort(
-                (a, b) =>
-                  Number(b.priority !== undefined) - Number(a.priority !== undefined) ||
-                  (b.priority ?? 0) - (a.priority ?? 0) ||
-                  oldest(a, b),
-              );
-              const clean = group.filter((i) => !i.checks.some((c) => c.blocking));
-              const label = `Approve all ${clean.length}`;
-              const bulk =
-                data.canDecide && clean.length > 1 && group[0]?.options[0]
-                  ? `<button type="button" class="btn ghost more" data-bulk="${esc(group[0].options[0])}" data-label="${esc(label)}">${esc(label)}</button>`
-                  : '';
-              const stuck = group.length - clean.length;
-              const head = `<h3>${esc(kindLabel(k))}</h3><span>${group.length}${stuck ? ` · ${stuck} need a fix` : ''}</span>${bulk}`;
-              // Several drafts of one kind: one card with a row each (tap a row to open it), not a stack of cards.
-              return group.length > 1
-                ? `<div data-group class="card merged"><div class="sec-head sub-head">${head}</div>${cards(group)}</div>`
-                : `<div data-group><div class="sec-head sub-head">${head}</div>${cards(group)}</div>`;
-            })
-            .join('')}</section>`
-        : '',
-    ].join('');
+    body = waitingSections(ctx, data, multi, shown);
     if (!body) body = '<div class="clear">✓ Nothing waiting for you.</div>';
   } else {
     body = shown.length
@@ -566,13 +674,13 @@ export function approvalsPage(ctx: DashboardContext, data: ApprovalsData): strin
     ctx,
     'Approvals',
     'Approvals',
-    `${CSS}${pageHead('Approvals', "Decide here. Paused runs continue with your answer; approved drafts run at their queue's time, one at a time.")}
+    `${APPROVALS_CSS}${pageHead('Approvals', "Decide here. Paused runs continue with your answer; approved drafts run at their queue's time, one at a time.")}
 ${data.canDecide ? '' : '<div class="lock">This browser can look but not decide. <a href="/unlock">Unlock it</a> once with the approvals key (only from your own phone or computer).</div>'}
 <div class="toolbar"><div class="chips">${tabs}</div></div>
 ${projectChips ? `<div class="toolbar"><div class="chips">${projectChips}</div></div>` : ''}
 ${kindChips ? `<div class="toolbar"><div class="chips">${kindChips}</div></div>` : ''}
 ${body}`,
-    { refresh: data.tab !== 'waiting', script: SCRIPT },
+    { refresh: data.tab !== 'waiting', script: APPROVALS_SCRIPT },
   );
 }
 

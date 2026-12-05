@@ -157,8 +157,8 @@ Open `http://127.0.0.1:4100` (or the address you set under `http`).
 
 | Page | Shows |
 |---|---|
-| **Inbox** (`/`) | The start page: what's running and Claude usage, what needs you (urgent, waiting, later), the job runs of the last 3 days, what's coming up, and a chat box with voice notes |
-| **Approvals** | A draft's whole life in three tabs. **Waiting**: questions (paused runs first), drafts to send (Approve all per kind) and notices (Mark all seen). **Queued**: approved drafts in the order they go out. **Done**: past decisions |
+| **Inbox** (`/`) | The start page: what's running and Claude usage, one line for what waits on Approvals (e.g. "3 to decide · 1 failing job · 2 health problems"), the job runs of the last 3 days, what's coming up, and a chat box with voice notes |
+| **Approvals** | Everything that needs you, as cards. **Waiting**: problems (failing jobs with **Run now**, red and amber health checks with **Open**, **Fix with Claude** and **Check again**, **Skip** to hide one until it fails again), questions (paused runs first), notices (Mark all seen) and drafts to send (Approve all per kind). **Queued**: approved drafts in the order they go out. **Done**: past decisions |
 | **Jobs** | **List**: every job with its schedule, recent results, usage, **Run now** and **Pause**. **Timeline** (`/schedule`): a day of runs with queue slots, overlaps, free time and missed runs |
 | **Sessions** | Every chat and job run, with full transcripts; a running one shows its steps live, with **Stop** |
 | **More** | Health, Reminders, Code (each repo's uncommitted changes, read-only), Browsers, Vault and Data, when they are set up |

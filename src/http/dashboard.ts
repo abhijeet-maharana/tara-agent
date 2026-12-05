@@ -538,6 +538,7 @@ table.md th{background:var(--bg);color:var(--text-heading);font-weight:600}hr.md
 .inbox-chat{margin:22px 0 0}.chat-project{min-width:0;max-width:55%;padding:4px 8px;font-size:13px}
 .btn[hidden]{display:none}.inbox-runs li{min-width:0}.inbox-runs a{flex-wrap:nowrap;min-width:0}.inbox-runs .tag,.inbox-runs a>.dim{flex:none}.inbox-runs .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 details.later{margin:4px 0 16px}details.later>summary{margin-bottom:8px}
+a.card.waiting-line{display:flex;align-items:center;justify-content:space-between;gap:12px;text-decoration:none;margin-bottom:16px}a.card.waiting-line .title{color:var(--text-heading)}
 .mic.on{color:var(--red)}
 @media (max-width:760px){.shell{display:block}
 .sidebar{position:sticky;top:0;z-index:20;width:auto;height:auto;border-right:0;border-bottom:1px solid var(--border)}

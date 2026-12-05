@@ -69,6 +69,13 @@ export interface MonitorDeps {
 const WEEK_MS = 7 * 86_400_000;
 const RANK: Record<HealthStatus, number> = { bad: 0, warn: 1, ok: 2 };
 
+/**
+ * The checks that become cards on Approvals → Problems: confirmed red ones (urgent unless `quiet`) and
+ * amber ones (never pushed). A job's failing streak is left out: the job's own card says it.
+ */
+export const problemChecks = (checks: CheckView[]) =>
+  checks.filter((c) => c.status !== 'ok' && !c.unconfirmed && !/^jobs:[^:]+:failing:/.test(c.key));
+
 /** "2h 5m", "3d 4h", "40s". */
 export function ago(ms: number): string {
   const m = Math.floor(ms / 60_000);

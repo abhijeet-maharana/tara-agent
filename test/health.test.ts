@@ -26,9 +26,12 @@ import {
   type HealthSource,
   type MonitorDeps,
   parseProjectChecks,
+  problemChecks,
 } from '../src/health/monitor.js';
 import { readOffsiteStatus } from '../src/health/offsite.js';
 import { gatherAttention } from '../src/http/attention.js';
+import type { DashboardContext } from '../src/http/dashboard.js';
+import { healthPage } from '../src/http/health.js';
 import { startHttpServer } from '../src/http/server.js';
 import type { Task } from '../src/runner/activity.js';
 import type { JobInfo, Scheduler } from '../src/scheduler/scheduler.js';
@@ -786,9 +789,73 @@ describe('Health in the dashboard', () => {
         kind: 'health',
         tier: 'urgent',
         title: 'WhatsApp has a problem',
-        url: '/health',
+        url: '/approvals#problems',
       }),
     ]);
+
+    // Amber: a card too, but under Later (never pushed), with its page.
+    const amber = await gatherAttention({
+      approvals: () => [],
+      jobs: () => [],
+      health: () => [
+        { key: 'm', name: 'Memory', status: 'warn', detail: 'long', since: 5, link: 'http://x.test/' },
+      ],
+    });
+    expect(amber.items).toEqual([
+      expect.objectContaining({
+        tier: 'later',
+        title: 'Memory needs a look',
+        warn: true,
+        link: 'http://x.test/',
+      }),
+    ]);
+  });
+});
+
+describe('Health problems as Approvals cards', () => {
+  const check = (key: string, status: 'ok' | 'warn' | 'bad', extra = {}) => ({
+    key,
+    group: 'g',
+    name: key,
+    status,
+    detail: `${key} detail`,
+    since: 1,
+    outages: 0,
+    ...extra,
+  });
+  const checks = [
+    check('disk', 'bad'),
+    check('memory', 'warn'),
+    check('fine', 'ok'),
+    check('blip', 'bad', { unconfirmed: true }),
+    check('jobs:shop:failing:scout', 'bad'),
+  ];
+
+  it("cards red and amber checks, not fine ones, blips or a job's failing streak (the job has its own card)", () => {
+    expect(problemChecks(checks).map((c) => c.key)).toEqual(['disk', 'memory']);
+  });
+
+  it('the Health page points to Approvals instead of listing problems itself', () => {
+    const ctx: DashboardContext = { projects: [], timeZone: 'UTC', agentName: 'Agent' };
+    const page = (cards?: number) =>
+      healthPage(ctx, {
+        snapshot: {
+          checkedAt: 1,
+          checks,
+          sources: [{ id: 'g', title: 'G', ms: 1 }],
+          counts: { ok: 1, warn: 1, bad: 2 },
+        },
+        history: [],
+        label: (k) => k,
+        uptimeSeconds: 60,
+        now: 2,
+        cards,
+      });
+    expect(page(2)).toContain(
+      'href="/approvals#problems"><span class="title">2 cards to deal with on Approvals</span>',
+    );
+    expect(page(2)).not.toContain('Needs you');
+    expect(page(1)).toContain('1 card to deal with on Approvals · 1 skipped until it fails again');
   });
 });
 
