@@ -46,6 +46,7 @@ import { zonedClock } from './util/time.js';
 import { Vault } from './vault/vault.js';
 import { WebChat, webChannel } from './web/chat.js';
 import { Push } from './web/push.js';
+import { chatStarter } from './web/start-chat.js';
 import { transcribeAudio } from './web/voice.js';
 
 export interface AgentOptions {
@@ -337,16 +338,18 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         })
       : undefined;
   const voice = host.voice && { ...host.voice, apiKey: env.TARA_VOICE_API_KEY || undefined };
-  /** A conversation started from the Inbox: a dashboard thread in the project. */
-  const startChat = async (name: string, text: string) => {
-    const project = projects.find((p) => p.config.name === name);
-    if (!project) throw new Error(`No project "${name}"`);
-    const channel = webChannel(name);
-    const user = 'dashboard';
-    const ts = await web.post(channel, undefined, text, user);
-    void (manager as SessionManager).handle({ channel, threadTs: ts, ts, user, text });
-    return { channel, ts };
-  };
+  const picker = host.picker && { ...host.picker, apiKey: env.TARA_PICKER_API_KEY || undefined };
+  // Chats from the Inbox, "Auto" picking the project (src/web/start-chat.ts).
+  const chats = chatStarter({
+    projects,
+    web,
+    store,
+    handle: (msg) => (manager as SessionManager).handle(msg),
+    stop: (key) => threads.stop(key),
+    jobs: (name) => scheduler.list(name),
+    picker,
+    threadPath,
+  });
   // The Health page: tara-agent, each project's jobs, each project's own checks (src/health/).
   const dbFile = path.join(host.stateDir as string, 'tara.db');
   // The runs' Claude login, to warn days before it ends (runs inherit this process's CLAUDE_CONFIG_DIR),
@@ -458,14 +461,18 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         continueThread: (msg) => (manager as SessionManager).handle(msg),
         // A tap on a thread's button: "Which job?" choices, a permission prompt's Allow or Deny.
         button: (tap) =>
-          tap.actionId.startsWith('tara:runjob:')
-            ? (manager as SessionManager).runButton(tap)
-            : (bridge?.handleButton(tap) ?? Promise.resolve()),
+          tap.actionId.startsWith('tara:move:')
+            ? chats.move(tap)
+            : (tap.actionId.startsWith('tara:runjob:')
+                ? (manager as SessionManager).runButton(tap)
+                : (bridge?.handleButton(tap) ?? Promise.resolve())
+              ).then(() => undefined),
         web,
         attention,
         push,
         transcribe: voice && ((audio, format) => transcribeAudio(audio, format, voice)),
-        startChat,
+        startChat: chats.start,
+        autoPick: Boolean(picker) && projects.length > 1,
         activity,
         health,
         observe,

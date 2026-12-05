@@ -98,7 +98,7 @@ export interface HttpOptions {
   /** Puts a message into a session's thread as if its owner had typed it (SessionManager.handle). */
   continueThread?: (msg: ChatMessage) => Promise<void>;
   /** A tap on a `tara:` button in a dashboard thread (`POST /buttons`). */
-  button?: (tap: ButtonTap) => Promise<void>;
+  button?: (tap: ButtonTap) => Promise<{ url?: string } | undefined>;
   /** Dashboard threads (src/web/): what a session page shows of one, and where a reply typed there goes. */
   web?: WebChat;
   /** The Code page: repos' uncommitted changes and files, read-only. */
@@ -132,6 +132,8 @@ export interface HttpOptions {
   transcribe?: (audio: Buffer, format: string) => Promise<string | undefined>;
   /** Starts a dashboard conversation in a project as its owner (`POST /chat`, the Inbox's chat box). */
   startChat?: (project: string, text: string) => Promise<{ channel: string; ts: string }>;
+  /** `startChat` takes `auto` and picks the project itself (the host config's `picker`). */
+  autoPick?: boolean;
   /** Enables the HTML pages (sessions, transcripts, jobs) for browsers. */
   dashboard?: {
     projects: Project[];

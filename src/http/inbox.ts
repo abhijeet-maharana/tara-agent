@@ -41,6 +41,8 @@ export interface InboxView {
   canSay: boolean;
   /** Chats can start here (`POST /chat`). */
   chat: boolean;
+  /** "Auto" is offered first: the server picks the project (src/web/picker.ts). */
+  auto?: boolean;
   /** Voice notes are transcribed (`POST /voice`). */
   voice: boolean;
   /** Web Push is set up on the server. */
@@ -114,7 +116,7 @@ export function inboxPage(ctx: DashboardContext, v: InboxView): string {
     : v.canSay
       ? `<form class="composer inbox-chat" id="chat"><label class="sr-only" for="chat-text">New chat</label>
 <textarea id="chat-text" name="text" rows="1" placeholder="Ask ${esc(ctx.agentName)} something…" required></textarea>
-<div class="composer-bar"><select name="project" class="input chat-project" aria-label="Project">${v.projects
+<div class="composer-bar"><select name="project" class="input chat-project" aria-label="Project">${v.auto ? '<option value="auto">Auto</option>' : ''}${v.projects
           .map((p) => `<option value="${esc(p.name)}">${esc(p.title)}</option>`)
           .join(
             '',
@@ -230,12 +232,16 @@ const PUSH_SCRIPT = `
 `;
 
 /** A chat started a moment ago, before its session exists: what was asked, reloaded until it starts. */
-export function startingPage(ctx: DashboardContext, text: string): string {
+export function startingPage(
+  ctx: DashboardContext,
+  text: string,
+  notes?: { html: string; script?: string },
+): string {
   return layout(
     ctx,
     'Starting…',
     'Sessions',
-    `${pageHead('Starting…')}<article class="card accent"><div class="title">You</div><div class="md">${md(text)}</div></article><div class="empty">● ${esc(ctx.agentName)} is starting; this page opens the conversation when it does.</div>`,
-    { script: 'setTimeout(() => location.reload(), 2500);' },
+    `${pageHead('Starting…')}<article class="card accent"><div class="title">You</div><div class="md">${md(text)}</div></article>${notes?.html ?? ''}<div class="empty">● ${esc(ctx.agentName)} is starting; this page opens the conversation when it does.</div>`,
+    { script: `${notes?.script ?? ''}setTimeout(() => location.reload(), 2500);` },
   );
 }

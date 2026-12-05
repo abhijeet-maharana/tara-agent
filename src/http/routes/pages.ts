@@ -40,7 +40,7 @@ import { loadQuotes, pickQuote } from '../quotes.js';
 import { remindersPage } from '../reminders-page.js';
 import { makeRoute, type Route, type RouteRequest } from '../router.js';
 import { isDayKey, schedulePage } from '../schedule.js';
-import { BUTTONS_SCRIPT, threadNotes, threadPage } from '../thread.js';
+import { BUTTONS_SCRIPT, isPickNote, threadNotes, threadPage } from '../thread.js';
 import { vaultPage } from '../vault-page.js';
 
 /** A dashboard page: its HTML, or undefined to fall through to the JSON API of the same path. */
@@ -246,6 +246,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       projects: ctx.projects.map((p) => ({ name: p.config.name, title: p.config.title ?? p.config.name })),
       canSay: c.canDecide(req),
       chat: Boolean(options.startChat),
+      auto: Boolean(options.startChat && options.autoPick),
       voice: Boolean(options.transcribe),
       push: Boolean(options.push),
       now: at,
@@ -422,8 +423,13 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       if (!messages.length) return errorPage(ctx, 404, 'This thread has no session yet, or it was cleared.');
       // A chat just started from the Inbox: only the person's message so far; its session comes soon.
       const at = now();
-      if (messages.every((m) => m.user) && at - (messages[0]?.createdAt ?? 0) < 5 * 60_000)
-        return startingPage(ctx, messages[0]?.text ?? '');
+      if (messages.every((m) => m.user || isPickNote(m)) && at - (messages[0]?.createdAt ?? 0) < 5 * 60_000) {
+        const canTap = c.canDecide(req);
+        return startingPage(ctx, messages[0]?.text ?? '', {
+          html: threadNotes(messages, canTap, at),
+          script: canTap ? BUTTONS_SCRIPT : undefined,
+        });
+      }
       return threadPage(ctx, messages, Boolean(options.button) && c.canDecide(req), at);
     }),
     route('GET /jobs', ({ url }, ctx) => {

@@ -280,6 +280,98 @@ describe('app routes', () => {
     expect(page).toContain('Starting');
   });
 
+  it('offers Auto only with a picker, shows the pick with its buttons, and moves on a tap', async () => {
+    const asked: string[] = [];
+    const taps: string[] = [];
+    const { base, store } = await start({
+      autoPick: true,
+      startChat: async (p, text) => {
+        asked.push(`${p}: ${text}`);
+        store.addWebMessage({
+          channel: 'web-shop',
+          threadTs: '2.000001',
+          ts: '2.000001',
+          kind: 'text',
+          user: 'dashboard',
+          text,
+        });
+        store.addWebMessage({
+          channel: 'web-shop',
+          threadTs: '2.000001',
+          ts: '2.000002',
+          kind: 'blocks',
+          text: '🧭 Auto-picked *Shop*.',
+          data: [
+            { type: 'section', text: { type: 'mrkdwn', text: '🧭 Auto-picked *Shop*. Wrong project?' } },
+            {
+              type: 'actions',
+              elements: [
+                {
+                  type: 'button',
+                  action_id: 'tara:move:home',
+                  value: 'home',
+                  text: { type: 'plain_text', text: 'Ask in Home' },
+                },
+              ],
+            },
+          ],
+        });
+        return { channel: 'web-shop', ts: '2.000001' };
+      },
+      button: async (tap) => {
+        taps.push(`${tap.actionId} ${tap.value}`);
+        return { url: '/t/web-home/3.000001' };
+      },
+    });
+    const inbox = await (
+      await fetch(`${base}/inbox`, { headers: { accept: 'text/html', ...unlocked } })
+    ).text();
+    expect(inbox).toContain('<option value="auto">Auto</option>');
+    const res = await fetch(`${base}/chat`, {
+      method: 'POST',
+      headers: unlocked,
+      body: JSON.stringify({ project: 'auto', text: 'groceries list' }),
+    });
+    expect(await res.json()).toEqual({ ok: true, url: '/t/web-shop/2.000001' });
+    expect(asked).toEqual(['auto: groceries list']);
+
+    // Starting: the message, then what was picked with the other projects to ask in.
+    const page = await (
+      await fetch(`${base}/t/web-shop/2.000001`, { headers: { accept: 'text/html', ...unlocked } })
+    ).text();
+    expect(page).toContain('Starting');
+    expect(page).toContain('Auto-picked <b>Shop</b>');
+    expect(page).toContain('data-tap="tara:move:home"');
+
+    const tap = await fetch(`${base}/buttons`, {
+      method: 'POST',
+      headers: unlocked,
+      body: JSON.stringify({
+        channel: 'web-shop',
+        ts: '2.000002',
+        threadTs: '2.000001',
+        actionId: 'tara:move:home',
+        value: 'home',
+      }),
+    });
+    expect(await tap.json()).toEqual({ ok: true, url: '/t/web-home/3.000001' });
+    expect(taps).toEqual(['tara:move:home home']);
+  });
+
+  it('refuses Auto without a picker', async () => {
+    const { base } = await start({ startChat: async () => ({ channel: 'web-shop', ts: '1.000001' }) });
+    const inbox = await (
+      await fetch(`${base}/inbox`, { headers: { accept: 'text/html', ...unlocked } })
+    ).text();
+    expect(inbox).not.toContain('value="auto"');
+    const res = await fetch(`${base}/chat`, {
+      method: 'POST',
+      headers: unlocked,
+      body: JSON.stringify({ project: 'auto', text: 'hi' }),
+    });
+    expect(res.status).toBe(400);
+  });
+
   it('transcribes a voice note', async () => {
     const got: Array<[number, string]> = [];
     const { base } = await start({

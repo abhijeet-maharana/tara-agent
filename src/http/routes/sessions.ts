@@ -13,7 +13,8 @@ import { type Route, route } from '../router.js';
  *                                      fixing a run, never for runs)
  *   POST /sessions/<id>/say            {text} the session page's reply box (unlocked browser)
  *   POST /buttons                      {channel, ts, threadTs?, actionId, value} a button in a dashboard
- *                                      thread: a permission prompt, "Which job?" (unlocked browser)
+ *                                      thread: a permission prompt, "Which job?", "Ask in <project>"
+ *                                      (unlocked browser) → {url} when it opened another thread
  */
 export function sessionRoutes(c: ServerContext): Route<unknown>[] {
   const { options } = c;
@@ -109,7 +110,7 @@ export function sessionRoutes(c: ServerContext): Route<unknown>[] {
           ),
       );
       if (!message || !real) throw new HttpError(404, 'No such button in this thread');
-      await options.button({
+      const done = await options.button({
         actionId,
         value,
         user: 'dashboard',
@@ -117,7 +118,8 @@ export function sessionRoutes(c: ServerContext): Route<unknown>[] {
         messageTs: ts,
         threadTs: message.threadTs,
       });
-      return { ok: true };
+      // A button that opened another thread ("Ask in <project>") sends the page there.
+      return { ok: true, ...(done?.url && { url: done.url }) };
     }),
   ];
 }

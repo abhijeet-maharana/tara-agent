@@ -266,6 +266,17 @@ export const hostConfigSchema = z.object({
     })
     .optional(),
   /**
+   * "Auto" project for a new chat on the Inbox: a small fast model (OpenAI-compatible chat completions
+   * URL, models tried in order) picks the project from the message. The key comes from
+   * TARA_PICKER_API_KEY. Unset: no "Auto", the owner picks the project.
+   */
+  picker: z
+    .object({
+      url: z.string().url(),
+      models: z.array(z.string().min(1)).min(1),
+    })
+    .optional(),
+  /**
    * The shared browsers runs drive (Chrome with remote debugging), one per Chrome instance, e.g. one
    * per signed-in identity. Runs share them without locks: each opens and closes its own tabs, and
    * every 5 minutes tara closes stale ones (`staleMinutes`; see runner/browser-tabs.ts).
@@ -485,6 +496,8 @@ export const projectConfigSchema = z.object({
     .regex(/^[a-z0-9][a-z0-9-]*$/, 'lowercase letters, digits and dashes'),
   /** How the dashboard names the project ("Online Shop" for `shop`). Defaults to `name`. */
   title: z.string().min(1).max(40).optional(),
+  /** What the project covers, one line: helps "Auto" on the Inbox pick it for a new chat. */
+  about: z.string().min(1).max(300).optional(),
   permissionMode: z.enum(permissionModes).default('default'),
   chatModel: z.string().min(1).default('sonnet'),
   /** Tools allowed without asking, in Claude Code `--allowedTools` syntax. */

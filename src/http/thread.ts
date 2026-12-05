@@ -82,21 +82,33 @@ export function waitingButtons(m: WebMessage): boolean {
   );
 }
 
+/** An auto-pick note ("🧭 Auto-picked …", src/agent.ts): its "Ask in <project>" buttons. */
+export function isPickNote(m: WebMessage): boolean {
+  if (m.kind !== 'blocks' || !Array.isArray(m.data)) return false;
+  return (m.data as Block[]).some((b) =>
+    (b.elements ?? []).some((e) => e.action_id?.startsWith('tara:move:')),
+  );
+}
+
+/** A pick note stays open this long: long enough to see a wrong pick, then it folds away. */
+const PICK_OPEN_MS = 10 * 60_000;
+
 /**
  * The session page's part: buttons still waiting, open at the top; tara-agent's other posts folded
  * (a person's own messages are in the transcript).
  */
 export function threadNotes(messages: WebMessage[], canTap: boolean, now: number): string {
   const own = messages.filter((m) => !m.user && m.kind !== 'stream');
-  const waiting = own.filter(waitingButtons);
-  const rest = own.filter((m) => !waitingButtons(m) && m.kind !== 'file');
-  const open = waiting.map((m) => messageHtml(m, canTap, now)).join('');
+  const open = (m: WebMessage) => (isPickNote(m) ? now - m.createdAt < PICK_OPEN_MS : waitingButtons(m));
+  const waiting = own.filter(open);
+  const rest = own.filter((m) => !open(m) && m.kind !== 'file');
+  const shown = waiting.map((m) => messageHtml(m, canTap, now)).join('');
   const folded = rest.length
     ? `<details class="spaced"><summary>Posts in this thread (${rest.length})</summary>${rest
         .map((m) => messageHtml(m, canTap, now))
         .join('')}</details>`
     : '';
-  return open + folded;
+  return shown + folded;
 }
 
 /** A thread with no Claude session (a reminder, a skipped task): its messages, oldest first. */
@@ -123,8 +135,9 @@ document.addEventListener('click', async (e) => {
   if (!b) return;
   b.disabled = true;
   try {
-    await post('/buttons', { channel: b.dataset.channel, ts: b.dataset.ts, threadTs: b.dataset.thread, actionId: b.dataset.tap, value: b.dataset.value });
-    setTimeout(() => location.reload(), 800);
+    const r = await post('/buttons', { channel: b.dataset.channel, ts: b.dataset.ts, threadTs: b.dataset.thread, actionId: b.dataset.tap, value: b.dataset.value });
+    if (r && r.url) location.href = r.url;
+    else setTimeout(() => location.reload(), 800);
   } catch (err) { toast(err.message, { error: true }); b.disabled = false; }
 });
 `;

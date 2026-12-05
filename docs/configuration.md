@@ -34,6 +34,7 @@ Every setting tara-agent reads, plus the job conventions, approval tools, queues
 | `backup.offsite` | unset | The off-site backup's status file (`statusFile`), plus `maxAgeHours` (30: red after that without a good backup) and `restoreTestDays` (35: amber after that without a passed restore test). Shows **Off-site backup** and **Restore test** on the Health page. See [`backups.md`](backups.md) |
 | `browsers` | `[{lock: chrome, cdpUrl: http://127.0.0.1:9222, closeTabs: true, staleMinutes: 30}]` | The shared Chromes runs drive (e.g. one per signed-in identity: its own `--user-data-dir` and `--remote-debugging-port`). `lock` is its name on the Browsers page. Runs share a browser without locks ([shared browsers](#shared-browsers)); with `closeTabs`, tara closes stale tabs every 5 minutes: open over `staleMinutes` and since before every conversation still going in that browser began (a job run, or a chat thread: going while a turn runs and for `staleMinutes` after its last turn), never a kept tab (project `keepTabsUrl`) or the last tab. Point the project's Chrome MCP server (`--browserUrl`) at the same `cdpUrl` |
 | `voice` | unset | Speech-to-text for the dashboard's mic buttons (`POST /voice`): `url` (an OpenAI-compatible chat completions endpoint whose models take `input_audio`, e.g. Gemini) and `models` (tried in order). Key from `TARA_VOICE_API_KEY`. Unset = no mic button |
+| `picker` | unset | **Auto** project for a new Inbox chat: `url` (an OpenAI-compatible chat completions endpoint) and `models` (small fast ones, tried in order) pick the project from the message, the projects' `title` and `about` and their job names. A `run <job>` message naming one project's job is sent there without a model. Key from `TARA_PICKER_API_KEY`. Unset (or one project) = no Auto |
 | `dashboardUrl` | `http://<host name>:<http.port>` | The dashboard's address as you open it, for links to runs and threads (e.g. in pull requests and push notifications). The default (e.g. `http://desk:4100`) works over Tailscale MagicDNS; set it when you open the dashboard by another name |
 | `statusIntervalSeconds` | `5` | Min gap between updates of a run's status line (a live reply updates at most once a second) |
 | `catchUpHours` | `6` | After downtime, run a job's latest missed slot if it is at most this old (`0` = never) |
@@ -61,6 +62,7 @@ Every setting tara-agent reads, plus the job conventions, approval tools, queues
 |---|---|---|
 | `name` | required | Short id (`a-z0-9-`) |
 | `title` | `name` | Display name on the dashboard |
+| `about` | none | One line on what the project covers (up to 300 characters), for the host's `picker` |
 | `permissionMode` | `default` | `default`, `acceptEdits`, `plan` or `bypassPermissions` |
 | `allowedTools` | `[]` | Tools allowed without asking, in `--allowedTools` syntax |
 | `chatModel` | `sonnet` | Model for new threads |
@@ -456,7 +458,7 @@ For scripts and dashboards on the same host (`127.0.0.1:4100` by default).
 | `POST /health/check` | Check everything now; returns `counts` |
 | `GET /metrics` | Prometheus text: health check status, runs, cost and tokens of the last 24 hours by project, kind and result, each job's last run, failure streak and pause state, running runs, the usage window, the machine. Behind the bearer token like the rest |
 | `GET /attention` | What needs you, most pressing first: `items` (`tier` urgent / waiting / later, `kind`, `title`, `project`, `url`) and `notes` for sources that couldn't be read |
-| `POST /chat` | `{project, text}`: starts a dashboard conversation → `{url}` of its page (unlocked browser) |
+| `POST /chat` | `{project, text}`: starts a dashboard conversation → `{url}` of its page (unlocked browser). `project: "auto"` lets the `picker` choose; the thread then says what it picked, with an **Ask in &lt;project&gt;** button for each other project |
 | `POST /voice` | A voice note (raw audio body; `content-type` audio/mp4, webm, ogg, mpeg or wav, up to 15 MB) → `{text}` through `voice` (unlocked browser) |
 | `GET /push/key` | `{publicKey}`: the VAPID key for `PushManager.subscribe` |
 | `POST /push/subscribe`, `POST /push/unsubscribe` | `{subscription}` (the browser's `PushSubscription.toJSON()`) / `{endpoint}` (unlocked browser) |
@@ -488,7 +490,7 @@ For scripts and dashboards on the same host (`127.0.0.1:4100` by default).
 | `GET /sessions/<id>/transcript` | A session's conversation as JSON |
 | `POST /sessions/<id>/message` `{text}` | Continue a session's thread as the admin. Needs header `x-tara-admin: <TARA_ADMIN_TOKEN>` |
 | `POST /sessions/<id>/say` `{text}` | The session page's reply box: adds the message to its thread and continues the session (unlocked browser) |
-| `POST /buttons` `{channel, ts, threadTs?, actionId, value}` | A button in a dashboard thread: a permission prompt's Allow / Deny, "Which job should I run?" (unlocked browser). Approval cards are decided on the Approvals page |
+| `POST /buttons` `{channel, ts, threadTs?, actionId, value}` | A button in a dashboard thread: a permission prompt's Allow / Deny, "Which job should I run?", "Ask in &lt;project&gt;" (unlocked browser); → `{url}` when it opened another thread. Approval cards are decided on the Approvals page |
 
 **Approvals and queues**
 
