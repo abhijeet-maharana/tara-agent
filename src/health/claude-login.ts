@@ -61,9 +61,19 @@ export function claudeLoginReader(o: LoginReaderOptions): () => Promise<ClaudeLo
     const tokenFile = o.token.file;
     return async () => {
       try {
-        return { loggedIn: true, token: true, user: o.readAs, endsAt: (await stat(tokenFile)).mtimeMs + TOKEN_LIFE_MS };
+        return {
+          loggedIn: true,
+          token: true,
+          user: o.readAs,
+          endsAt: (await stat(tokenFile)).mtimeMs + TOKEN_LIFE_MS,
+        };
       } catch (err) {
-        return { loggedIn: false, token: true, user: o.readAs, error: `token file: ${(err as Error).message}` };
+        return {
+          loggedIn: false,
+          token: true,
+          user: o.readAs,
+          error: `token file: ${(err as Error).message}`,
+        };
       }
     };
   }

@@ -1008,7 +1008,9 @@ describe('Claude login file', () => {
       user: 'tara',
       endsAt: made + TOKEN_LIFE_MS,
     });
-    expect(await claudeLoginReader({ configDir: dir, token: { file: path.join(dir, 'missing') } })()).toMatchObject({
+    expect(
+      await claudeLoginReader({ configDir: dir, token: { file: path.join(dir, 'missing') } })(),
+    ).toMatchObject({
       loggedIn: false,
       token: true,
       error: expect.stringMatching(/^token file: /),

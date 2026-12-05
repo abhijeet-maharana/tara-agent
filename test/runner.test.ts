@@ -220,7 +220,10 @@ describe('buildChildEnv', () => {
 
   it('passes only the path of a setup-token token file, on subscription billing', () => {
     const withToken = { ...parent, TARA_CLAUDE_OAUTH_TOKEN_FILE: '/etc/token' };
-    expect(buildChildEnv(withToken, 'subscription')).toEqual({ PATH: '/bin', TARA_CLAUDE_OAUTH_TOKEN_FILE: '/etc/token' });
+    expect(buildChildEnv(withToken, 'subscription')).toEqual({
+      PATH: '/bin',
+      TARA_CLAUDE_OAUTH_TOKEN_FILE: '/etc/token',
+    });
     expect(buildChildEnv(withToken, 'api')).toEqual({ PATH: '/bin', ANTHROPIC_API_KEY: 'key' });
   });
 
@@ -272,15 +275,26 @@ describe('runClaude', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'token-'));
     const file = path.join(dir, 'token');
     writeFileSync(file, 'sk-ant-oat-secret');
-    const o = await run('echo', { env: { ...process.env, FAKE_CLAUDE_MODE: 'echo', TARA_CLAUDE_OAUTH_TOKEN_FILE: file } })
-      .outcome;
-    expect(JSON.parse(o.text)).toMatchObject({ tokenFromFd: 'sk-ant-oat-secret', oauth: null, tokenFileEnv: null });
+    const o = await run('echo', {
+      env: { ...process.env, FAKE_CLAUDE_MODE: 'echo', TARA_CLAUDE_OAUTH_TOKEN_FILE: file },
+    }).outcome;
+    expect(JSON.parse(o.text)).toMatchObject({
+      tokenFromFd: 'sk-ant-oat-secret',
+      oauth: null,
+      tokenFileEnv: null,
+    });
   });
 
   it('keeps fd 3 open through sudo only when a token is passed', () => {
     const runAs = { user: 'tara', home: '/Users/tara', gid: 20 };
     expect(asUser('claude', ['-p'], {}, runAs).args.slice(0, 3)).toEqual(['-n', '-u', 'tara']);
-    expect(asUser('claude', ['-p'], {}, runAs, true).args.slice(0, 5)).toEqual(['-n', '-C', '4', '-u', 'tara']);
+    expect(asUser('claude', ['-p'], {}, runAs, true).args.slice(0, 5)).toEqual([
+      '-n',
+      '-C',
+      '4',
+      '-u',
+      'tara',
+    ]);
   });
 
   it('sends the prompt on stdin', async () => {

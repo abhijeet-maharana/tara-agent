@@ -62,7 +62,18 @@ export function asUser(
     .map(([k, v]) => `${k}=${v}`);
   return {
     bin: 'sudo',
-    args: ['-n', ...(keepFd3 ? ['-C', '4'] : []), '-u', runAs.user, '--', '/usr/bin/env', '-i', ...pairs, bin, ...args],
+    args: [
+      '-n',
+      ...(keepFd3 ? ['-C', '4'] : []),
+      '-u',
+      runAs.user,
+      '--',
+      '/usr/bin/env',
+      '-i',
+      ...pairs,
+      bin,
+      ...args,
+    ],
     env: { PATH: env.PATH ?? '/usr/local/bin:/usr/bin:/bin' },
   };
 }
