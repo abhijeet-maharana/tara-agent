@@ -19,6 +19,7 @@ import type { Project } from '../src/config/schema.js';
 import { codeHomePage, codeRepoPage, staleWork } from '../src/http/code.js';
 import type { DashboardContext } from '../src/http/dashboard.js';
 import { startHttpServer } from '../src/http/server.js';
+import { transcriptPath } from '../src/http/transcript.js';
 import type { Scheduler } from '../src/scheduler/scheduler.js';
 import { Store } from '../src/store/store.js';
 
@@ -170,13 +171,47 @@ describe('Code pages and API', () => {
   let base = '';
   let close = () => {};
   const asked: string[] = [];
+  const store = new Store(':memory:');
+  const SID = '00000000-0000-4000-8000-0000000000e1';
 
   beforeAll(async () => {
+    // A session that edited files: one still uncommitted, one unchanged now, one outside every repo.
+    process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
+    const tool = (id: string, name: string, input: object) =>
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } });
+    const result = (id: string, isError = false) =>
+      JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok', is_error: isError }] },
+      });
+    const file = transcriptPath(repo, SID);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({ type: 'user', message: { content: 'tidy the shop' } }),
+        tool('t1', 'Edit', { file_path: path.join(repo, 'src/app.ts') }),
+        result('t1'),
+        tool('t2', 'Read', { file_path: path.join(repo, 'src/new.ts') }),
+        result('t2'),
+        tool('t3', 'Write', { file_path: path.join(repo, 'README.md') }),
+        result('t3'),
+        tool('t4', 'Edit', { file_path: path.join(repo, 'notes.md') }),
+        result('t4', true),
+        tool('t5', 'Edit', { file_path: outside }),
+        result('t5'),
+        tool('t6', 'Edit', { file_path: path.join(repo, 'src/app.ts') }),
+        result('t6'),
+        tool('t7', 'Write', { file_path: path.join(repo, 'sessions/token.json') }),
+        result('t7'),
+      ].join('\n'),
+    );
+    store.saveSession({ threadKey: 'C1:1.1', project: 'shop', sessionId: SID, model: 'opus', started: true });
     const server = await startHttpServer({
       bind: '127.0.0.1',
       port: 0,
       scheduler: { list: () => [] } as unknown as Scheduler,
-      store: new Store(':memory:'),
+      store,
       projects: ['shop'],
       log: { info() {}, warn() {}, error() {} },
       adminToken: 'key',
@@ -232,6 +267,24 @@ describe('Code pages and API', () => {
     expect(json.matches).toHaveLength(1);
     expect((await fetch(`${base}/code?q=x`)).status).toBe(400);
     expect(await (await page('/code/shop/file?path=src%2Fapp.ts')).text()).toContain('<div id="L3">');
+  });
+
+  it("lists a session's edited files, linked to their diff while uncommitted", async () => {
+    const html = await (await page(`/sessions/${SID}`)).text();
+    const card = html.slice(
+      html.indexOf('Files changed'),
+      html.indexOf('</details>', html.indexOf('Files changed')),
+    );
+    expect(card).toContain('4 files · 1 not committed');
+    // Most recent first: app.ts was edited last.
+    expect(card.indexOf('app.ts')).toBeLessThan(card.indexOf('secret.txt'));
+    expect(card).toContain('href="/code/shop/diff?path=src%2Fapp.ts"');
+    expect(card).toContain('href="/code/shop/file?path=README.md"'); // written, but no change now
+    expect(card).toContain('secret.txt'); // outside every repo: named, not linked
+    expect(card).toContain('token.json'); // ignored by git: named, not linked
+    expect(card).not.toContain('/code/shop/file?path=sessions');
+    expect(card).not.toContain('new.ts'); // only read
+    expect(card).not.toContain('notes.md'); // the edit failed
   });
 
   it('asks in Slack only from an unlocked browser, with the diff for Claude', async () => {

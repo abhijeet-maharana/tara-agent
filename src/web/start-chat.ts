@@ -5,12 +5,14 @@ import type { IncomingMessage } from '../sessions/manager.js';
 import type { Store } from '../store/store.js';
 import { type WebChat, webChannel } from './chat.js';
 import type { CompletionOptions } from './completion.js';
+import { type ImageStore, type ImageUpload, withImages } from './images.js';
 import { AUTO_PROJECT, pickProject } from './picker.js';
 
 /**
  * Chats started from the Inbox (`POST /chat`): a dashboard thread in the project, its first message
  * handed to the session manager. With `auto` the picker chooses the project (picker.ts), and the thread
  * gets a note saying so, with an "Ask in <project>" button for each other project (`tara:move:<name>`).
+ * Auto never picks a project whose runs go as another user (`claude.runAsFor`).
  */
 export interface StartChatDeps {
   projects: Project[];
@@ -23,27 +25,35 @@ export interface StartChatDeps {
   jobs: (project: string) => JobRef[];
   picker?: CompletionOptions;
   threadPath: (channel: string, ts: string) => string;
+  /** Saves images attached to the first message (images.ts). */
+  images?: Pick<ImageStore, 'save'>;
 }
 
 const titleOf = (p: Project) => p.config.title ?? p.config.name;
 
 export function chatStarter(d: StartChatDeps) {
-  const start = async (name: string, text: string) => {
+  const start = async (name: string, asked: string, images: ImageUpload[] = []) => {
     const pick =
       name === AUTO_PROJECT
         ? await pickProject(
-            text,
-            d.projects.map((p) => ({
-              name: p.config.name,
-              title: titleOf(p),
-              about: p.config.about,
-              jobs: d.jobs(p.config.name),
-            })),
+            asked,
+            // A project that runs as another user (full access) is only ever chosen by hand.
+            d.projects
+              .filter((p) => !p.runAs)
+              .map((p) => ({
+                name: p.config.name,
+                title: titleOf(p),
+                about: p.config.about,
+                jobs: d.jobs(p.config.name),
+              })),
             d.picker,
           )
         : undefined;
     const project = d.projects.find((p) => p.config.name === (pick?.project ?? name));
     if (!project) throw new Error(`No project "${name}"`);
+    // Saved in the chosen project, so its runs can read them.
+    if (images.length && !d.images) throw new Error('Images are not set up here');
+    const text = withImages(asked, d.images?.save(project, images) ?? []);
     const channel = webChannel(project.config.name);
     const user = 'dashboard';
     const ts = await d.web.post(channel, undefined, text, user);

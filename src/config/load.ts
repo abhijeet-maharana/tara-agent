@@ -46,6 +46,14 @@ export function loadHostConfig(file = DEFAULT_HOST_CONFIG): HostConfig {
   return {
     ...config,
     projects: config.projects.map((p) => path.resolve(expandHome(p))),
+    claude: {
+      ...config.claude,
+      ...(config.claude.runAsFor && {
+        runAsFor: Object.fromEntries(
+          Object.entries(config.claude.runAsFor).map(([dir, user]) => [path.resolve(expandHome(dir)), user]),
+        ),
+      }),
+    },
     code: {
       ...config.code,
       repos: config.code.repos?.map((r) => ({
@@ -118,9 +126,11 @@ function insideRepo(dir: string, relative: string, key: string): string {
 export function loadProjects(host: HostConfig, onBroken?: (dir: string, err: Error) => void): Project[] {
   const projects = host.projects.flatMap((dir) => {
     const trusted = host.trusted[dir] ?? host.trusted[dir.replace(/\/+$/, '')];
-    if (!onBroken) return [loadProject(dir, trusted)];
+    const runAs = host.claude.runAsFor?.[path.resolve(dir)];
+    const load = (): Project => ({ ...loadProject(dir, trusted), ...(runAs && { runAs }) });
+    if (!onBroken) return [load()];
     try {
-      return [loadProject(dir, trusted)];
+      return [load()];
     } catch (err) {
       onBroken(dir, err as Error);
       return [];

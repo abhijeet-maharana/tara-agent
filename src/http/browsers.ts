@@ -45,7 +45,8 @@ const STYLE = `<style>
 .sites td.acct{overflow-wrap:anywhere}
 .sites .who{display:flex;flex-wrap:wrap;gap:4px}
 details.more{margin-top:8px}details.more summary{cursor:pointer;color:var(--text-dim);font-size:13px}
-@media (max-width:640px){.sites .last,.sites th.last{display:none}}
+.sites .ph{display:none}
+@media (max-width:640px){.sites .last,.sites th.last{display:none}.sites thead{display:none}.sites,.sites tbody,.sites tr,.sites td{display:block}.sites tr{padding:8px 0;border-bottom:1px solid var(--border)}.sites td{padding:2px 0;border:0}.sites td.n{text-align:left}.sites .ph{display:inline}}
 </style>`;
 
 const short = (url: string) => url.replace(/^https?:\/\/(127\.0\.0\.1|localhost)/, '');
@@ -94,7 +95,7 @@ function siteRows(ctx: DashboardContext, n: ProjectNeeds, sites: SiteUse[], data
     const also = s.alsoIn
       .map((p) => `<span class="tag warn">also ${esc(projectTitle(ctx, p))}</span>`)
       .join(' ');
-    return `<tr><td class="host">${esc(s.host)}${also ? `<div class="who" style="margin-top:3px">${also}</div>` : ''}</td><td class="n">${s.sessions}</td><td>${users(n, s, data)}</td><td class="n last">${
+    return `<tr><td class="host">${esc(s.host)}${also ? `<div class="who" style="margin-top:3px">${also}</div>` : ''}</td><td class="n">${s.sessions}<span class="ph dim"> session${s.sessions === 1 ? '' : 's'}</span></td><td>${users(n, s, data)}</td><td class="n last">${
       s.last ? esc(relative(s.last, data.now)) : ''
     }</td></tr>`;
   };

@@ -10,8 +10,10 @@ const run = promisify(execFile);
 
 export interface ServiceLogs {
   lines: Array<LogLine & { unit: string }>;
-  /** Why they couldn't be read (no permission, no journalctl, no log file). */
+  /** Why they couldn't be read (no permission, no journalctl). */
   error?: string;
+  /** A note for one service only (no log file, lines without a time), by unit. */
+  unitErrors?: Record<string, string>;
 }
 
 type Exec = (cmd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
@@ -103,53 +105,56 @@ const LEADING_TIME = /^\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|
  * The same for hosts without a journal (macOS, launchd): each unit's `<dir>/<unit>.log`, as its plist's
  * StandardOutPath/StandardErrorPath writes it, plus `<unit>.log.0`, which newsyslog rotated and a
  * still-running service keeps writing until its next restart. A line that starts with an ISO time gets
- * that time; any other line gets the time of the timed line before it, else the file's own time.
+ * that time and any other line the time of the timed line before it (a stack trace, say). Untimed lines
+ * before a file's first timed one are older than it and skipped; a file with no timed line at all gets
+ * the file's own time and a note, since that time is only when it last changed.
  */
 export async function readLogFiles(units: string[], since: number, dir: string): Promise<ServiceLogs> {
   const lines: ServiceLogs['lines'] = [];
-  const missing: string[] = [];
+  const unitErrors: Record<string, string> = {};
+  const timeOf = (raw: string) => Date.parse(LEADING_TIME.exec(raw)?.[1] ?? '');
   for (const u of units) {
     const unit = u.replace(/\.service$/, '');
     let found = false;
+    // Oldest first: the rotated copy, then the live file.
+    const files: Array<{ rows: string[]; mtime: number }> = [];
     for (const file of [`${unit}.log.0`, `${unit}.log`].map((f) => path.join(dir, f))) {
-      let text: string;
-      let mtime: number;
       try {
         const st = await stat(file);
         found = true;
         if (st.mtimeMs < since) continue;
-        mtime = st.mtimeMs;
         const handle = await open(file, 'r');
         try {
           const length = Math.min(st.size, LOG_TAIL_BYTES);
           const buf = Buffer.alloc(length);
           await handle.read(buf, 0, length, st.size - length);
-          text = buf.toString('utf8');
+          files.push({ rows: buf.toString('utf8').split('\n'), mtime: st.mtimeMs });
         } finally {
           await handle.close();
         }
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== 'ENOENT') return { lines, error: `${file}: ${(err as Error).message}` };
-        continue;
       }
-      let at: number | undefined;
-      for (const raw of text.split('\n')) {
-        const stamp = LEADING_TIME.exec(raw)?.[1];
-        const parsed = stamp ? Date.parse(stamp) : Number.NaN;
+    }
+    if (!found)
+      unitErrors[unit] =
+        `No log file in ${dir}: point the service's StandardOutPath and StandardErrorPath at ${dir}/${unit}.log`;
+    const timed = files.some((f) => f.rows.some((raw) => Number.isFinite(timeOf(raw))));
+    if (files.length && !timed)
+      unitErrors[unit] =
+        "Its lines have no time, so each shows when its file last changed: start the service's entry file with import '@tara-agent/kit/log-time'";
+    let at: number | undefined;
+    for (const f of files) {
+      if (!timed) at = f.mtime;
+      for (const raw of f.rows) {
+        const parsed = timeOf(raw);
         if (Number.isFinite(parsed)) at = parsed;
-        const when = at ?? mtime;
-        if (!raw.trim() || when < since) continue;
-        const line = problemLine(unit, when, raw);
+        if (at === undefined || !raw.trim() || at < since) continue;
+        const line = problemLine(unit, at, raw);
         if (line) lines.push(line);
       }
     }
-    if (!found) missing.push(unit);
   }
-  return {
-    lines,
-    ...(missing.length && {
-      error: `No log file in ${dir} for ${missing.join(', ')}: point the service's StandardOutPath and StandardErrorPath at ${dir}/<name>.log`,
-    }),
-  };
+  return { lines, ...(Object.keys(unitErrors).length && { unitErrors }) };
 }

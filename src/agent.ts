@@ -24,15 +24,17 @@ import { readOffsiteStatus } from './health/offsite.js';
 import { type AttentionSources, gatherAttention, githubPullRequests } from './http/attention.js';
 import { probeBrowser, projectBrowser } from './http/browser-usage.js';
 import { startHttpServer } from './http/server.js';
+import { unreadItems } from './http/unread.js';
 import { oversizedMemory } from './memory/memory.js';
 import { Privileged } from './privileged/privileged.js';
 import { Reminders } from './reminders/reminders.js';
 import { Activity } from './runner/activity.js';
 import { runAgy } from './runner/agy.js';
-import { resolveRunAs } from './runner/as-user.js';
+import { type RunAs, resolveProjectRunAs, resolveRunAs } from './runner/as-user.js';
+import { readBackground } from './runner/background.js';
 import { Conversations, TabSweeper } from './runner/browser-tabs.js';
 import { type Runner, runClaude } from './runner/run.js';
-import { sweepScratch } from './runner/workspace.js';
+import { scratchPath, sweepScratch } from './runner/workspace.js';
 import { gateRunner } from './scheduler/gate.js';
 import { QueueWorker } from './scheduler/queues.js';
 import { openRunThread } from './scheduler/run-trigger.js';
@@ -46,6 +48,8 @@ import { zonedClock } from './util/time.js';
 import { McpServers } from './vault/mcp-servers.js';
 import { Vault } from './vault/vault.js';
 import { isWebChannel, WebChat, webChannel } from './web/chat.js';
+import { cardContinuer, continueLabel } from './web/continue-in.js';
+import { imageStore } from './web/images.js';
 import { chatNamer } from './web/namer.js';
 import { Push } from './web/push.js';
 import { chatStarter } from './web/start-chat.js';
@@ -110,6 +114,10 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       log.warn(
         `Project ${p.config.name}: .tara/config.json changes pinned ${p.pinDrift.join(', ')}; host trusted wins`,
       );
+  if (host.http.decisionsFromLocal)
+    log.warn(
+      '⚠️  http.decisionsFromLocal is on: chat and decisions are taken from this machine, so a Claude run as the same user can approve its own drafts. Use it only to try tara-agent on one computer.',
+    );
   log.info(`Claude Code: ${claudeVersion(host.claude.bin, host.claude.runAs)}`);
   for (const p of projects) {
     const { name, permissionMode, chatModel, billing } = p.config;
@@ -122,6 +130,27 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   opts.onStore?.(store);
   const runAs = host.claude.runAs ? resolveRunAs(host.claude.runAs) : undefined;
   if (runAs) log.info(`Claude runs as ${runAs.user} (${runAs.home})`);
+  // Projects whose runs go as their own user (`claude.runAsFor`), by folder. Their sessions live in that
+  // user's ~/.claude, where the dashboard reads them too. A user that can't be used falls back to `runAs`.
+  const projectRunAs = new Map<string, RunAs>();
+  for (const p of projects) {
+    if (!p.runAs) continue;
+    try {
+      const user = resolveProjectRunAs(p.runAs, runAs);
+      projectRunAs.set(p.dir, user);
+      log.warn(
+        `⚠️  ${p.config.name} runs as ${user.user}: it has that user's rights, not ${runAs?.user ?? 'this user'}'s.`,
+      );
+    } catch (err) {
+      log.error(
+        `Project ${p.config.name}: can't run as ${p.runAs} (${(err as Error).message}); it runs as ${runAs?.user ?? 'this user'}`,
+      );
+    }
+  }
+  const runUserFor = (dir: string) => {
+    const user = projectRunAs.get(path.resolve(dir));
+    return user && { readAs: user.user, configDir: path.join(user.home, '.claude') };
+  };
   // The dashboard as you open it: host `dashboardUrl`, else this machine's name and port (e.g.
   // http://desk:4000, which Tailscale's MagicDNS resolves on every device of the tailnet).
   const dashboardUrl = (
@@ -139,7 +168,13 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const run: Runner = activity.wrap(async (o) => {
     liveRuns++;
     try {
-      return await (o.harness === 'agy' ? runAgy : runClaude)(runAs ? { ...o, runAs } : o);
+      // A project's own user keeps its own Claude config: no CLAUDE_CONFIG_DIR (it would move ~/.claude.json
+      // too). Its own tools come first on PATH (~/.local/bin), as in its own shell.
+      const own = projectRunAs.get(path.resolve(o.cwd));
+      const { CLAUDE_CONFIG_DIR: _, ...ownEnv } = own ? o.env : {};
+      if (own) ownEnv.PATH = [path.join(own.home, '.local', 'bin'), ownEnv.PATH].filter(Boolean).join(':');
+      const as = own ? { ...o, runAs: own, env: ownEnv } : runAs ? { ...o, runAs } : o;
+      return await (o.harness === 'agy' ? runAgy : runClaude)(as);
     } finally {
       liveRuns--;
     }
@@ -150,7 +185,15 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const web = new WebChat(store, host.stateDir as string);
   const chat = web;
   // Root actions: the helper's allowlist is the source of truth; without it runs can only ask a person.
-  const privileged = host.privileged ? new Privileged(host.privileged.command) : undefined;
+  const privileged = host.privileged
+    ? new Privileged(
+        host.privileged.command,
+        undefined,
+        host.privileged.commandUser
+          ? { user: host.privileged.commandUser, shell: host.privileged.commandShell }
+          : undefined,
+      )
+    : undefined;
   await privileged
     ?.load()
     .then((actions) => log.info(`Root actions: ${actions.map((a) => a.id).join(', ') || 'none'}`))
@@ -172,6 +215,12 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
           .join('; ') || 'no project has commands'
       }`,
     );
+  // "Continue in <project>" on "run this yourself" cards (host `claude.continueIn`, src/sessions/move.ts).
+  const continueTarget = host.claude.continueIn
+    ? projects.find((p) => p.config.name === host.claude.continueIn)
+    : undefined;
+  if (host.claude.continueIn && !continueTarget)
+    log.warn(`claude.continueIn: no project "${host.claude.continueIn}"`);
   const approvals = new Approvals({
     store,
     chat,
@@ -183,6 +232,19 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     secretRuns,
     autoApprove: host.autoApprove,
     threadUrl,
+    continueIn: continueTarget && {
+      project: continueTarget.config.name,
+      label: continueLabel(continueTarget),
+      move: cardContinuer({
+        store,
+        projects,
+        target: continueTarget,
+        web,
+        start: (name, text) => chats.start(name, text),
+        threadPath,
+        log,
+      }),
+    },
   });
   if (!env.APPROVAL_SEAL_KEY) log.warn('APPROVAL_SEAL_KEY is not set: approved items are not sealed');
   // Saved website logins: runs sign in through tara-agent and never see a secret.
@@ -342,7 +404,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       })),
   } satisfies AttentionSources;
   const attention = () => gatherAttention(attentionSources);
-  // Push for urgent items only (src/web/push.ts). Git and GitHub items are never urgent, so they aren't read.
+  // Push for urgent items and what is unread (src/web/push.ts). Git and GitHub items are never urgent, so they aren't read.
   const push =
     host.push && host.http.enabled
       ? new Push({
@@ -353,6 +415,12 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
           projectTitle: (name) => projects.find((p) => p.config.name === name)?.config.title ?? name,
           timeZone: host.timezone,
           quietHours: host.http.quietHours,
+          unread: () =>
+            unreadItems(store, {
+              job: (project, jobId) => scheduler.list(project).find((j) => j.id === jobId)?.name,
+            }),
+          unreadMode: host.push.unread,
+          unreadEveryMinutes: host.push.unreadEveryMinutes,
           log,
         })
       : undefined;
@@ -360,8 +428,11 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const picker = host.picker && { ...host.picker, apiKey: env.TARA_PICKER_API_KEY || undefined };
   // Chats get a short name from the same small model once their first reply is in (src/web/namer.ts).
   const nameChat = chatNamer({ store, model: picker });
+  // Images attached in the chat boxes, saved in a scratch folder of the project (src/web/images.ts).
+  const images = imageStore(projects, host.stateDir as string);
   // Chats from the Inbox, "Auto" picking the project (src/web/start-chat.ts).
   const chats = chatStarter({
+    images,
     projects,
     web,
     store,
@@ -480,20 +551,28 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         mcpServers,
         adminToken: env.TARA_ADMIN_TOKEN || undefined,
         readAs: runAs?.user,
+        runUserFor,
         continueThread: (msg) => (manager as SessionManager).handle(msg),
-        // A tap on a thread's button: "Which job?" choices, a permission prompt's Allow or Deny.
+        // A tap on a thread's button: "Which job?" choices, a permission prompt's Allow or Deny, a card's options.
         button: (tap) =>
           tap.actionId.startsWith('tara:move:')
             ? chats.move(tap)
-            : (tap.actionId.startsWith('tara:runjob:')
-                ? (manager as SessionManager).runButton(tap)
-                : (bridge?.handleButton(tap) ?? Promise.resolve())
+            : (tap.actionId.startsWith('tara:approval:')
+                ? approvals.tap(tap.actionId, tap.value, tap.user)
+                : tap.actionId.startsWith('tara:runjob:')
+                  ? (manager as SessionManager).runButton(tap)
+                  : (bridge?.handleButton(tap) ?? Promise.resolve())
               ).then(() => undefined),
         web,
+        background: (name, label, scratchId) => {
+          const p = projects.find((x) => x.config.name === name);
+          return p ? readBackground(scratchPath(p, host.stateDir as string, label, scratchId)) : [];
+        },
         attention,
         push,
         transcribe: voice && ((audio, format) => transcribeAudio(audio, format, voice)),
         startChat: chats.start,
+        images,
         nameChat: picker ? nameChat : undefined,
         autoPick: Boolean(picker) && projects.length > 1,
         activity,
@@ -527,7 +606,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   // Chat messages a crash left unanswered: answered now, or their thread is told (SessionManager.recover).
   void manager.recover().catch((err: Error) => log.error(`recovering chat messages: ${err.message}`));
   if (push) {
-    log.info(`Push: ${push.count} subscribed browser(s); urgent items only`);
+    log.info(`Push: ${push.count} subscribed browser(s); urgent items, unread: ${host.push?.unread}`);
     every(() => void push.tick().catch((err: Error) => log.warn(`push: ${err.message}`)), 60_000);
   }
   // The machine every 5 minutes, for the Trends view's charts.

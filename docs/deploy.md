@@ -17,6 +17,7 @@
 4. **Wait until it is safe to restart:** `waitFor` (e.g. no job of the project running) and, for tara-agent, a drain (no new runs start; wait until nothing runs).
 5. **Switch** `current` to the new folder (one rename) and restart the unit (systemd or launchd, [below](#linux-and-macos)).
 6. **Health check.** When the health URL doesn't answer OK in time, `current` goes back to the release before, the unit restarts, and the deploy reports the rollback.
+7. **Report back to the chat (tara-agent only).** A deploy started from a tara-agent chat (`TARA_THREAD` set) can't be watched by that chat: its turn must end before the drain finishes, and the restart ends its process. So `tara-release` continues that thread with the outcome (`POST /threads/message`, admin token), and the session checks it and replies. Start such a deploy detached (its own session, so the end of the turn doesn't stop it) as the turn's last step.
 
 The release folders are read-only for everyone but the deploying user, so a service's own user and the Claude run user can read the code but never change what runs next.
 

@@ -1,11 +1,11 @@
 import type { WebMessage } from '../store/store.js';
 import { isApprovalCard } from '../web/chat.js';
-import { type DashboardContext, esc, layout, md, pageHead, relative } from './dashboard.js';
+import { type DashboardContext, esc, layout, md, pageHead, relative, saidHtml } from './dashboard.js';
 
 /**
  * What tara-agent itself posts in a dashboard thread (a reminder, a note, "Which job?", a permission
- * prompt): the session page shows Claude's transcript, and this shows the rest. Buttons are tapped
- * through `POST /buttons`; an approval card is decided on the Approvals page.
+ * prompt, an approval card): the session page shows Claude's transcript, and this shows the rest.
+ * Buttons are tapped through `POST /buttons`; a card's edits and notes stay on the Approvals page.
  */
 
 type Element = { type?: string; text?: unknown; action_id?: string; value?: string; style?: string };
@@ -18,7 +18,7 @@ const textOf = (t: unknown): string =>
       ? (t as { text: string }).text
       : '';
 
-/** A Block Kit card as HTML: its text blocks, then its `tara:` buttons (approval cards link to Approvals). */
+/** A Block Kit card as HTML: its text blocks, then its `tara:` buttons (an approval card's options too). */
 function blocksHtml(m: WebMessage, canTap: boolean): string {
   const blocks = Array.isArray(m.data) ? (m.data as Block[]) : [];
   const parts: string[] = [];
@@ -35,10 +35,7 @@ function blocksHtml(m: WebMessage, canTap: boolean): string {
     }
   }
   if (!parts.length) parts.push(md(m.text));
-  if (isApprovalCard(blocks as never)) {
-    parts.push('<div class="actions"><a class="btn ghost" href="/approvals">Decide on Approvals</a></div>');
-    return parts.join('');
-  }
+  const card = isApprovalCard(blocks as never);
   const buttons = blocks
     .filter((b) => b.type === 'actions')
     .flatMap((b) => b.elements ?? [])
@@ -54,6 +51,16 @@ function blocksHtml(m: WebMessage, canTap: boolean): string {
             .join('')}</div>`
         : '<div class="meta"><a href="/unlock">Unlock this browser</a> to answer.</div>',
     );
+  // A card's edits, note and full details stay on the Approvals page.
+  if (card && buttons.length)
+    parts.push(
+      '<div class="meta"><a href="/approvals">Edit, add a note or see it all on Approvals</a></div>',
+    );
+  // A question (`ask_question`): the person's own answer, if no button fits.
+  if (canTap && buttons.some((e) => e.action_id?.startsWith('tara:answer:')))
+    parts.push(
+      `<form class="answer-other" data-channel="${esc(m.channel)}" data-ts="${esc(m.ts)}" data-thread="${esc(m.threadTs)}"><input class="input" name="answer" placeholder="Or type your own answer…" aria-label="Your own answer" autocomplete="off"><button type="submit" class="btn ghost">Send</button></form>`,
+    );
   return parts.join('');
 }
 
@@ -66,19 +73,17 @@ function messageHtml(m: WebMessage, canTap: boolean, now: number): string {
       ? blocksHtml(m, canTap)
       : m.kind === 'file'
         ? `<a href="/web-files/${m.id}" download>${esc((m.data as { name?: string })?.name ?? m.text)}</a>`
-        : md(m.text);
+        : m.user
+          ? saidHtml(m.text)
+          : md(m.text);
   return `<article class="card${m.user ? ' accent' : ''}"><div class="meta"><b>${who}</b><span>${esc(relative(m.createdAt, now))}</span></div><div class="md">${body}</div></article>`;
 }
 
-/** Whether a message has buttons still to tap (not an approval card). */
+/** Whether a message has buttons still to tap (a decided or closed card has none left). */
 export function waitingButtons(m: WebMessage): boolean {
   if (m.kind !== 'blocks' || !Array.isArray(m.data)) return false;
-  const blocks = m.data as Block[];
-  return (
-    !isApprovalCard(blocks as never) &&
-    blocks.some(
-      (b) => b.type === 'actions' && (b.elements ?? []).some((e) => e.action_id?.startsWith('tara:')),
-    )
+  return (m.data as Block[]).some(
+    (b) => b.type === 'actions' && (b.elements ?? []).some((e) => e.action_id?.startsWith('tara:')),
   );
 }
 
@@ -90,16 +95,41 @@ export function isPickNote(m: WebMessage): boolean {
   );
 }
 
+/** A question from `ask_question` (src/bridge/bridge.ts): its answers are `tara:answer:` buttons. */
+function isQuestion(m: WebMessage): boolean {
+  return (
+    m.kind === 'blocks' &&
+    Array.isArray(m.data) &&
+    (m.data as Block[]).some((b) => (b.elements ?? []).some((e) => e.action_id?.startsWith('tara:answer:')))
+  );
+}
+
+/** Questions still waiting: none of their buttons tapped, and nothing typed in the thread since. */
+function openQuestions(messages: WebMessage[]): WebMessage[] {
+  const lastSaid = Math.max(0, ...messages.filter((m) => m.user).map((m) => m.createdAt));
+  return messages.filter((m) => isQuestion(m) && waitingButtons(m) && m.createdAt >= lastSaid);
+}
+
+/** The session page's open questions, shown after the conversation, where the reply box is. */
+export function threadQuestions(messages: WebMessage[], canTap: boolean, now: number): string {
+  return openQuestions(messages)
+    .map((m) => messageHtml(m, canTap, now))
+    .join('');
+}
+
 /** A pick note stays open this long: long enough to see a wrong pick, then it folds away. */
 const PICK_OPEN_MS = 10 * 60_000;
 
 /**
  * The session page's part: buttons still waiting, open at the top; tara-agent's other posts folded
- * (a person's own messages are in the transcript).
+ * (a person's own messages are in the transcript). Open questions are left to `threadQuestions`.
  */
 export function threadNotes(messages: WebMessage[], canTap: boolean, now: number): string {
-  const own = messages.filter((m) => !m.user && m.kind !== 'stream');
-  const open = (m: WebMessage) => (isPickNote(m) ? now - m.createdAt < PICK_OPEN_MS : waitingButtons(m));
+  const asking = new Set(openQuestions(messages));
+  const own = messages.filter((m) => !m.user && m.kind !== 'stream' && !asking.has(m));
+  // A question that wasn't tapped but answered by typing is old news: folded with the rest.
+  const open = (m: WebMessage) =>
+    isPickNote(m) ? now - m.createdAt < PICK_OPEN_MS : waitingButtons(m) && !isQuestion(m);
   const waiting = own.filter(open);
   const rest = own.filter((m) => !open(m) && m.kind !== 'file');
   const shown = waiting.map((m) => messageHtml(m, canTap, now)).join('');
@@ -128,8 +158,24 @@ export function threadPage(
   );
 }
 
-/** A button in a thread: `POST /buttons`, then a reload to show what it did. */
+/**
+ * A button in a thread: `POST /buttons`, then a reload to show what it did. A question's own-answer box
+ * goes the same way, as `tara:answer:other` with the words typed.
+ */
 export const BUTTONS_SCRIPT = `
+document.addEventListener('submit', async (e) => {
+  const f = e.target.closest('form.answer-other');
+  if (!f) return;
+  e.preventDefault();
+  const answer = f.answer.value.trim();
+  if (!answer) return;
+  const b = f.querySelector('button');
+  b.disabled = true;
+  try {
+    await post('/buttons', { channel: f.dataset.channel, ts: f.dataset.ts, threadTs: f.dataset.thread, actionId: 'tara:answer:other', value: answer });
+    setTimeout(() => location.reload(), 800);
+  } catch (err) { toast(err.message, { error: true }); b.disabled = false; }
+});
 document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-tap]');
   if (!b) return;

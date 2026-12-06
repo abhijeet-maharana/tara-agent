@@ -29,12 +29,15 @@ export function jobRoutes(c: ServerContext): Route<unknown>[] {
   /** A job's runs without their outputs (just whether there is one). */
   const runList = (runs: ReturnType<typeof store.recentJobRuns>) =>
     runs.map(({ output, scriptOutput, ...run }) => ({ ...run, hasOutput: Boolean(output || scriptOutput) }));
+  // Run now, Pause and Resume change what the Approvals page lists (a failing job's card hides while
+  // it runs, a paused job has one), so its cached `/attention` read is redone before the page reloads.
   const pauseOrResume =
     (enabled: boolean) =>
-    ({ params }: RouteRequest) => {
+    async ({ params }: RouteRequest) => {
       const project = c.knownProject(params.project ?? '');
       if (scheduler.setEnabled(project, params.id ?? '', enabled) === 'unknown')
         throw unknownJob(project, params.id ?? '');
+      await c.glance.refreshAttention();
       return { ok: true, enabled };
     };
 
@@ -73,6 +76,7 @@ export function jobRoutes(c: ServerContext): Route<unknown>[] {
       const note = str(body.note)?.slice(0, 4000);
       const result = scheduler.trigger(project, params.id ?? '', by, undefined, { note });
       if (result === 'unknown') throw unknownJob(project, params.id ?? '');
+      if (result === 'started') await c.glance.refreshAttention();
       return { result };
     }),
     route('POST /jobs/:project/:id/pause', pauseOrResume(false)),

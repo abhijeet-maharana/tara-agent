@@ -133,12 +133,10 @@ export class Observability {
       hourly,
       sources: [
         { title: `${this.deps.agentName} (tara-agent)`, groups: groupLogs(own), lines: own.length },
-        ...[...byUnit.entries()].map(([unit, lines]) => ({
-          title: unit,
-          groups: groupLogs(lines),
-          lines: lines.length,
-          ...(services.error && { error: services.error }),
-        })),
+        ...[...byUnit.entries()].map(([unit, lines]) => {
+          const error = services.unitErrors?.[unit] ?? services.error;
+          return { title: unit, groups: groupLogs(lines), lines: lines.length, ...(error && { error }) };
+        }),
       ],
     };
   }

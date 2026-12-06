@@ -16,6 +16,8 @@ import {
   type JobView,
   jobsPage,
   jobWeeks,
+  type LiveCard,
+  lastLine,
   lengthOff,
   md,
   modelUses,
@@ -25,7 +27,13 @@ import {
 import { inboxPage } from '../src/http/inbox.js';
 import { queuePage } from '../src/http/queue.js';
 import { crossSite, startHttpServer } from '../src/http/server.js';
-import { firstPrompt, parseTranscript, promptTitle, transcriptPath } from '../src/http/transcript.js';
+import {
+  firstPrompt,
+  openBackgroundTools,
+  parseTranscript,
+  promptTitle,
+  transcriptPath,
+} from '../src/http/transcript.js';
 import type { Scheduler } from '../src/scheduler/scheduler.js';
 import { type Item, Store, type StoredRun } from '../src/store/store.js';
 
@@ -62,6 +70,75 @@ describe('transcripts', () => {
     expect(entries.map((e) => e.kind)).toEqual(['user', 'tool', 'assistant']);
     expect(entries[1]).toMatchObject({ summary: 'Bash: curl /health', result: 'ok: true', isError: false });
     expect(promptTitle(firstPrompt(entries))).toBe('check the <b>redis</b> health');
+  });
+
+  it('shows only the live branch after an edit, with where each prompt would resume', () => {
+    const rec = (type: string, uuid: string, parentUuid: string | null, content: unknown) =>
+      JSON.stringify({ type, uuid, parentUuid, message: { content } });
+    const tree = [
+      rec('user', 'u1', null, '## Message\n\nfirst'),
+      rec('assistant', 'a1', 'u1', [{ type: 'text', text: 'one' }]),
+      rec('user', 'u2', 'a1', '## Message\n\nsecond'),
+      rec('assistant', 'a2', 'u2', [{ type: 'text', text: 'two' }]),
+      // The edit of "second": a new branch from a1, written after the old one.
+      rec('user', 'u3', 'a1', '## Message\n\nsecond, edited'),
+      rec('attachment', 'x3', 'u3', undefined),
+      rec('assistant', 'a3', 'x3', [{ type: 'text', text: 'three' }]),
+    ].join('\n');
+    const entries = parseTranscript(tree);
+    expect(entries.map((e) => (e.kind === 'tool' ? e.name : e.text))).toEqual([
+      '## Message\n\nfirst',
+      'one',
+      '## Message\n\nsecond, edited',
+      'three',
+    ]);
+    expect(entries[0]).toMatchObject({ uuid: 'u1' });
+    expect(entries[0]).not.toHaveProperty('resumeAt');
+    expect(entries[2]).toMatchObject({ uuid: 'u3', resumeAt: 'a1' });
+  });
+
+  it('shows a background task notification as its summary, not raw XML', () => {
+    const note = (status: string) =>
+      JSON.stringify({
+        type: 'user',
+        message: {
+          content: `<task-notification>\n<task-id>t1</task-id>\n<output-file>/tmp/t1.output</output-file>\n<status>${status}</status>\n<summary>Background command "Wait for login" ${status} (exit code 0)</summary>\n</task-notification>`,
+        },
+      });
+    const entries = parseTranscript([note('completed'), note('failed')].join('\n'));
+    expect(entries).toEqual([
+      { kind: 'notice', text: 'Background command "Wait for login" completed (exit code 0)' },
+      { kind: 'notice', text: 'Background command "Wait for login" failed (exit code 0)', failed: true },
+    ]);
+  });
+
+  it('lists background tasks Claude started until a notice says they ended', () => {
+    const call = (id: string, background: boolean) =>
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              id,
+              name: 'Bash',
+              input: { command: `sleep ${id}`, run_in_background: background },
+            },
+          ],
+        },
+      });
+    const ended = JSON.stringify({
+      type: 'user',
+      message: {
+        content:
+          '<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>t1</tool-use-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>',
+      },
+    });
+    const entries = parseTranscript(
+      [call('t1', true), call('t2', true), call('t3', false), ended].join('\n'),
+    );
+    expect(entries.at(-1)).toMatchObject({ kind: 'notice', toolUseId: 't1' });
+    expect(openBackgroundTools(entries).map((t) => t.id)).toEqual(['t2']);
   });
 
   it('finds the file the way Claude Code names it', () => {
@@ -223,13 +300,14 @@ describe('dashboard pages', () => {
     }));
 
   it('lists sessions with their first prompt, escaped, and keeps the old /?project= links', async () => {
-    const r = await html('/sessions');
+    // Its runs are long past (1970), so it is on the Done tab.
+    const r = await html('/sessions?state=done');
     expect(r.type).toContain('text/html');
     expect(r.body).toContain('check the &lt;b&gt;redis&lt;/b&gt; health');
     expect(r.body).toContain(`href="/sessions/${SID}"`);
     expect(r.body).not.toContain('<b>redis</b>');
     expect(r.body).toContain('<span>Jarvis</span>');
-    expect((await html('/?project=shop')).body).toContain(`href="/sessions/${SID}"`);
+    expect((await html('/?project=shop&state=done')).body).toContain(`href="/sessions/${SID}"`);
   });
 
   it('serves the Inbox as the start page, with the dashboard switcher and a short sidebar', async () => {
@@ -758,6 +836,101 @@ describe('start page status', () => {
     expect(live).toContain('● running');
     expect(live).toContain('id="live" data-session="s"');
     expect(live).not.toContain('data-refresh="1"'); // the live card polls instead
+  });
+
+  it('puts background work in the conversation by time, and what still runs in one line', () => {
+    const at = (m: number) => Date.parse('2026-12-06T10:00:00Z') + m * 60_000;
+    const iso = (m: number) => new Date(at(m)).toISOString();
+    const html = sessionPage(
+      ctx,
+      undefined,
+      's',
+      [
+        { kind: 'user', time: iso(0), text: 'deploy it' },
+        { kind: 'assistant', time: iso(10), text: 'Deploy is **live**.' },
+      ],
+      {
+        background: {
+          tasks: [
+            {
+              label: 'Deploy app',
+              state: 'failed',
+              startedAt: at(2),
+              endedAt: at(5),
+              exitCode: 1,
+              log: '/l',
+              logTail: 'boom',
+            },
+            { label: 'Watch logs', state: 'running', startedAt: at(12) },
+          ],
+          tools: [],
+          now: at(15),
+        },
+      },
+    );
+    const order = [
+      'deploy it',
+      'Started in the background: <b>Deploy app</b>',
+      'Background task failed: <b>Deploy app</b> · exit 1',
+      'Deploy is <b>live</b>',
+      'Started in the background: <b>Watch logs</b>',
+    ];
+    const spots = order.map((t) => html.indexOf(t));
+    expect(spots.every((n) => n > 0)).toBe(true);
+    expect([...spots].sort((a, b) => a - b)).toEqual(spots);
+    expect(html).toContain('<pre>boom</pre>');
+    expect(html).toContain('● 1 running in the background:</span><b>Watch logs</b>');
+    expect(html).toContain('id="bg" data-poll="1"');
+    expect(html).not.toContain('In the background</div>');
+  });
+
+  it("shows a job's reply once: in Result, with a pointer where it sits in the conversation", () => {
+    const r = run(5, 'review', 'ok', { sessionId: 's', output: 'Brief **here**' });
+    const html = sessionPage(
+      ctx,
+      undefined,
+      's',
+      [
+        { kind: 'user', text: 'Run review' },
+        { kind: 'assistant', text: 'Reading the files.' },
+        { kind: 'assistant', text: 'Brief **here**\n' },
+      ],
+      { jobName: 'Review', run: r },
+    );
+    expect(html.match(/Brief <b>here<\/b>/g)).toHaveLength(1);
+    expect(html).toContain('Reading the files.');
+    expect(html).toContain("Claude's reply is in <b>Result</b> above.");
+  });
+
+  it('offers "Continue in" a project that runs as another user, with a draft pointing at the session', () => {
+    const withAdmin: DashboardContext = {
+      ...ctx,
+      projects: [
+        ...ctx.projects,
+        { dir: '/r/admin', config: { name: 'admin', title: 'Admin' }, runAs: 'owner' },
+      ] as unknown as Project[],
+    };
+    const r = run(6, 'digest', 'ok', { sessionId: 's1', output: 'Done' });
+    const html = sessionPage(withAdmin, undefined, 's1', undefined, {
+      jobName: 'Digest',
+      run: r,
+      canSay: true,
+    });
+    const href = html.match(/href="\/\?([^"]+)"[^>]*>↗ Continue in Admin/)?.[1];
+    expect(href).toBeDefined();
+    const q = new URLSearchParams((href ?? '').replaceAll('&amp;', '&'));
+    expect(q.get('to')).toBe('admin');
+    expect(q.get('draft')).toContain('"Digest" (Shop), session s1');
+    expect(q.get('draft')).toContain("don't resume the session");
+    // Not without the right to write, nor from the full-access project itself.
+    expect(sessionPage(withAdmin, undefined, 's1', undefined, { jobName: 'Digest', run: r })).not.toContain(
+      'Continue in',
+    );
+    const own = sessionPage(withAdmin, undefined, 's2', undefined, {
+      run: { ...r, project: 'admin' },
+      canSay: true,
+    });
+    expect(own).not.toContain('Continue in');
   });
 });
 
@@ -1374,23 +1547,31 @@ describe('jobs page', () => {
     expect(watch.slice(0, watch.indexOf('</article>'))).not.toContain('>effort ');
   });
 
-  it('keeps on-demand jobs out of List and shows them in the On demand view', () => {
+  it('shows every job in All, and splits them in the Scheduled and On demand views', () => {
     expect(page).not.toContain('data-value="empty"');
     expect(page).toContain('data-filter="sort" data-value="usage"');
     expect(page).toContain('data-view="timeline">Timeline</a>');
     expect(page).toContain('data-length="shop/review" data-name="REVIEW" data-minutes="45"');
-    expect(page).not.toContain('id="job-shop-filer"');
+    expect(page).toContain('<a class="chip on" href="/jobs" data-view="all" aria-current="page">All</a>');
+    expect(page).toContain('<a class="chip" href="/jobs?view=scheduled" data-view="scheduled">Scheduled</a>');
     expect(page).toContain('<a class="chip" href="/jobs?view=on-demand" data-view="ondemand">On demand</a>');
-    const onDemand = jobsPage(
-      ctx,
-      [
-        job('review'),
-        job('sender', { cron: undefined, queues: ['outbox'] }),
-        job('filer', { cron: undefined }),
-      ],
-      NOW,
-      'ondemand',
-    );
+    const three = [
+      job('review'),
+      job('sender', { cron: undefined, queues: ['outbox'] }),
+      job('filer', { cron: undefined }),
+    ];
+    const all = jobsPage(ctx, three, NOW);
+    expect(all).toContain('id="job-shop-filer"');
+    expect(all).toContain('id="job-shop-review"');
+    expect(all).toContain('id="job-shop-sender"');
+    const filer = all.slice(all.indexOf('id="job-shop-filer"'));
+    expect(filer.slice(0, filer.indexOf('</article>'))).toContain('<span>On demand</span>');
+    expect(filer.slice(0, filer.indexOf('</article>'))).not.toContain('data-action="pause"');
+    const scheduled = jobsPage(ctx, three, NOW, 'scheduled');
+    expect(scheduled).not.toContain('id="job-shop-filer"');
+    expect(scheduled).toContain('id="job-shop-review"');
+    expect(scheduled).toContain('data-view="scheduled" aria-current="page">Scheduled</a>');
+    const onDemand = jobsPage(ctx, three, NOW, 'ondemand');
     expect(onDemand).toContain('id="job-shop-filer"');
     expect(onDemand).not.toContain('id="job-shop-review"');
     expect(onDemand).not.toContain('id="job-shop-sender"');
@@ -1419,6 +1600,8 @@ describe('sessions page', () => {
     createdAt: at,
     updatedAt: at,
     turns: 1,
+    active: true,
+    unread: false,
     lastRun: run
       ? ({
           id: 1,
@@ -1495,6 +1678,70 @@ describe('sessions page', () => {
     expect(page).toContain('id="sq"');
     expect(page).toContain('data-q="form prep 🧾 prep: 12 drafts ready prep shop"'); // title, what happened, job id, project
   });
+
+  it('shows each running run on the board, the ones that need you first', () => {
+    const live = (over: Partial<LiveCard>): LiveCard => ({
+      kind: 'chat',
+      project: 'shop',
+      title: 'resume ads',
+      href: '/t/C1/1',
+      startedAt: NOW - 14 * 60_000,
+      stepCount: 3,
+      cards: [],
+      ...over,
+    });
+    const board = sessionsPage(
+      ctx,
+      [],
+      new Map(),
+      {},
+      {
+        now: NOW,
+        live: {
+          runs: [
+            live({
+              step: { text: 'Reading src/sync.ts', state: 'running', at: NOW - 5_000 },
+              said: 'Ads resumed on 3 of 5',
+            }),
+            live({
+              kind: 'job',
+              title: 'Audit',
+              step: { text: 'Bash: npm test', state: 'ok', at: NOW - 12 * 60_000 },
+            }),
+            live({ title: 'post it', cards: ['Publish the post?'] }),
+          ],
+          needs: { cards: 4, urgent: 2 },
+        },
+      },
+    );
+    expect(board).toContain('● Running now (3)');
+    expect(board).toContain(
+      '<a href="/approvals">4 cards waiting</a> · <a href="/">2 urgent on the Inbox</a>',
+    );
+    expect(board).toContain('▸ Reading src/sync.ts');
+    expect(board).toContain('“Ads resumed on 3 of 5”');
+    expect(board).toContain('<span>14m 0s</span><span>3 steps</span>');
+    expect(board).toContain('No new step for 12m 0s');
+    expect(board).toContain('Card waiting: Publish the post?');
+    // Cards that need you come before the ones that are fine.
+    expect(board.indexOf('post it')).toBeLessThan(board.indexOf('Reading src/sync.ts'));
+    expect(board.indexOf('⏱ Audit')).toBeLessThan(board.indexOf('Reading src/sync.ts'));
+    expect(
+      sessionsPage(ctx, [], new Map(), {}, { now: NOW, live: { runs: [], needs: { cards: 0, urgent: 0 } } }),
+    ).toContain('○ Nothing running');
+  });
+
+  it('keeps a typed reply as a draft until it is sent', () => {
+    const page = sessionPage(ctx, undefined, 's', undefined, { running: true });
+    expect(page).toContain('const keepDraft = (box, key) =>');
+    expect(page).toContain("keepDraft(box2, 'session:' + id)");
+  });
+
+  it('takes the last line Claude wrote for a card', () => {
+    expect(lastLine('Checking.\n\nAll 5 listings are live.\n')).toBe('All 5 listings are live.');
+    expect(lastLine('')).toBeUndefined();
+    expect(lastLine('x'.repeat(300))?.length).toBe(200);
+  });
 });
 
 describe('page scripts', () => {
@@ -1557,6 +1804,25 @@ describe('page scripts', () => {
     expect(parses(jobsPage(ctx, [], NOW))).toBeGreaterThan(0);
     expect(parses(sessionsPage(ctx, [], new Map(), {}, { now: NOW }))).toBeGreaterThan(0);
     expect(parses(sessionPage(ctx, undefined, 's', undefined, { running: true }))).toBeGreaterThan(0);
+    // A session the owner can write in: each of their messages has Edit, and its script parses.
+    const editable = sessionPage(
+      ctx,
+      undefined,
+      's',
+      [{ kind: 'user', uuid: 'u1', text: '## Message\n\nhi <there>\n\n[Attached image: /x/a.png]' }],
+      { canSay: true },
+    );
+    expect(editable).toContain('data-uuid="u1" data-text="hi &lt;there&gt;"');
+    expect(editable).toContain('data-images="[Attached image: /x/a.png]"');
+    expect(editable).toContain('data-edit');
+    // Claude's replies have Copy, with the Markdown as written.
+    expect(sessionPage(ctx, undefined, 's', [{ kind: 'assistant', text: '**Done** <ok>' }])).toContain(
+      'data-copy="**Done** &lt;ok&gt;"',
+    );
+    expect(parses(editable)).toBeGreaterThan(0);
+    expect(
+      sessionPage(ctx, undefined, 's', [{ kind: 'user', uuid: 'u1', text: '## Message\n\nhi' }]),
+    ).not.toContain('data-edit');
     const status = homeParts(ctx, { jobs: [], uptimeSeconds: 0, now: NOW });
     expect(
       parses(

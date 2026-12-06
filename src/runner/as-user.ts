@@ -44,6 +44,23 @@ export function resolveRunAs(user: string): RunAs {
 }
 
 /**
+ * A project's own run user (host `claude.runAsFor`). Run files (system prompt, MCP config) are shared
+ * through one group, `claude.runAs`'s, so this user must be in it: tara-agent can only give files to a
+ * group it is in.
+ */
+export function resolveProjectRunAs(user: string, main: RunAs | undefined): RunAs {
+  const own = resolveRunAs(user);
+  if (!main) return own;
+  const groups = execFileSync('/usr/bin/id', ['-G', user], { encoding: 'utf8' })
+    .trim()
+    .split(/\s+/)
+    .map(Number);
+  if (!groups.includes(main.gid))
+    throw new Error(`"${user}" is not in ${main.user}'s group (${main.gid}), which shares the run files`);
+  return { ...own, gid: main.gid };
+}
+
+/**
  * The command that runs `bin args` as the other user with exactly `env` (sudo resets the
  * environment, so it is passed through `env -i`). The child stays in sudo's process group, so
  * stopping the group stops it. `keepFd3`: sudo closes every descriptor above stderr by default;

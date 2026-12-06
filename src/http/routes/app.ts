@@ -1,3 +1,4 @@
+import { IMAGES_BODY_BYTES } from '../../web/images.js';
 import { AUTO_PROJECT } from '../../web/picker.js';
 import type { ServerContext } from '../context.js';
 import { HttpError, readBytes, readJson, str } from '../io.js';
@@ -7,8 +8,9 @@ import { type Route, route } from '../router.js';
  * The installed app's API (the dashboard as a PWA, see http/pwa.ts). Each needs an unlocked browser
  * on another device, like decisions, except `GET /push/key`.
  *
- *   POST /chat               {project, text} starts a dashboard conversation → {url} of its page;
- *                            project `auto` lets the picker choose (with `autoPick`)
+ *   POST /chat               {project, text, images?} starts a dashboard conversation → {url} of its page;
+ *                            project `auto` lets the picker choose (with `autoPick`); `images`: data
+ *                            URLs of attached images (src/web/images.ts)
  *   POST /voice              a voice note (raw audio body, its type in content-type) → {text}
  *   GET  /push/key           {publicKey}: the server's VAPID key, for PushManager.subscribe
  *   POST /push/subscribe     {subscription} this browser's PushSubscription (toJSON)
@@ -47,13 +49,13 @@ export function appRoutes(c: ServerContext): Route<unknown>[] {
       ? [
           route('POST /chat', async ({ req }) => {
             c.human(req);
-            const body = await readJson(req, 40_000);
+            const body = await readJson(req, IMAGES_BODY_BYTES);
             const project = str(body.project);
-            const text = str(body.text)?.slice(0, 20_000);
+            const images = c.images(body.images);
+            const text = c.messageText(body.text, images.length);
             const auto = project === AUTO_PROJECT && options.autoPick;
             if (!project || !(auto || c.project(project))) throw new HttpError(400, 'Pick a project');
-            if (!text) throw new HttpError(400, '"text" is required');
-            const { channel, ts } = await startChat(project, text);
+            const { channel, ts } = await startChat(project, text, images);
             return { ok: true, url: `/t/${encodeURIComponent(channel)}/${encodeURIComponent(ts)}` };
           }),
         ]

@@ -29,7 +29,7 @@ tara-agent is one Node process per host. It never calls the Anthropic API: every
 | `src/sessions/threads.ts` | One run at a time per dashboard thread, shared by chat turns and jobs: replies wait for the run, "stop" ends it |
 | `src/scheduler/` | Job timing (croner), slot claims, catch-up, locks, job `steps` (`steps.ts`), `Run <name>` threads (`run-trigger.ts`) |
 | `src/bridge/bridge.ts` | Per-run MCP config and token, approval buttons, permission prompts, file uploads |
-| `src/mcp/server.ts` | The stdio MCP server Claude starts: `request_approval`, `request_privileged`, `run_with_secrets`, `send_file`, `permission`, items, jobs and reminders |
+| `src/mcp/server.ts` | The stdio MCP server Claude starts: `request_approval`, `ask_question` (answer buttons in the thread; a tap is the next message), `request_privileged`, `run_with_secrets`, `send_file`, `permission`, items, jobs and reminders |
 | `src/secrets/` | Commands with secrets (`run_with_secrets`): allowlist, values on a pipe, masked output, session grants |
 | `src/vault/` | The Vault: saved website logins runs sign in with without seeing them (`vault.ts`, `sign-in.ts`, `crypto.ts`), and remote MCP servers per project whose tokens it seals (`mcp-servers.ts`), merged into every run's MCP servers next to tara's |
 | `src/privileged/` | Root actions through the root-owned helper `deploy/tara-priv.mjs` (list, plan, run) |
@@ -69,19 +69,19 @@ On start, each enabled job runs its most recent missed slot once if it is younge
  runJob / SessionManager ──► WebChat        (web-<project>: SQLite, files on disk)
                                │  live replies ──► the session page
                                │  permission prompts, "Which job?" ──► buttons on the thread page (POST /buttons)
-                               │  approval cards ──► Approvals page (the thread links to it)
+                               │  approval cards ──► Approvals page and the thread (options to tap)
  urgent items (attention.ts) ──► Inbox + Web Push (src/web/push.ts), held in quiet hours
 ```
 
-1. A session's page shows Claude's transcript and what tara-agent itself posts in the thread (`src/http/thread.ts`): reminders, notes, a permission prompt's Allow / Deny, "Which job should I run?". A tap goes to `POST /buttons` and needs an unlocked browser, like any decision. An approval card shows with a "Decide on Approvals" link.
-2. A message typed on the session page (`POST /sessions/<id>/say`) is stored in the thread and continues its session. Scheduled tasks, reminders and card decisions that need a fresh session open their own `Run <name>` thread.
+1. A session's page shows Claude's transcript and what tara-agent itself posts in the thread (`src/http/thread.ts`): reminders, notes, a permission prompt's Allow / Deny, "Which job should I run?". A tap goes to `POST /buttons` and needs an unlocked browser, like any decision. A waiting approval card shows at the top with its options to tap (`Approvals.tap`, the same decision as on the Approvals page, its advised session or the "· new session" one); edits, a note and the full details stay on the Approvals page.
+2. A message typed on the session page (`POST /sessions/<id>/say`) is stored in the thread and continues its session. **Edit** on one of the owner's messages (`POST /sessions/<id>/edit`) sends new text in its place: the turn resumes after the reply before it (`--resume-session-at`), first putting back the files changed since when asked (`--rewind-files`); a transcript is a tree, and pages read its live branch. Scheduled tasks, reminders and card decisions that need a fresh session open their own `Run <name>` thread.
 3. `src/http/attention.ts` sorts what needs the owner into **urgent**, **waiting** and **later**. Urgent: a confirmed red Health check that isn't `quiet`, a permission prompt a run waits on, and a job's failure streak (`attention.urgent`). With host `push`, every minute each new urgent item is pushed once to every subscribed browser; during `http.quietHours` they are held and sent as one when the hours end. A reminder is pushed at its time, not held.
 4. A usage limit on a CLI holds scheduled runs on it until it resets (`LimitHolds`); the held slots then run once.
 
 ## An approval
 
 1. During a turn, Claude calls `request_approval` on tara's MCP server.
-2. The MCP server posts to `/internal/approval` with its run token. tara-agent stores the approval and posts its card in the run's thread, with a link to the Approvals page, where it is decided.
+2. The MCP server posts to `/internal/approval` with its run token. tara-agent stores the approval and posts its card in the run's thread, where its options can be tapped, with a link to the Approvals page (edits, notes, full details).
 3. The tool tells Claude to end its turn without acting.
 4. **Where it is acted on** is advised on the card (on the Approvals page, `src/approvals/session-choice.ts`) from the asking session's context size, turns and idle time, and can be overridden there: **continue** resumes that session (step 5), **new** (needs `handoff` notes) acts in a new thread: tara opens a `Run <Job>` thread and the job runs a fresh session there (`Scheduler.decided`, trigger `decision`) with the project memory (`src/memory/memory.ts`), the card, its notes and the decision (`buildDecisionPrompt`), keeping the earlier run's scratch folder; a chat's card becomes a chat in a `Run <Kind>` thread. Both threads link to each other. A plain no starts nothing. Without notes, step 5 always applies.
 5. A tap is recorded once (SQLite `UPDATE … WHERE status = 'pending'`), the card shows who chose what, and `USER DECISION on "<title>": <option>` is fed into the thread like a typed message, which resumes the session. If the job that asked was renamed or removed since (e.g. merged into another job), the decision goes to a chat in the card's thread instead of being dropped.

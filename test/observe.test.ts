@@ -249,10 +249,29 @@ describe('readLogFiles', () => {
       ['shop', 'error', '2026-01-01T11:00:00.000Z'],
       ['shop', 'warn', '2026-01-01T12:00:00.000Z'],
     ]);
-    expect(logs.error).toMatch(/No log file .* for board/);
+    expect(logs.unitErrors).toEqual({ board: expect.stringMatching(/^No log file in .*board\.log$/) });
     const all = await readLogFiles(['shop'], 0, dir);
     expect(all.lines[0]?.message).not.toContain('SECRETSECRET');
-    expect(all.error).toBeUndefined();
+    expect(all.unitErrors).toBeUndefined();
+  });
+
+  it('skips untimed lines before the first timed one, and says so when a file has no time at all', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tara-logs-'));
+    writeFileSync(
+      path.join(dir, 'shop.log'),
+      ['Error: from before the restart', '2026-01-01T11:00:00Z sync failed', ''].join('\n'),
+    );
+    writeFileSync(path.join(dir, 'board.log'), 'Error: no time here\n');
+    // Rotated before the service stamped its lines: older than the live file, so skipped.
+    writeFileSync(path.join(dir, 'shop.log.0'), 'Error: long ago\n');
+    const logs = await readLogFiles(['shop', 'board'], 0, dir);
+    expect(logs.lines.map((l) => [l.unit, l.message])).toEqual([
+      ['shop', '2026-01-01T11:00:00Z sync failed'],
+      ['board', 'Error: no time here'],
+    ]);
+    expect(logs.unitErrors).toEqual({
+      board: expect.stringMatching(/^Its lines have no time.*kit\/log-time/),
+    });
   });
 });
 
@@ -374,8 +393,12 @@ describe('Trends, Logs and /metrics in the dashboard', () => {
       expect(trends).toContain('Memory used');
       expect(trends).toContain('Where the cost goes');
       expect(trends).toMatch(
-        /Payments Sync<\/a><small>Shop<\/small><\/td><td>1<\/td><td>\$0\.40<\/td><td>\$0\.40<\/td><td>100%<\/td><td>new/,
+        /Payments Sync<\/a><small>Shop<\/small><\/td><td>1<\/td><td>\$0\.40<\/td><td>\$0\.40<\/td><td>100%<\/td><\/tr>/,
       );
+      // Nothing ran in the week before and no job has a recent trend, so neither column shows.
+      expect(trends).not.toContain('vs before');
+      expect(trends).not.toContain('Last 3 days');
+      expect(trends).not.toContain('days before');
       expect(trends).toMatch(/class="chip on" href="\/health\/trends\?days=7"/);
 
       const logs = await fetch(`${base}/health/logs`, { headers: { accept: 'text/html', ...auth } }).then(

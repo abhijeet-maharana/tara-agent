@@ -2,7 +2,12 @@ import { createHmac } from 'node:crypto';
 import { loadQueues } from '../config/load.js';
 import type { Project } from '../config/schema.js';
 import type { Privileged, PrivilegedResult } from '../privileged/privileged.js';
-import { buildDecisionPrompt, type DecidedCard } from '../scheduler/prompt.js';
+import {
+  buildDecisionPrompt,
+  type DecidedCard,
+  decidedCardPost,
+  decisionResultPost,
+} from '../scheduler/prompt.js';
 import { openRunThread } from '../scheduler/run-trigger.js';
 import {
   SECRET_ALLOW_OPTION,
@@ -111,6 +116,8 @@ export interface Decision {
    * and nothing else: never stored, logged or echoed.
    */
   secret?: string;
+  /** Where it was chosen, for the card and the agent (`in its thread`). Unset: on the Approvals page. */
+  where?: string;
 }
 
 export interface ApprovalsDeps {
@@ -132,6 +139,15 @@ export interface ApprovalsDeps {
   newId?: () => string;
   /** A thread's page on the dashboard. */
   threadUrl?: (channel: string, ts: string) => string | undefined;
+  /**
+   * Host `claude.continueIn`: a "run this yourself" card also offers `label`, which starts a chat in
+   * `project` to run the command and finish the task (web/continue-in.ts) instead of continuing its thread.
+   */
+  continueIn?: {
+    project: string;
+    label: string;
+    move: (item: Item, by: string, note?: string) => Promise<void>;
+  };
 }
 
 export class Approvals {
@@ -156,12 +172,27 @@ export class Approvals {
 
   constructor(private readonly deps: ApprovalsDeps) {
     this.now = deps.now ?? Date.now;
-    // A run or turn ended in a thread: its waiting cards' advice may have changed (bigger context, more turns).
+    // A run or turn ended in a thread: its waiting cards' advice may have changed (a bigger context).
     deps.store.onRun((key) => {
       void this.refreshAdvice(key).catch((err: Error) =>
         deps.log.warn(`${key}: card advice not refreshed: ${err.message}`),
       );
     });
+  }
+
+  /**
+   * The extra option of a "run this yourself" card raised in `project`: continuing in the
+   * `continueIn` project (none in that project itself).
+   */
+  continueOption(project: string): string | undefined {
+    const to = this.deps.continueIn;
+    return to && to.project !== project ? to.label : undefined;
+  }
+
+  /** The option of a "run this yourself" card that runs its command (host `privileged.commandUser`). */
+  commandOption(): string | undefined {
+    const user = this.deps.privileged?.commandUser;
+    return user ? `Run as ${user}`.slice(0, 75) : undefined;
   }
 
   /**
@@ -175,7 +206,6 @@ export class Approvals {
       item,
       key ? store.getSession(key) : undefined,
       key ? store.threadState(key) : undefined,
-      this.now(),
       { rootAction: item.kind === PRIVILEGED_KIND || item.kind === SECRET_RUN_KIND },
     );
   }
@@ -196,7 +226,7 @@ export class Approvals {
 
   /**
    * A waiting card's advice as it is now (the Approvals page shows this). When it differs from what the
-   * card's message says (the session went idle since, say), the message is edited too (`done`), so the
+   * card's message says (its session started since, say), the message is edited too (`done`), so the
    * page and the thread always offer the same default.
    */
   syncAdvice(item: Item): { choice: SessionChoice | undefined; done: Promise<void> } {
@@ -255,7 +285,7 @@ export class Approvals {
             type: 'mrkdwn',
             text: typed
               ? 'Type the value and run it on the Approvals page.'
-              : `${where}. Decide on the Approvals page, or reply in this thread.`,
+              : `${where}. Decide here or on the Approvals page, or reply in this thread.`,
           },
         ],
       },
@@ -456,7 +486,59 @@ export class Approvals {
       this.deps.log.info(`[${item.project}] ${item.kind} ${item.id} auto-approved: ${auto}`);
       this.notify(item, 'decided');
     }
+    await this.postDraft(item);
     return this.deps.store.getItem(item.id) as Item;
+  }
+
+  /**
+   * A draft proposed by a run or chat: the whole card goes in that thread, with its options as buttons
+   * (decided there like on the Approvals page; edits and Revise stay on the page). A re-proposal of the
+   * same key edits that message. Proposed outside any thread: the Approvals page only. A failed post
+   * never loses the card: it still waits on the Approvals page.
+   */
+  private async postDraft(item: Item): Promise<void> {
+    const { chat, store, log } = this.deps;
+    if (!item.channel || !item.threadTs) return;
+    const shown = (v: string | string[]) => (Array.isArray(v) ? v.join('\n') : v).trim();
+    const fields = item.fields
+      .filter((f) => shown(f.value))
+      .map(
+        (f) =>
+          `**${f.label}**\n${shown(f.value)
+            .slice(0, 1_200)
+            .split('\n')
+            .map((l) => `> ${l}`)
+            .join('\n')}`,
+      );
+    const checks = item.checks.map((c) => `${c.blocking ? '⛔' : '⚠️'} ${c.text}`);
+    const details = cardDetails([item.body ?? '', ...fields, ...checks].filter(Boolean).join('\n\n'));
+    const blocked = item.checks.some((c) => c.blocking);
+    const pending = item.status === 'pending';
+    const buttons = item.options
+      .map((option, i) => ({
+        type: 'button',
+        text: { type: 'plain_text', text: option },
+        action_id: `tara:approval:${i}`,
+        value: item.id,
+        ...(i === 0 ? { style: 'primary' } : NEGATIVE.test(option) ? { style: 'danger' } : {}),
+      }))
+      // Only the first option sends it; with a blocking check it waits for a fix first.
+      .filter((_, i) => !(blocked && i === 0));
+    const status = pending
+      ? `Goes out with the ${item.queue} queue once approved. Decide here or on the Approvals page.`
+      : `✅ ${item.reply ?? 'Auto-approved'}. Goes out with the ${item.queue} queue.`;
+    const blocks: Block[] = [
+      textBlock(`**📝 ${pending ? 'Draft' : 'Approved'}: ${item.title}**\n${details}`, SECTION_MAX + 200),
+      ...(pending && buttons.length ? [{ type: 'actions', elements: buttons }] : []),
+      { type: 'context', elements: [{ type: 'mrkdwn', text: status }] },
+    ];
+    const text = `${pending ? 'Approval needed' : 'Approved'}: ${item.title}`;
+    try {
+      if (item.messageTs) await chat.update(item.channel, item.messageTs, text, blocks);
+      else store.setItemMessage(item.id, await chat.postBlocks(item.channel, item.threadTs, text, blocks));
+    } catch (err) {
+      log.warn(`[${item.project}] could not post draft ${item.id} in its thread: ${(err as Error).message}`);
+    }
   }
 
   /**
@@ -610,6 +692,7 @@ export class Approvals {
     }
 
     const when = this.clock();
+    const where = d.where ?? 'on the Approvals page';
     if (revise && item.mode === 'queue') {
       store.noteRevision(id, (d.reply as string).trim());
       this.handOff(
@@ -627,6 +710,13 @@ export class Approvals {
       throw new ApprovalError(409, `Fix this first: ${blocking.map((c) => c.text).join('; ')}`);
     // An approved root action runs first (approved → running → done/failed), then its run continues.
     const action = runs && item.mode === 'resume' ? privilegedAction(item) : undefined;
+    // "Run as <user>" on a "run this yourself" card runs its command exactly as the card shows it.
+    const command =
+      runs && item.kind === PRIVILEGED_KIND && !action && d.option === this.commandOption()
+        ? cardCommand(item)
+        : undefined;
+    if (runs && item.kind === PRIVILEGED_KIND && d.option === this.commandOption() && !command)
+      throw new ApprovalError(400, 'This card has no command to run');
     // An approved secret-run card starts its command; a value to type must come with the decision.
     const secretRun = runs && item.mode === 'resume' ? secretAction(item) : undefined;
     const secret = secretRun?.input ? d.secret : undefined;
@@ -637,11 +727,16 @@ export class Approvals {
     const usable = (m?: SessionMode) =>
       m && (m === choice?.mode || m === choice?.alternative) ? m : undefined;
     const session = usable(d.session) ?? usable(item.session) ?? choice?.mode;
+    // "Continue in <project>" on a "run this yourself" card: the work continues there instead.
+    const moveTo =
+      item.kind === PRIVILEGED_KIND && !action && d.option === this.deps.continueIn?.label
+        ? this.deps.continueIn
+        : undefined;
     // A paused run's card is finished once decided (the run gets the answer); a draft waits in its queue.
     const decided = store.decideItem(id, {
       status: negative
         ? 'rejected'
-        : action || secretRun
+        : action || command || secretRun
           ? 'approved'
           : item.mode === 'resume' || !runs
             ? 'done'
@@ -667,8 +762,8 @@ export class Approvals {
             elements: [
               {
                 type: 'mrkdwn',
-                text: `${negative ? '❌' : '✅'} *${d.option}*, chosen on the Approvals page at ${when}${
-                  session && (!negative || d.reply?.trim())
+                text: `${negative ? '❌' : '✅'} *${d.option}*, chosen ${where} at ${when}${
+                  !moveTo && session && (!negative || d.reply?.trim())
                     ? session === 'new'
                       ? ' · acted on in a new session'
                       : ' · continues in the same session'
@@ -680,7 +775,11 @@ export class Approvals {
         ])
         .catch((err: Error) => this.deps.log.warn(`could not update approval message: ${err.message}`));
     }
-    const ran = action ? `\n${privilegedNote(await this.runPrivileged(decided.id, action))}` : '';
+    const ran = action
+      ? `\n${privilegedNote(await this.runPrivileged(decided.id, action))}`
+      : command
+        ? `\n${privilegedNote(await this.runCommand(decided.id, command), this.deps.privileged?.commandUser)}`
+        : '';
     if (secretRun && d.option === SECRET_ALLOW_OPTION && decided.channel && decided.threadTs)
       this.deps.secretRuns?.allow(
         threadKey(decided.channel, decided.threadTs),
@@ -690,11 +789,12 @@ export class Approvals {
       );
     // A notice's first option ("Seen") just closes it; any other option goes to the agent as usual.
     const acknowledged = decided.kind === NOTICE_KIND && d.option === decided.options[0];
-    if (decided.mode === 'resume' && !acknowledged) {
+    if (moveTo) this.handOff(decided, moveTo.move(decided, d.by, d.reply?.trim() || undefined));
+    else if (decided.mode === 'resume' && !acknowledged) {
       const edits =
         d.fields && Object.keys(d.fields).length ? `\nEdited values: ${JSON.stringify(d.fields)}` : '';
       const note = d.reply?.trim() ? `\nNote: ${d.reply.trim()}` : '';
-      const text = `USER DECISION on "${decided.title}": ${d.option}${note}${edits} (chosen on the Approvals page at ${when})${ran}`;
+      const text = `USER DECISION on "${decided.title}": ${d.option}${note}${edits} (chosen ${where} at ${when})${ran}`;
       const card = {
         title: decided.title,
         body: decided.body ?? '',
@@ -702,6 +802,8 @@ export class Approvals {
         handoff: decided.handoff,
         itemId: decided.id,
         kind: decided.kind,
+        option: d.option,
+        note: d.reply?.trim() || undefined,
       };
       // A new session acts on it in a new thread (from the handoff notes). A plain "no" needs no run: the
       // card shows it, and later runs see it in the project memory's recent decisions.
@@ -718,9 +820,25 @@ export class Approvals {
           this.handOff(decided, this.actInNewThread(project, decided, d.by, text, card));
       } else this.handOff(decided, this.continueConversation(project, decided, d.by, text, { card }));
     }
-    const final = action || secretRun ? (store.getItem(id) as Item) : decided;
+    const final = action || command || secretRun ? (store.getItem(id) as Item) : decided;
     this.notify(final, 'decided');
     return final;
+  }
+
+  /**
+   * A tap on a card's button in its dashboard thread (`tara:approval:<option>[:<session>]`, the item id
+   * as its value): the same decision as on the Approvals page, without edits or a note.
+   */
+  async tap(actionId: string, id: string, by: string): Promise<Item> {
+    const m = /^tara:approval:(\d+)(?::(new|continue))?$/.exec(actionId);
+    const option = m ? this.deps.store.getItem(id)?.options[Number(m[1])] : undefined;
+    if (!option) throw new ApprovalError(400, 'Unknown button');
+    return this.decide(id, {
+      option,
+      by,
+      session: m?.[2] as SessionMode | undefined,
+      where: 'in its thread',
+    });
   }
 
   /**
@@ -753,23 +871,52 @@ export class Approvals {
   }
 
   /** Runs an approved privileged card's action and records how it went on the card. */
-  private async runPrivileged(id: string, action: { id: string; args: Record<string, string> }) {
-    const { store, privileged } = this.deps;
+  private runPrivileged(id: string, action: { id: string; args: Record<string, string> }) {
+    const { privileged } = this.deps;
+    return this.recordRun(id, action.id, () =>
+      privileged
+        ? privileged.run(action.id, action.args)
+        : Promise.resolve({
+            ok: false,
+            exitCode: -1,
+            command: action.id,
+            output: 'Privileged actions are off on this host',
+          }),
+    );
+  }
+
+  /** Runs an approved "run this yourself" card's command as `privileged.commandUser`. */
+  private runCommand(id: string, command: string) {
+    const { privileged } = this.deps;
+    return this.recordRun(id, command, () =>
+      privileged
+        ? privileged.runCommand(command)
+        : Promise.resolve({
+            ok: false,
+            exitCode: -1,
+            command,
+            output: 'Running commands is off on this host',
+          }),
+    );
+  }
+
+  /** A card's run: running, then done or failed with its exit code and output on the card. */
+  private async recordRun(
+    id: string,
+    label: string,
+    run: () => Promise<PrivilegedResult>,
+  ): Promise<PrivilegedResult> {
+    const { store } = this.deps;
     store.startItems([id]);
-    const result: PrivilegedResult = privileged
-      ? await privileged.run(action.id, action.args).catch((err: Error) => ({
-          ok: false,
-          exitCode: -1,
-          command: action.id,
-          output: err.message,
-        }))
-      : { ok: false, exitCode: -1, command: action.id, output: 'Privileged actions are off on this host' };
+    const result = await run().catch(
+      (err: Error): PrivilegedResult => ({ ok: false, exitCode: -1, command: label, output: err.message }),
+    );
     store.finishItem(
       id,
       result.ok ? 'done' : 'failed',
       `${result.command}: exit ${result.exitCode}${result.output ? `\n${result.output}` : ''}`,
     );
-    this.deps.log.info(`privileged ${action.id} (${id}) exited ${result.exitCode}`);
+    this.deps.log.info(`privileged ${label.split('\n')[0]?.slice(0, 80)} (${id}) exited ${result.exitCode}`);
     return result;
   }
 
@@ -1040,7 +1187,7 @@ export class Approvals {
   /**
    * The thread the agent acts in on a card no run or chat raised, once a person decides it, asks for a
    * revise or sends a note: a `Run <Kind>` message (the only kind tara starts in a channel) with the
-   * card's title as its first reply. Kept on the card, so its outcome and later notes go there too.
+   * card's title and details as its first reply. Kept on the card, so its outcome and later notes go there too.
    */
   private async openCardThread(
     project: Project,
@@ -1053,7 +1200,11 @@ export class Approvals {
       item.queue ?? item.kind,
       project.config.words,
     );
-    const ts = await this.deps.chat.post(channel, threadTs, `📝 *${item.title}*`);
+    const ts = await this.deps.chat.post(
+      channel,
+      threadTs,
+      decidedCardPost({ title: item.title, body: item.body ?? '', declined: false }),
+    );
     this.deps.store.setItemThread(item.id, channel, threadTs, ts);
     return { channel, threadTs, ts };
   }
@@ -1127,7 +1278,7 @@ export class Approvals {
     const threadTs = await openRunThread(chat, channel, item.kind, project.config.words);
     const here = threadUrl?.(channel, threadTs);
     const there = from && threadUrl?.(from.channel, from.threadTs);
-    await chat.post(channel, threadTs, `📝 *${item.title}*${there ? ` · <${there}|earlier session>` : ''}`);
+    await chat.post(channel, threadTs, decidedCardPost(card, there));
     if (from)
       await chat
         .post(
@@ -1141,6 +1292,15 @@ export class Approvals {
       earlier: from && { url: there, sessionId: earlier?.sessionId, harness: earlier?.harness },
     });
     await this.toThread({ channel, threadTs, ts: threadTs, user }, prompt, {});
+    // The earlier thread ends with what happened here, so it reads as finished without opening this one.
+    const done = store.getSession(threadKey(channel, threadTs));
+    const run = done && store.latestSessionRun(done.sessionId);
+    if (from && run)
+      await chat
+        .post(from.channel, from.threadTs, decisionResultPost(item.title, run, here))
+        .catch((err: Error) =>
+          this.deps.log.warn(`could not post the result in the earlier thread: ${err.message}`),
+        );
   }
 
   /**
@@ -1200,6 +1360,12 @@ function privilegedAction(item: Item): { id: string; args: Record<string, string
   return item.kind === PRIVILEGED_KIND ? cardAction(item, 'action') : undefined;
 }
 
+/** A "run this yourself" card's command (its read-only `command` field), exactly as the card shows it. */
+function cardCommand(item: Item): string | undefined {
+  const v = item.fields.find((f) => f.key === 'command' && f.readOnly)?.value;
+  return typeof v === 'string' && v.trim() ? v : undefined;
+}
+
 /** The id (field `idKey`) and JSON arguments (field `args`) of a card that runs something. */
 function cardAction(item: Item, idKey: string): { id: string; args: Record<string, string> } | undefined {
   const value = (key: string) => {
@@ -1232,10 +1398,10 @@ function secretAction(
 }
 
 /** How a root action went, for the run that asked for it. */
-export function privilegedNote(r: PrivilegedResult): string {
+export function privilegedNote(r: PrivilegedResult, user = 'root'): string {
   const head = r.ok
-    ? `Ran \`${r.command}\` as root: exit 0.`
-    : `\`${r.command}\` FAILED as root (exit ${r.exitCode}).`;
+    ? `Ran \`${r.command}\` as ${user}: exit 0.`
+    : `\`${r.command}\` FAILED as ${user} (exit ${r.exitCode}).`;
   return r.output ? `${head}\nOutput:\n\`\`\`\n${r.output}\n\`\`\`` : head;
 }
 

@@ -11,12 +11,14 @@ import type { HealthMonitor } from '../health/monitor.js';
 import type { Observability } from '../health/observability.js';
 import { ReminderError, type Reminders } from '../reminders/reminders.js';
 import type { Activity } from '../runner/activity.js';
+import type { BackgroundTask } from '../runner/background.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
 import type { IncomingMessage as ChatMessage, Logger } from '../sessions/manager.js';
 import type { Store } from '../store/store.js';
 import type { McpServers } from '../vault/mcp-servers.js';
 import { type Vault, VaultError } from '../vault/vault.js';
 import type { WebChat } from '../web/chat.js';
+import type { ImageStore, ImageUpload } from '../web/images.js';
 import type { Push } from '../web/push.js';
 import { allowList } from './access.js';
 import { unlockPage } from './approvals.js';
@@ -89,7 +91,10 @@ export interface HttpOptions {
    * Unset = dashboard decisions are off.
    */
   adminToken?: string;
-  /** Tests only: accept decisions from this machine too (normally refused, since the agent runs here). */
+  /**
+   * Accept chat and decisions from this machine too (host `http.decisionsFromLocal`, for a one-computer
+   * trial). Normally refused, since the agent runs here.
+   */
   decisionsFromLocal?: boolean;
   /** Queue config per project (defaults to reading `.tara/queues.json`). */
   queueConfig?: (project: Project) => Record<string, QueueConfig>;
@@ -98,12 +103,19 @@ export interface HttpOptions {
    * are read as that user through sudo when tara-agent can't open them itself.
    */
   readAs?: string;
+  /** A project folder whose runs go as their own user (`claude.runAsFor`): who reads its transcripts, and where. */
+  runUserFor?: (dir: string) => { readAs: string; configDir: string } | undefined;
   /** Puts a message into a session's thread as if its owner had typed it (SessionManager.handle). */
   continueThread?: (msg: ChatMessage) => Promise<void>;
   /** A tap on a `tara:` button in a dashboard thread (`POST /buttons`). */
   button?: (tap: ButtonTap) => Promise<{ url?: string } | undefined>;
   /** Dashboard threads (src/web/): what a session page shows of one, and where a reply typed there goes. */
   web?: WebChat;
+  /**
+   * What a session left running in the background (src/runner/background.ts), from its scratch folder:
+   * `label` is `chat` or the job's id, `scratchId` the id its folder is named by.
+   */
+  background?: (project: string, label: string, scratchId: string) => BackgroundTask[];
   /** The Code page: repos' uncommitted changes and files, read-only. */
   code?: {
     readers: RepoReader[];
@@ -134,7 +146,13 @@ export interface HttpOptions {
   /** Speech-to-text for the chat boxes' mic (`POST /voice`); `format` is a file extension such as m4a. */
   transcribe?: (audio: Buffer, format: string) => Promise<string | undefined>;
   /** Starts a dashboard conversation in a project as its owner (`POST /chat`, the Inbox's chat box). */
-  startChat?: (project: string, text: string) => Promise<{ channel: string; ts: string }>;
+  startChat?: (
+    project: string,
+    text: string,
+    images?: ImageUpload[],
+  ) => Promise<{ channel: string; ts: string }>;
+  /** Images attached in the chat boxes (src/web/images.ts): saved for runs, shown by `GET /uploads`. */
+  images?: ImageStore;
   /** Names a dashboard chat that has none yet, in the background (src/web/namer.ts). */
   nameChat?: (threadKey: string, from?: () => { message?: string; reply?: string }) => Promise<void>;
   /** `startChat` takes `auto` and picks the project itself (the host config's `picker`). */
@@ -160,7 +178,7 @@ export interface HttpOptions {
  */
 /** Paths tara-agent serves itself; with a fallback, everything else is passed through. */
 const OWN_PATH =
-  /^\/(?:$|(?:health|metrics|reload|drain|attention|jobs|runs|sessions|schedule|approvals|queue|items|reminders|vault|unlock|code|internal|p|app|glance|inbox|chat|voice|push|icons|sw\.js|manifest\.webmanifest)(?:\/|$))/;
+  /^\/(?:$|(?:health|metrics|reload|drain|attention|jobs|runs|sessions|threads|schedule|approvals|queue|items|reminders|vault|unlock|code|internal|p|app|glance|inbox|chat|voice|push|icons|sw\.js|manifest\.webmanifest)(?:\/|$))/;
 
 // Kept importable from here (tests and older callers).
 export { adminCookieValue, crossSite, trustedHost } from './guards.js';
@@ -420,6 +438,55 @@ export async function startHttpServer(options: HttpOptions): Promise<Server> {
     }
   };
 
+  /**
+   * A session page's live view as Server-Sent Events (`GET /sessions/<id>/events`): the run working in
+   * its thread now, then every change as Claude writes and works (Activity flushes them every 150 ms).
+   * Each event is `{running, task}`, as `GET /sessions/<id>/live` answers; a comment every 25 s keeps
+   * proxies and phones from closing an idle connection.
+   */
+  const sessionEvents = (req: IncomingMessage, res: ServerResponse, id: string) => {
+    if (!tokenHolder(req)) return sendText(res, 401, 'Missing or wrong bearer token');
+    const key = options.store.sessionsOverview({ sessionId: id, limit: 1 })[0]?.threadKey;
+    const subscribe = options.activity?.subscribe?.bind(options.activity);
+    if (!key || !subscribe) return sendText(res, 404, 'No live view for this session');
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    const send = (task: ReturnType<typeof c.liveTask>) =>
+      res.write(`data: ${JSON.stringify({ running: task?.status === 'running', task: task ?? null })}\n\n`);
+    send(c.liveTask(id));
+    const off = subscribe((e) => {
+      if (e.type === 'task' && e.task.thread && `${e.task.thread.channel}:${e.task.thread.ts}` === key)
+        send(e.task);
+    });
+    const ping = setInterval(() => res.write(': ping\n\n'), 25_000);
+    req.on('close', () => {
+      off();
+      clearInterval(ping);
+    });
+  };
+
+  /** An image attached in a chat box (src/web/images.ts), for its thumbnail on the pages. */
+  const uploadedImage = async (req: IncomingMessage, res: ServerResponse, p: string) => {
+    if (!tokenHolder(req)) return sendText(res, 401, 'Missing or wrong bearer token');
+    const file = options.images?.file(p);
+    if (!file) return sendText(res, 404, 'No such image');
+    try {
+      const data = await readFile(file.path);
+      res.writeHead(200, {
+        'content-type': file.type,
+        'cache-control': 'private, max-age=86400',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(data);
+    } catch {
+      sendText(res, 410, 'The image is gone (deleted with its scratch folder)');
+    }
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     if (!admitted(req, res, true)) return;
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -493,8 +560,12 @@ export async function startHttpServer(options: HttpOptions): Promise<Server> {
         return sendHtml(res, 500, errorPage(ctx, 500));
       }
     }
+    const events = /^\/sessions\/([^/]+)\/events$/.exec(url.pathname)?.[1];
+    if (req.method === 'GET' && events) return sessionEvents(req, res, decodeURIComponent(events));
     const fileId = /^\/web-files\/(\d+)$/.exec(url.pathname)?.[1];
     if (req.method === 'GET' && fileId && options.web) return webFile(req, res, Number(fileId));
+    if (req.method === 'GET' && url.pathname === '/uploads')
+      return uploadedImage(req, res, url.searchParams.get('p') ?? '');
     if (req.method === 'GET' && url.pathname === '/metrics' && options.observe) {
       if (!tokenHolder(req)) return sendText(res, 401, 'Missing or wrong bearer token');
       res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });

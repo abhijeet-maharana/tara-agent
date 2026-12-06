@@ -47,7 +47,7 @@ With approval cards (the Approvals page), a run must never be able to approve it
 - **tara-agent runs as its own user** (`tara-agent`). Its database lives in `/var/lib/tara-agent` (mode 700), its config in `/etc/tara-agent/` (root:tara-agent 640), and `TARA_ADMIN_TOKEN` and `APPROVAL_SEAL_KEY` in the root-only env file.
 - **Claude and pre-run scripts run as the run user** (`tara`), started through sudo (host `claude.runAs`). The sudoers rule allows tara-agent to become that user only, with `!use_pty` so stopping a run's process group stops Claude too, and `closefrom_override` so a Claude token file (`TARA_CLAUDE_OAUTH_TOKEN_FILE`) is read by tara-agent and written to the CLI's fd 3 through a pipe (`sudo -C 4`), never into the environment or command line. Child environments never carry the two keys or the token.
 - **No prompts on command lines.** The system prompt goes to Claude in a file (`--append-system-prompt-file`, in a temp dir only tara-agent and the run user's group can read, removed after the run), so it never fills sudo's log (sudo-rs has no setting to quiet it) or shows in `ps`.
-- **Decisions need a person.** Dashboard decisions need the `tara_admin` cookie, set once per browser on `/unlock` with `TARA_ADMIN_TOKEN`, and are refused from any address of the machine itself (where the agent runs).
+- **Decisions need a person.** Dashboard decisions need the `tara_admin` cookie, set once per browser on `/unlock` with `TARA_ADMIN_TOKEN`, and are refused from any address of the machine itself (where the agent runs). The host setting `http.decisionsFromLocal: true` lifts that refusal so tara-agent can be tried on one computer; it then logs a warning at start. With it on, a Claude run as the same user can call the dashboard from the machine and approve its own drafts, so turn it off before any queue sends real messages, and never use it with split users.
 - **Approved items are sealed** (HMAC of kind, id, title and the approved field values with `APPROVAL_SEAL_KEY`). A job executor only ever gets items from tara-agent itself; a URL executor in another process (say a project server sending email) verifies the seal with the same key from its own root-only env file before it acts. (Or, simpler, it reads the item back with `GET /items/<id>` and acts only on what tara-agent holds.)
 - **What a run can still do** through the local API: propose drafts (`POST /items`) and ask a question (`POST /items/ask`), both harmless: a person still decides and report items of an `external` queue (`POST /items/<id>/report`). A false report only changes what the page shows; the project acts on its own sealed records, so nothing goes out that a person did not approve.
 - tara-agent joins the run user's group, so it still reads transcripts, edits `.tara/jobs.json` (pause, resume, durations) and removes old scratch folders.
@@ -87,6 +87,25 @@ The same host `github` projects get `read_ci_job`, so a run can see why a GitHub
 - **The token goes only to `api.github.com`.** The log endpoint redirects to a short-lived signed download URL; tara-agent follows it by hand without the `Authorization` header. The token is removed from errors and from the returned log lines.
 - **What the run gets**: job name, workflow, branch, commit, status and conclusion, the failed steps, the lines around the first `##[error]` and the last 300 log lines, with timestamps and ANSI codes removed (lines cut at 1000 characters). GitHub masks the repo's secrets in logs, but anything a workflow prints unmasked reaches the run, so don't echo secrets in CI.
 
+## Projects that run as another user
+
+Sometimes the owner wants one chat with full access to the machine from the dashboard, as their own account, when no terminal is at hand. Host `claude.runAsFor` maps a project folder to the OS user its runs go as instead of `claude.runAs`:
+
+```yaml
+claude:
+  runAs: tara
+  runAsFor:
+    /home/owner/admin: owner   # this project's chats run as `owner`, with owner's rights
+```
+
+- **Only the host config sets it.** A repo's `.tara/config.json` can't, so a run can't move its project to another user.
+- **Keep the folder closed to the run user.** The project's `CLAUDE.md`, skills and `.tara/` steer a run with full rights; if `tara` can write them, any job can. Make the folder owned by that user with no write access for `tara`. With `scratchDir`, give tara-agent's own user (not the run user) write access to that folder only.
+- **Auto never picks it.** On the Inbox it runs only when chosen by name, so a message is never sent there by mistake.
+- **Continue in it, never resume into it.** A session page in another project has **↗ Continue in <project>** (unlocked browser): it opens the Inbox with that project chosen and a first line naming the session and its transcript URL, to be read as data. With host `claude.continueIn: <project>`, a "run this yourself" card (`request_privileged` with a `command`) also offers **Continue in <project>**: one tap starts a chat there with the card's reason and command and the session named the same way, then links it from the old thread and marks that thread done. That chat checks the command before it runs it: the run that wrote it may have read hostile text. The session itself never runs as that user: its transcript holds what its run read (web pages, messages), and its project folder (`CLAUDE.md`, `.claude/settings.json` hooks) is writable by the run user, so either could steer a run with more rights.
+- **Runs use that user's own `~/.claude`** (its `CLAUDE.md`, settings and skills) with the same Claude login token. The dashboard reads those transcripts as that user.
+- **sudo rule:** tara-agent needs `<tara-agent user> ALL=(owner) NOPASSWD: ALL`. The user must be in `runAs`'s primary group, which shares the run files (system prompt, MCP config). If either is missing the project runs as `runAs`, and the log says why.
+- ⚠️ **What it costs.** If `owner` can sudo, so can these runs, and so can anyone who unlocks the dashboard, plus any hostile text such a run reads (web pages, email). tara-agent itself can then become `owner` too. Use `permissionMode: default` if you want to approve each tool, give it no jobs, and keep the dashboard on a private network.
+
 ## Privileged actions
 
 Runs have no sudo, yet some failures need root: a file a sync wrote with a tight mode, a project server that needs a restart after a code change. `request_privileged` covers them without giving Claude root:
@@ -102,7 +121,8 @@ Runs have no sudo, yet some failures need root: a file a sync wrote with a tight
 - **Approval by default.** An action runs only after a person approves its card (on the dashboard, with the unlock cookie from another device), the same rules as any decision. The card shows the exact command; its action and arguments are read-only, and the helper checks them again when it runs. Mark an action `auto` only when it is harmless whatever the arguments (re-applying a permission policy, reading a status).
 - **Never put in the allowlist** a command that runs code the run user can change as root: a script in a repo it can write, a shell, an editor, a package manager. Restarting a service whose code the run user can edit runs its edits as that service's user, so keep such restarts behind approval (never `auto`) and read what the run changed before you approve.
 - **Everything is recorded**: each root action is a card that ends done or failed with its exit code and output, and sudo logs every call.
-- Without `privileged`, `request_privileged` still works with a `command`: a card asks a person to run it, and **I ran it, continue** resumes the run.
+- **Free-form commands as one user (`privileged.commandUser`).** With host `privileged.commandUser: <user>` (and `commandShell`, default `["/bin/sh", "-lc"]`), a `command` card also offers **Run as <user>**: approving it runs exactly the command the card shows, as that user (`sudo -n -H -u <user> -- <shell> <command>`, from `/`, 15 minutes at most), and the run continues with the exit code and output. The command is a read-only field, so an edit on the Approvals page can't change what runs. Nothing checks the command except you: the run that wrote it may have read hostile text (a web page, an email), so read the whole command before you tap, and pick a user with only the rights you mean to give. tara-agent needs a sudoers rule for that user (`<tara-agent user> ALL=(<user>) NOPASSWD: ALL`).
+- Without `privileged`, `request_privileged` still works with a `command`: a card asks a person to run it, and **I ran it, continue** resumes the run. Approving it runs nothing; with `claude.continueIn` the card can hand the work to that project instead (see "Projects that run as another user").
 
 ## Secret runs
 

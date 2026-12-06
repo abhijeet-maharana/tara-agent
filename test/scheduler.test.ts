@@ -1192,6 +1192,34 @@ describe('HTTP API', () => {
     await close();
   });
 
+  it('reads what needs you again after Run now, Pause and Resume, so Approvals shows the change at once', async () => {
+    const ctx = setup({ jobs: [{ ...baseJob, skills: ['sla-report'] }], replies: ['Done'] });
+    ctx.scheduler.start();
+    let reads = 0;
+    const server = await startHttpServer({
+      bind: '127.0.0.1',
+      port: 0,
+      scheduler: ctx.scheduler,
+      store: ctx.store,
+      projects: ['shop'],
+      log: { info() {}, warn() {}, error() {} },
+      attention: async () => {
+        reads++;
+        return { items: [], notes: [] };
+      },
+    });
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const post = (path: string) => fetch(base + path, { method: 'POST', body: '{"by":"dashboard"}' });
+    await post('/jobs/shop/sla/run');
+    expect(reads).toBe(1);
+    await ctx.scheduler.idle();
+    await post('/jobs/shop/sla/pause');
+    await post('/jobs/shop/sla/resume');
+    expect(reads).toBe(3);
+    server.close();
+    await ctx.scheduler.stop();
+  });
+
   it("gives an API run's note to the run", async () => {
     const { call, close, scheduler, calls } = await api();
     await call('/jobs/shop/sla/run', {

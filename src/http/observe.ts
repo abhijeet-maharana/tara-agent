@@ -66,7 +66,7 @@ export const VIZ_STYLE = `<style>
 .reflabel{position:absolute;right:0;font-size:11px;color:var(--text-dim);transform:translateY(-110%)}
 .viz details{margin-top:6px;font-size:12.5px;color:var(--text-dim)}
 .viz summary{cursor:pointer;width:max-content}
-.viz table,.tbl{width:100%;border-collapse:collapse;font-size:13px;margin-top:6px}
+.viz details{overflow-x:auto}.viz table,.tbl{width:100%;border-collapse:collapse;font-size:13px;margin-top:6px}
 .viz th,.viz td,.tbl th,.tbl td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums;white-space:nowrap}
 .viz th:first-child,.viz td:first-child,.tbl th:first-child,.tbl td:first-child{text-align:left}
 .tbl th{color:var(--text-dim);font-weight:500;font-size:12px}
@@ -420,6 +420,8 @@ export function trendsPage(ctx: DashboardContext, d: TrendsData): string {
 
   // Where the cost goes: the priciest rows up front, the long tail folded away.
   const costTotal = d.costRows.reduce((t, r) => t + r.cost, 0);
+  // With no cost in the period before, every row would just say "new".
+  const costCompare = d.costRows.some((r) => r.previousCost > 0);
   const costChange = (r: CostRow) => {
     if (r.cost === 0) return '<span class="dim">didn\'t run</span>';
     if (r.previousCost === 0) return 'new';
@@ -438,10 +440,11 @@ export function trendsPage(ctx: DashboardContext, d: TrendsData): string {
         : `<b>${esc(r.name)}</b>`;
     return `<tr><td class="name">${name}<small>${esc(proj)}</small></td><td>${r.runs}</td><td>${money(r.cost)}</td><td>${
       r.runs ? money(r.cost / r.runs) : '–'
-    }</td><td>${costTotal ? pct(r.cost / costTotal) : '–'}</td><td>${costChange(r)}</td></tr>`;
+    }</td><td>${costTotal ? pct(r.cost / costTotal) : '–'}</td>${costCompare ? `<td>${costChange(r)}</td>` : ''}</tr>`;
   };
-  const costHead =
-    '<thead><tr><th>What</th><th>Runs</th><th>Cost</th><th>Per run</th><th>Share</th><th>vs before</th></tr></thead>';
+  const costHead = `<thead><tr><th>What</th><th>Runs</th><th>Cost</th><th>Per run</th><th>Share</th>${
+    costCompare ? '<th>vs before</th>' : ''
+  }</tr></thead>`;
   const TOP = 8;
   const costTop = d.costRows.slice(0, TOP);
   const costRest = d.costRows.slice(TOP);
@@ -500,6 +503,8 @@ export function trendsPage(ctx: DashboardContext, d: TrendsData): string {
     (a, b) => b.failRate - a.failRate || (b.slower ?? 0) - (a.slower ?? 0) || b.runs - a.runs,
   );
   const flagged = ranked.filter((j) => j.failed || slowing(j));
+  // Jobs that run rarely have no "last 3 days" to compare; drop the column when none has one.
+  const showTrend = d.jobs.some((j) => j.slower !== undefined);
   const jobRow = (j: JobTrend & { name: string }) => {
     const proj = d.projects.find((x) => x.name === j.project)?.title ?? j.project;
     const trend =
@@ -514,10 +519,11 @@ export function trendsPage(ctx: DashboardContext, d: TrendsData): string {
       j.lastError ? ` · last failure: ${esc(j.lastError.slice(0, 140))}` : ''
     }</small></td><td>${j.runs}</td><td>${j.failed ? `<span style="color:var(--red)">${j.failed} (${pct(j.failRate)})</span>` : '0'}</td><td>${
       j.quiet
-    }</td><td>${minutes(j.p50)}</td><td>${minutes(j.p95)}</td><td>${trend}</td><td>${money(j.cost)}</td></tr>`;
+    }</td><td>${minutes(j.p50)}</td><td>${minutes(j.p95)}</td>${showTrend ? `<td>${trend}</td>` : ''}<td>${money(j.cost)}</td></tr>`;
   };
-  const head =
-    '<thead><tr><th>Job</th><th>Runs</th><th>Failed</th><th>Nothing to do</th><th>Typical</th><th>Slowest 5%</th><th>Last 3 days</th><th>Cost</th></tr></thead>';
+  const head = `<thead><tr><th>Job</th><th>Runs</th><th>Failed</th><th>Nothing to do</th><th>Typical</th><th>Slowest 5%</th>${
+    showTrend ? '<th>Last 3 days</th>' : ''
+  }<th>Cost</th></tr></thead>`;
   const others = ranked.filter((j) => !flagged.includes(j));
   const jobsPart = d.jobs.length
     ? `${
@@ -659,7 +665,7 @@ export function trendsPage(ctx: DashboardContext, d: TrendsData): string {
       )
     : '';
 
-  const body = `${VIZ_STYLE}${pageHead('Health', `How things went over the last ${d.days} days, against the ${d.days} days before.`)}${healthTabs(
+  const body = `${VIZ_STYLE}${pageHead('Health', `How things went over the last ${d.days} days${d.previous.runs ? `, against the ${d.days} days before` : ''}.`)}${healthTabs(
     'trends',
   )}<div class="toolbar" style="margin-top:-6px">${rangeChips}</div>${kpis}${section(
     'Runs and cost',

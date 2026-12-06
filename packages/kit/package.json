@@ -19,6 +19,10 @@
     "./tara": {
       "types": "./src/tara.ts",
       "default": "./src/tara.ts"
+    },
+    "./log-time": {
+      "types": "./src/log-time.ts",
+      "default": "./src/log-time.ts"
     }
   },
   "engines": {

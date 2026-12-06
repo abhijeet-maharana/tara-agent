@@ -10,6 +10,7 @@ import { runLabel } from '../src/http/inbox.js';
 import { iconPng, manifest } from '../src/http/pwa.js';
 import { audioFormat } from '../src/http/routes/app.js';
 import { type HttpOptions, startHttpServer } from '../src/http/server.js';
+import { Activity } from '../src/runner/activity.js';
 import type { Scheduler } from '../src/scheduler/scheduler.js';
 import { Store, type StoredRun } from '../src/store/store.js';
 import { Push, type PushSend, parseSubscription, payloadFor, vapidKeys } from '../src/web/push.js';
@@ -374,6 +375,80 @@ describe('app routes', () => {
     });
     expect(await tap.json()).toEqual({ ok: true, url: '/t/web-home/3.000001' });
     expect(taps).toEqual(['tara:move:home home']);
+  });
+
+  it('takes a typed answer on a question, and on nothing else', async () => {
+    const taps: string[] = [];
+    const { base, store } = await start({
+      button: async (tap) => void taps.push(`${tap.actionId} ${tap.value}`),
+    });
+    const question = (ts: string, actionId: string) =>
+      store.addWebMessage({
+        channel: 'web-shop',
+        threadTs: '5.000001',
+        ts,
+        kind: 'blocks',
+        text: '❓ Which plan?',
+        data: [{ type: 'actions', elements: [{ type: 'button', action_id: actionId, value: 'Small' }] }],
+      });
+    question('5.000002', 'tara:answer:0');
+    question('5.000003', 'tara:perm:allow');
+    const typed = (ts: string, value: string) =>
+      fetch(`${base}/buttons`, {
+        method: 'POST',
+        headers: unlocked,
+        body: JSON.stringify({
+          channel: 'web-shop',
+          ts,
+          threadTs: '5.000001',
+          actionId: 'tara:answer:other',
+          value,
+        }),
+      });
+    expect((await typed('5.000002', 'Neither: a medium one')).status).toBe(200);
+    expect((await typed('5.000002', '  ')).status).toBe(404);
+    expect((await typed('5.000003', 'sneaky')).status).toBe(404);
+    expect(taps).toEqual(['tara:answer:other Neither: a medium one']);
+  });
+
+  it("streams a session's run to its page as Server-Sent Events", async () => {
+    const activity = new Activity();
+    const { base, store } = await start({ activity });
+    store.saveSession({
+      threadKey: 'web-shop:6.000001',
+      project: 'shop',
+      sessionId: 'sess-6',
+      model: 'sonnet',
+      started: true,
+    });
+    const run = activity.wrap(async (o) => {
+      o.onEvent?.({ kind: 'text', text: 'Hello there' });
+      await new Promise((r) => setTimeout(r, 400));
+      return { status: 'ok', text: 'Hello there', durationMs: 1, toolCalls: 0, permissionDenials: [] };
+    });
+    const res = await fetch(`${base}/sessions/sess-6/events`, { headers: { authorization: 'Bearer tok' } });
+    expect(res.headers.get('content-type')).toBe('text/event-stream');
+    const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+    const done = run({
+      bin: 'x',
+      args: [],
+      cwd: '/',
+      env: {},
+      prompt: '',
+      timeoutMs: 1000,
+      label: { project: 'shop', kind: 'chat', title: 'hi', thread: { channel: 'web-shop', ts: '6.000001' } },
+    });
+    let got = '';
+    while (!got.includes('"running":false,"task":{')) {
+      const { value } = await reader.read();
+      got += new TextDecoder().decode(value);
+    }
+    await done;
+    await reader.cancel();
+    // First what runs now (nothing), then the run as it writes, then its end.
+    expect(got.startsWith('data: {"running":false,"task":null}')).toBe(true);
+    expect(got).toContain('"text":"Hello there"');
+    expect(got).toMatch(/"running":true/);
   });
 
   it('refuses Auto without a picker', async () => {

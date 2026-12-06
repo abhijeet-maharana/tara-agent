@@ -4,6 +4,7 @@ import type { PermissionMode } from '../config/schema.js';
 export const TARA_TOOLS = [
   'mcp__tara__request_approval',
   'mcp__tara__send_file',
+  'mcp__tara__ask_question',
   'mcp__tara__list_jobs',
   'mcp__tara__run_job',
   'mcp__tara__request_privileged',
@@ -14,6 +15,11 @@ export interface ClaudeArgsInput {
   sessionId: string;
   /** true = continue an existing session (`--resume`), false = start it (`--session-id`). */
   resume: boolean;
+  /**
+   * With `resume`: continue from this assistant message, leaving out what came after it
+   * (`--resume-session-at`). An edited message is sent this way.
+   */
+  resumeAt?: string;
   permissionMode: PermissionMode;
   model?: string;
   /** `--effort` level; omitted uses the model's default. */
@@ -38,6 +44,7 @@ export function buildClaudeArgs(input: ClaudeArgsInput): string[] {
   if (input.effort) args.push('--effort', input.effort);
   if (input.maxBudgetUsd) args.push('--max-budget-usd', String(input.maxBudgetUsd));
   args.push(input.resume ? '--resume' : '--session-id', input.sessionId);
+  if (input.resume && input.resumeAt) args.push('--resume-session-at', input.resumeAt);
   if (input.mcpConfig) {
     args.push('--mcp-config', input.mcpConfig);
     if (input.permissionPrompts) args.push('--permission-prompt-tool', TARA_PERMISSION_TOOL);
@@ -46,4 +53,13 @@ export function buildClaudeArgs(input: ClaudeArgsInput): string[] {
   // Variadic, so it goes last.
   if (allowed.length) args.push('--allowedTools', ...allowed);
   return args;
+}
+
+/**
+ * Puts the files the session's edit tools changed back to how they were before one of its messages
+ * (`--rewind-files`, a standalone operation: no prompt, no turn). Needs the checkpoints runs keep
+ * (`CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING`, runClaude).
+ */
+export function rewindFilesArgs(sessionId: string, messageUuid: string): string[] {
+  return ['-p', '--resume', sessionId, '--rewind-files', messageUuid];
 }

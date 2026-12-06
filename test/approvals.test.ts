@@ -128,6 +128,31 @@ const note = (value: string) => ({
 });
 
 describe('proposing and deciding', () => {
+  it('posts a draft proposed in a thread there with its buttons, edited on refresh and decision', async () => {
+    const { project, store, chat, approvals } = setup();
+    const origin = { channel: 'web-shop', threadTs: '50.1' };
+    const draft = { kind: 'note', key: 'k9', title: 'Jane', queue: 'linkedin' };
+    const first = await approvals.propose(project, { ...draft, fields: [note('x'.repeat(25))] }, origin);
+    expect(chat.blockPosts.map((p) => p.thread)).toEqual(['50.1']);
+    const buttons = (blocks: unknown) =>
+      JSON.stringify(blocks).match(/"action_id":"tara:approval:\d"/g) ?? [];
+    // A blocking check: only the closing option is offered until it is fixed.
+    expect(buttons(chat.blockPosts[0]?.blocks)).toEqual(['"action_id":"tara:approval:1"']);
+    expect(store.getItem(first.id)?.messageTs).toBeTruthy();
+
+    await approvals.propose(project, { ...draft, fields: [note('hello')] }, origin);
+    expect(chat.blockPosts).toHaveLength(1);
+    expect(buttons(chat.updates.at(-1)?.blocks)).toHaveLength(2);
+
+    const approved = await approvals.tap('tara:approval:0', first.id, 'U1');
+    expect(approved).toMatchObject({ status: 'approved', decision: 'Approve' });
+    expect(chat.updates.at(-1)?.text).toBe('Jane: Approve');
+
+    // Proposed outside any thread: the Approvals page only.
+    await approvals.propose(project, { ...draft, key: 'k10' });
+    expect(chat.blockPosts).toHaveLength(1);
+  });
+
   it('checks field rules, replaces a pending draft by key, and seals what was approved', async () => {
     const { project, store, approvals } = setup();
     const first = await approvals.propose(project, {
@@ -845,13 +870,13 @@ describe('decisions over HTTP', () => {
     expect((await ask({ project: 'shop' })).error).toMatch(/title/);
 
     // The decision is something for Jarvis to act on: a `Run <Kind>` thread opens for it, with the card's
-    // title as its first reply, and the card keeps that thread.
+    // title and details as its first reply, and the card keeps that thread.
     await approvals.decide(item.id, { option: 'Done', by: 'U1' });
     await approvals.settled();
     expect(chat.posts[0]).toMatchObject({ thread: '', text: 'Run Decision' });
     expect(chat.posts[1]).toMatchObject({
       thread: chat.posts[0]?.ts,
-      text: '📝 *Log in to the portal again*',
+      text: '📝 *Log in to the portal again*\n\nThe session expired again.',
     });
     expect(chat.posts.filter((p) => p.thread === '')).toHaveLength(1);
     expect(store.getItem(item.id)).toMatchObject({ channel: 'web-shop', threadTs: chat.posts[0]?.ts });
@@ -901,9 +926,9 @@ describe('decisions over HTTP', () => {
       thread: 'web-shop:run.1',
     });
     expect(proposed.item).toMatchObject({ channel: 'web-shop', threadTs: 'run.1' });
-    // The question went in the run's thread; the draft waits on the Approvals page. No day thread.
+    // The question and the draft both went in the run's thread. No day thread.
     expect(chat.posts).toEqual([]);
-    expect(chat.blockPosts.map((p) => p.thread)).toEqual(['run.1']);
+    expect(chat.blockPosts.map((p) => p.thread)).toEqual(['run.1', 'run.1']);
 
     // A thread tara has no session for (or another channel) leaves the card on the Approvals page only.
     const stray = await post('/items', {
@@ -915,7 +940,7 @@ describe('decisions over HTTP', () => {
     });
     expect(stray.item.threadTs).toBeFalsy();
     expect(chat.posts).toEqual([]);
-    expect(chat.blockPosts).toHaveLength(1);
+    expect(chat.blockPosts).toHaveLength(2);
     server.close();
   });
 
@@ -1618,8 +1643,12 @@ describe('a decision on a card with handoff notes acts in a new session', () => 
     expect(store.getItem(ask.id)?.session).toBe('new');
     const run = chat.posts.find((p) => p.thread === '' && p.text === 'Run Decision');
     expect(run).toBeDefined();
+    // The new thread shows the card's question and the choice, so it reads without the earlier one.
     expect(chat.posts).toContainEqual(
-      expect.objectContaining({ thread: run?.ts, text: '📝 *Send the invoice*' }),
+      expect.objectContaining({
+        thread: run?.ts,
+        text: '📝 *Send the invoice*\n\nInvoice #7 to Acme\n\n✅ You chose *Approve*',
+      }),
     );
     expect(chat.posts).toContainEqual(
       expect.objectContaining({
@@ -1632,6 +1661,34 @@ describe('a decision on a card with handoff notes acts in a new session', () => 
     expect(chats[0]?.text).toContain('PDF at .scratch/inv7.pdf');
     expect(chats[0]?.text).toContain('USER DECISION on "Send the invoice": Approve');
     expect(chats[0]?.text).toContain('old-sid');
+  });
+
+  it('ends the earlier thread with what the new chat session did', async () => {
+    const { project, store, chat, approvals } = setup();
+    // The chat turn in the new thread: its session and its run, as the session manager records them.
+    approvals.onChat = async (m) => {
+      const threadKey = `${m.channel}:${m.threadTs}`;
+      store.saveSession({ threadKey, project: 'shop', sessionId: 'new-sid', model: 'opus', started: true });
+      store.recordRun({
+        kind: 'chat',
+        project: 'shop',
+        threadKey,
+        sessionId: 'new-sid',
+        startedAt: 1,
+        endedAt: 2,
+        status: 'ok',
+        output: '✅ Invoice #7 sent to Acme\n\n---\n- details',
+      });
+    };
+    const ask = await approvals.requestDecision(
+      { project, channel: 'web-shop', threadTs: '94.1' },
+      { title: 'Send the invoice', details: 'D', handoff: 'notes' },
+    );
+    await approvals.decide(ask.id, { option: 'Approve', by: 'U1', session: 'new' });
+    await approvals.settled();
+    expect(chat.posts.filter((p) => p.thread === '94.1').at(-1)?.text).toBe(
+      '🏁 "Send the invoice" in the new session: ✅ Invoice #7 sent to Acme',
+    );
   });
 
   it('keeps a card without notes on its run, as before', async () => {
@@ -1716,6 +1773,11 @@ describe('acting on a decision as the job', () => {
     expect(chat.posts).toContainEqual(
       expect.objectContaining({ thread: newThread, text: expect.stringContaining('*Cut bids*') }),
     );
+    // Once the new run ends, the earlier thread says what happened there.
+    expect(chat.posts.at(-1)).toMatchObject({
+      thread: first,
+      text: `🏁 "Cut bids" in <https://desk.example.ts.net/t/web-shop/${newThread}|the new session>: Done.`,
+    });
   });
 });
 

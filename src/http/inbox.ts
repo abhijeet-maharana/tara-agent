@@ -1,6 +1,9 @@
 import type { StoredRun } from '../store/store.js';
 import type { Attention, AttentionItem, Tier } from './attention.js';
 import {
+  ATTACH_BUTTON,
+  ATTACH_LIST,
+  ATTACH_SCRIPT,
   anchor,
   type DashboardContext,
   esc,
@@ -9,10 +12,10 @@ import {
   headline,
   layout,
   MIC_SCRIPT,
-  md,
   pageHead,
   projectTag,
   relative,
+  saidHtml,
   section,
 } from './dashboard.js';
 
@@ -158,19 +161,19 @@ export function inboxPage(ctx: DashboardContext, v: InboxView): string {
     : '';
 
   const mic = v.voice
-    ? '<button type="button" class="btn quiet mic" data-mic aria-label="Record a voice note" title="Record a voice note">🎤</button>'
+    ? '<button type="button" class="btn quiet icon mic" data-mic aria-label="Record a voice note" title="Record a voice note">🎤</button>'
     : '';
   // Last on the page and sticky, as in a messaging app: always in reach, above the list it scrolls over.
   const chat = !v.chat
     ? ''
     : v.canSay
-      ? `<form class="composer inbox-chat" id="chat"><label class="sr-only" for="chat-text">New chat</label>
-<textarea id="chat-text" name="text" rows="1" enterkeyhint="send" placeholder="Ask ${esc(ctx.agentName)} something…" required></textarea>
+      ? `<form class="composer inbox-chat" id="chat" data-images>${ATTACH_LIST}<label class="sr-only" for="chat-text">New chat</label>
+<textarea id="chat-text" name="text" rows="1" enterkeyhint="send" placeholder="Ask ${esc(ctx.agentName)} something…"></textarea>
 <div class="composer-bar"><select name="project" class="input chat-project" aria-label="Project">${v.auto ? '<option value="auto">Auto</option>' : ''}${v.projects
           .map((p) => `<option value="${esc(p.name)}">${esc(p.title)}</option>`)
           .join(
             '',
-          )}</select><span class="actions">${mic}<button type="submit" class="btn">Start</button></span></div></form>`
+          )}</select><span class="actions">${ATTACH_BUTTON}${mic}<button type="submit" class="btn">Start</button></span></div></form>`
       : '<div class="empty"><a href="/unlock">Unlock this browser</a> to start chats here.</div>';
 
   const feed = v.runs.length
@@ -208,7 +211,7 @@ export function inboxPage(ctx: DashboardContext, v: InboxView): string {
       more: '<a class="more" href="/jobs">All jobs →</a>',
     })}${v.home ? v.home.coming + v.home.models : ''}</div>${push}${chat}`,
     {
-      script: `${INBOX_SCRIPT}${v.voice ? MIC_SCRIPT : ''}${v.push ? PUSH_SCRIPT : ''}`,
+      script: `${INBOX_SCRIPT}${v.chat && v.canSay ? ATTACH_SCRIPT : ''}${v.voice ? MIC_SCRIPT : ''}${v.push ? PUSH_SCRIPT : ''}`,
     },
   );
 }
@@ -223,7 +226,8 @@ const INBOX_SCRIPT = `
   const live = document.getElementById('inbox-live');
   if (!live) return;
   const refresh = async () => {
-    if (document.hidden) return;
+    // Not while the chat box is in use: swapping the list moves the page and closes an open project menu.
+    if (document.hidden || document.activeElement?.closest('#chat')) return;
     try {
       const r = await fetch(location.pathname, { headers: { accept: 'text/html' } });
       if (!r.ok) return;
@@ -248,6 +252,7 @@ const INBOX_SCRIPT = `
   const box = form.querySelector('textarea');
   const fit = () => { box.style.height = 'auto'; box.style.height = box.scrollHeight + 'px'; };
   box.addEventListener('input', fit);
+  const sent = keepDraft(box, 'inbox');
   box.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.isComposing) return;
     // Enter sends, on every device; Shift + Enter is a new line.
@@ -255,17 +260,37 @@ const INBOX_SCRIPT = `
   });
   const saved = localStorage.getItem('tara:chat-project');
   if (saved && [...form.project.options].some((o) => o.value === saved)) form.project.value = saved;
+  // "Continue in <project>" from a session page (continueInLinks): that project chosen, its first line typed.
+  const q = new URLSearchParams(location.search);
+  if (q.has('to') || q.has('draft')) {
+    const to = q.get('to');
+    if (to && [...form.project.options].some((o) => o.value === to)) form.project.value = to;
+    if (q.get('draft')) { box.value = q.get('draft'); fit(); box.dispatchEvent(new Event('input')); }
+    history.replaceState(null, '', location.pathname);
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+  }
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const text = box.value.trim();
+    const images = form.attached || [];
+    const text = box.value.trim() || (images.length ? (images.length === 1 ? 'See the attached image.' : 'See the attached images.') : '');
     if (!text) return;
     const button = form.querySelector('button[type=submit]');
     button.disabled = true;
+    // Shown at once while the chat starts (with Auto, a model picks the project first: a few seconds).
+    const bubble = document.createElement('div');
+    bubble.className = 'msg user me pending';
+    bubble.innerHTML = '<div class="who"></div><div class="said"></div>';
+    bubble.querySelector('.who').textContent = 'You · ' + (form.project.value === 'auto' ? 'picking the project…' : 'starting…');
+    bubble.querySelector('.said').textContent = text;
+    form.before(bubble);
+    form.hidden = true;
     try {
       localStorage.setItem('tara:chat-project', form.project.value);
-      const r = await post('/chat', { project: form.project.value, text });
+      const r = await post('/chat', { project: form.project.value, text, ...(images.length && { images }) });
+      sent();
       location.href = r.url;
-    } catch (err) { toast(err.message, { error: true }); button.disabled = false; }
+    } catch (err) { toast(err.message, { error: true }); bubble.remove(); form.hidden = false; button.disabled = false; }
   });
 })();
 `;
@@ -332,7 +357,7 @@ export function startingPage(
     ctx,
     'Starting…',
     'Sessions',
-    `${pageHead('Starting…')}<article class="card accent"><div class="title">You</div><div class="md">${md(text)}</div></article>${notes?.html ?? ''}<div class="empty">● ${esc(ctx.agentName)} is starting; this page opens the conversation when it does.</div>`,
+    `${pageHead('Starting…')}<article class="card accent"><div class="title">You</div><div class="md">${saidHtml(text)}</div></article>${notes?.html ?? ''}<div class="empty">● ${esc(ctx.agentName)} is starting; this page opens the conversation when it does.</div>`,
     { script: `${notes?.script ?? ''}setTimeout(() => location.reload(), 1000);` },
   );
 }

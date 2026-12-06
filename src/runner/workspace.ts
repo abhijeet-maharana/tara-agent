@@ -25,12 +25,17 @@ function jobDataRoot(project: Project, stateDir: string): string {
   return dir ? path.resolve(project.dir, dir) : path.join(stateDir, 'job-data', project.config.name);
 }
 
+/** Where `sessionScratch` keeps a session's folder (without creating it). */
+export function scratchPath(project: Project, stateDir: string, label: string, sessionId: string): string {
+  return path.join(scratchRoot(project, stateDir), `${label}-${sessionId.slice(0, 8)}`);
+}
+
 /**
  * One session's scratch folder, `<root>/<label>-<first 8 of the session id>`: created on first use,
  * and its marker touched on every use, which is what the sweep goes by.
  */
 export function sessionScratch(project: Project, stateDir: string, label: string, sessionId: string): string {
-  const dir = path.join(scratchRoot(project, stateDir), `${label}-${sessionId.slice(0, 8)}`);
+  const dir = scratchPath(project, stateDir, label, sessionId);
   mkdirSync(dir, { recursive: true });
   const marker = path.join(dir, MARKER);
   if (existsSync(marker)) {

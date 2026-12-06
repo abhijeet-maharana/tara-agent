@@ -11,19 +11,17 @@ export interface SessionChoice {
   mode: SessionMode;
   /** The other mode, when this card can use it too (a person can pick it instead). */
   alternative?: SessionMode;
-  /** One short line: what the advice rests on ("small session: 34k tokens, 2 turns"). */
+  /** One short line: what the advice rests on ("follow-up in the same session (34k tokens, 2 turns)"). */
   why: string;
 }
 
-/** A session's context this large (tokens) is worth leaving behind: a fresh one is cheaper and sharper. */
-export const CONTEXT_LARGE = 100_000;
-/** A thread with this many turns has moved on from the card's work. */
-export const TURNS_MANY = 8;
-/** A session idle this long has gone cold: its prompt cache is gone and the world has moved on. */
-export const IDLE_LONG_MS = 3 * 86_400_000;
+/**
+ * A session's context this large (tokens) is worth leaving behind: resuming it costs a lot of usage once
+ * its prompt cache is gone, and a fresh one is sharper. Below it a decision stays in its thread.
+ */
+export const CONTEXT_LARGE = 150_000;
 
 const tokens = (n: number) => (n >= 1_000 ? `${Math.round(n / 1_000)}k` : String(n));
-const days = (ms: number) => `${Math.round(ms / 86_400_000)} days`;
 
 /**
  * The advice for a waiting card, or undefined when it has no choice to make: drafts (they run in their
@@ -36,7 +34,6 @@ export function sessionChoice(
   item: Pick<Item, 'mode' | 'handoff' | 'threadTs' | 'kind'>,
   session: Pick<SessionRow, 'started'> | undefined,
   state: ThreadState | undefined,
-  now: number,
   opts: { rootAction?: boolean } = {},
 ): SessionChoice | undefined {
   if (item.mode !== 'resume' || item.kind === 'notice') return undefined;
@@ -53,7 +50,6 @@ export function sessionChoice(
     };
   const size = state?.contextTokens;
   const turns = state?.turns ?? 0;
-  const idle = state ? now - state.lastAt : 0;
   const both = (mode: SessionMode, why: string): SessionChoice => ({
     mode,
     alternative: mode === 'new' ? 'continue' : 'new',
@@ -61,8 +57,6 @@ export function sessionChoice(
   });
   if (size !== undefined && size >= CONTEXT_LARGE)
     return both('new', `large context (${tokens(size)} tokens)`);
-  if (turns >= TURNS_MANY) return both('new', `long session (${turns} turns)`);
-  if (idle >= IDLE_LONG_MS) return both('new', `session idle for ${days(idle)}`);
   if (!state) return both('continue', 'follow-up to the run that asked, still small');
   const facts = [
     size !== undefined ? `${tokens(size)} tokens` : '',
@@ -70,7 +64,7 @@ export function sessionChoice(
   ]
     .filter(Boolean)
     .join(', ');
-  return both('continue', `follow-up in a small session (${facts})`);
+  return both('continue', `follow-up in the same session (${facts})`);
 }
 
 /** The card's line about it: "Upon approval, a new session will be created · large context (140k tokens)". */

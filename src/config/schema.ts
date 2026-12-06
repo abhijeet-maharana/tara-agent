@@ -123,6 +123,21 @@ export const hostConfigSchema = z.object({
        * database or secrets. See docs/security.md.
        */
       runAs: z.string().optional(),
+      /**
+       * Project folders (as in `projects`) whose runs go as another OS user instead of `runAs`: e.g. the
+       * owner's own account, for a project with full access to the machine. Lives here, not in the repo,
+       * so a run can't move itself to another user. The user must be in `runAs`'s primary group (run
+       * files are shared through it), and tara-agent needs a sudoers rule for it. Such a project is never
+       * chosen by the Inbox's Auto. See docs/security.md "Projects that run as another user".
+       */
+      runAsFor: z.record(z.string(), z.string().min(1)).optional(),
+      /**
+       * A project (by name) where a "run this yourself" card (`request_privileged` with a `command`) can
+       * carry on: the card gets a "Continue in <project>" option that starts a chat there with the card
+       * and the session that raised it, so a project in `runAsFor` can run the command and finish the
+       * task. See docs/security.md "Projects that run as another user".
+       */
+      continueIn: z.string().optional(),
     })
     .default({ bin: 'claude', chatTimeoutMinutes: 20 }),
   /**
@@ -142,6 +157,14 @@ export const hostConfigSchema = z.object({
     .object({
       /** How to start the helper. */
       command: z.array(z.string().min(1)).min(1).default(['sudo', '-n', '/usr/local/sbin/tara-priv']),
+      /**
+       * A free-form `command` card gets "Run as <user>": approving it runs the exact command as this OS
+       * user (`sudo -n -u <user>`, so tara-agent needs a sudoers rule for it) and its output goes back to
+       * the run. Unset: a person runs it. See docs/security.md "Privileged actions".
+       */
+      commandUser: z.string().min(1).optional(),
+      /** How such a command runs: the shell and its flags, the command last (e.g. `["/bin/zsh", "-lc"]`). */
+      commandShell: z.array(z.string().min(1)).min(1).default(['/bin/sh', '-lc']),
     })
     .optional(),
   /**
@@ -354,6 +377,12 @@ export const hostConfigSchema = z.object({
        * DNS-rebinding pages from reaching the API.
        */
       hosts: z.array(z.string().min(1)).default([]),
+      /**
+       * Accept chat and decisions from this machine too, to try tara-agent on one computer. Off by
+       * default: with it on, a Claude run as the same user can approve its own drafts. Never on a host
+       * with approval queues that send anything.
+       */
+      decisionsFromLocal: z.boolean().default(false),
       /** Pass requests for paths tara-agent doesn't serve to this URL (e.g. the port's previous owner). */
       fallback: z.string().url().optional(),
       /**
@@ -392,6 +421,7 @@ export const hostConfigSchema = z.object({
       port: 4100,
       allowFrom: ['127.0.0.0/8', '::1/128'],
       hosts: [],
+      decisionsFromLocal: false,
     }),
   /**
    * The Code page: each repo's files and uncommitted changes, read-only. Without `repos`, the
@@ -457,6 +487,14 @@ export const hostConfigSchema = z.object({
       subject: z
         .string()
         .regex(/^(mailto:\S+@\S+|https:\/\/\S+)$/, 'Use mailto:<address> or an https:// URL'),
+      /**
+       * Unread replies and job results (src/http/unread.ts), as one notification that replaces the last:
+       * `all` pushes a chat's reply soon after it is done (not when its page is open) and job results at
+       * most every `unreadEveryMinutes`; `chats` pushes replies only; `off` none. The app icon's count
+       * shows them either way.
+       */
+      unread: z.enum(['all', 'chats', 'off']).default('all'),
+      unreadEveryMinutes: z.number().int().min(15).default(120),
     })
     .optional(),
   /**
@@ -911,6 +949,8 @@ export interface Project {
   trusted?: { executorUrls: string[] };
   /** Pinned keys the repo's config set to something else (ignored), for the Health page. */
   pinDrift?: string[];
+  /** The OS user its runs go as instead of `claude.runAs`, from host `claude.runAsFor`. */
+  runAs?: string;
 }
 
 /** A job with its project and fully merged environment. */

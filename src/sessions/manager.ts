@@ -9,7 +9,7 @@ import {
 import type { HostConfig, Project, RemoteMcpServer } from '../config/schema.js';
 import { memoryBlock } from '../memory/memory.js';
 import { buildAgyArgs } from '../runner/agy.js';
-import { buildClaudeArgs } from '../runner/args.js';
+import { buildClaudeArgs, rewindFilesArgs } from '../runner/args.js';
 import { buildChildEnv } from '../runner/env.js';
 import type { Runner, RunOutcome } from '../runner/run.js';
 import { sessionScratch } from '../runner/workspace.js';
@@ -57,6 +57,25 @@ export interface IncomingMessage {
   ts: string;
   user: string;
   text: string;
+  /** "Send now" on a session page: stops the running turn, so this message is read next. */
+  now?: boolean;
+  /** An edited message (the session page's Edit): sent in place of an earlier one, dropping what followed. */
+  rewind?: Rewind;
+}
+
+/**
+ * Where an edited message goes. The conversation resumes after `at` (`--resume-session-at`); with no
+ * `at` (the first message was edited) the thread already has a fresh session (`POST /sessions/<id>/edit`).
+ */
+export interface Rewind {
+  /** The session the edited message is in. */
+  sessionId: string;
+  /** The edited message's uuid. */
+  message: string;
+  /** The assistant message to resume after; unset: a fresh session. */
+  at?: string;
+  /** Also put back the files Claude's edit tools changed since that message (`--rewind-files`). */
+  files?: boolean;
 }
 
 export interface Logger {
@@ -142,29 +161,34 @@ export class SessionManager {
     const reply = (text: string) => this.deps.chat.post(msg.channel, msg.threadTs, text);
 
     // "stop" stops whatever runs in this thread (a chat turn or a job) right away.
-    if (isStopRequest(text)) {
+    if (!msg.rewind && isStopRequest(text)) {
       if (!this.threads.stop(key)) await reply('Nothing is running in this session.');
       return;
     }
 
     // "Run Weekly Redis Health Audit": start the job straight away, no model needed.
-    if (await this.runRequest(project, msg, text)) return;
+    if (!msg.rewind && (await this.runRequest(project, msg, text))) return;
 
     // Kept in the store until its turn ends: a crash while it waits (or works) doesn't lose it (`recover`).
-    const inboxId = this.deps.store.addInbox({
-      channel: msg.channel,
-      threadTs: msg.threadTs,
-      ts: msg.ts,
-      user: msg.user,
-      text: msg.text,
-    });
+    // Not an edit: recovered as a plain message it would land after the replies it was meant to replace.
+    const inboxId = msg.rewind
+      ? undefined
+      : this.deps.store.addInbox({
+          channel: msg.channel,
+          threadTs: msg.threadTs,
+          ts: msg.ts,
+          user: msg.user,
+          text: msg.text,
+        });
     try {
-      // The running turn can't read new messages; this one goes next, once it has finished.
-      if (this.threads.busy(key))
+      // The running turn can't read new messages; this one goes next, once it has finished (or at once
+      // with "Send now", which stops it).
+      if (msg.now) this.threads.stop(key);
+      else if (this.threads.busy(key))
         await reply('⏳ Noted. I’ll read this when the current work finishes. Say *stop* to stop it now.');
       await this.threads.run(key, (signal) => this.turn(project, key, msg, signal, inboxId));
     } finally {
-      this.deps.store.removeInbox(inboxId);
+      if (inboxId !== undefined) this.deps.store.removeInbox(inboxId);
     }
   }
 
@@ -219,9 +243,9 @@ export class SessionManager {
     const jobs = this.deps.jobs;
     if (!jobs) return false;
     const match = matchJob(text, jobs.list(project.config.name));
-    if (!match) return false;
     // A top-level request gets its own thread for the run; inside a conversation, the run posts its own message.
     const ownThread = msg.threadTs === msg.ts;
+    if (!match) return ownThread && this.offerOtherProject(project, msg, text);
     if ('job' in match) {
       await this.startJob(project, match.job, msg.user, msg.channel, msg.threadTs, ownThread);
       return true;
@@ -236,6 +260,41 @@ export class SessionManager {
           action_id: `tara:runjob:${i}`,
           value: `${job.id}|${ownThread ? 1 : 0}`,
         })),
+      },
+    ]);
+    return true;
+  }
+
+  /**
+   * "run <job>" asked in a project with no such job, when exactly one other project has it: a
+   * "Run in <project>" button instead of a model turn. The tap is the Inbox's "Ask in <project>" move
+   * (src/web/start-chat.ts), which asks the thread's first message there, where it starts the job.
+   */
+  private async offerOtherProject(project: Project, msg: IncomingMessage, text: string): Promise<boolean> {
+    const jobs = this.deps.jobs;
+    if (!jobs) return false;
+    const found = this.deps.projects.flatMap((p) => {
+      if (p === project) return [];
+      const m = matchJob(text, jobs.list(p.config.name));
+      return m && 'job' in m ? [{ project: p, job: m.job }] : [];
+    });
+    const [only] = found;
+    if (found.length !== 1 || !only) return false;
+    const there = only.project.config.title ?? only.project.config.name;
+    const here = project.config.title ?? project.config.name;
+    const note = `🧭 *${only.job.name}* is a job of *${there}*, not ${here}.`;
+    await this.deps.chat.postBlocks(msg.channel, msg.threadTs, note, [
+      { type: 'section', text: { type: 'mrkdwn', text: note } },
+      {
+        type: 'actions',
+        elements: [
+          {
+            type: 'button',
+            action_id: `tara:move:${only.project.config.name}`,
+            value: only.project.config.name,
+            text: { type: 'plain_text', text: `Run in ${there}`.slice(0, 75) },
+          },
+        ],
       },
     ]);
     return true;
@@ -284,6 +343,38 @@ export class SessionManager {
   /** Stops every running turn (used on shutdown). */
   stopAll(): void {
     this.threads.stopAll();
+  }
+
+  /**
+   * Before an edited message is sent: checks the thread is still on the session it was edited in, and
+   * puts the files back when asked. Files go first: once the conversation is cut, the CLI no longer
+   * knows the edited message. Throws (the turn then fails with the reason, and nothing is sent).
+   */
+  private async rewind(
+    project: Project,
+    session: SessionRow,
+    rewind: Rewind,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (rewind.at && (session.sessionId !== rewind.sessionId || !session.started))
+      throw new Error(
+        'This conversation changed since the message was edited. Open it again and edit there.',
+      );
+    if (!rewind.files) return;
+    const undo = await this.deps.run({
+      bin: this.deps.host.claude.bin,
+      args: rewindFilesArgs(rewind.sessionId, rewind.message),
+      cwd: project.dir,
+      env: buildChildEnv(this.env, project.config.billing),
+      prompt: '',
+      timeoutMs: 120_000,
+      signal,
+      standalone: true,
+    });
+    if (undo.status !== 'ok')
+      throw new Error(
+        `Could not put the files back, so the edited message was not sent: ${undo.error ?? undo.status}`,
+      );
   }
 
   private freshSession(project: Project, key: string): SessionRow {
@@ -352,7 +443,9 @@ export class SessionManager {
     let env: NodeJS.ProcessEnv = {};
     let toolErrors = 0;
     let outcome: RunOutcome;
+    let setupFailed = false;
     try {
+      if (msg.rewind) await this.rewind(project, session, msg.rewind, signal);
       const scratch = sessionScratch(project, host.stateDir as string, 'chat', session.sessionId);
       // TARA_THREAD: a project server that makes a card for this chat passes it on, so the card lands here.
       env = {
@@ -394,6 +487,7 @@ export class SessionManager {
           buildClaudeArgs({
             sessionId: session.sessionId,
             resume: session.started,
+            resumeAt: msg.rewind?.at,
             permissionMode: project.config.permissionMode,
             model: session.model,
             effort,
@@ -432,7 +526,8 @@ export class SessionManager {
         },
       });
     } catch (err) {
-      // Setup failed before the CLI ran (e.g. billing "api" without a key).
+      // Setup failed before the CLI ran (e.g. billing "api" without a key, an edit that can't be sent).
+      setupFailed = true;
       outcome = {
         status: 'error',
         text: '',
@@ -469,6 +564,7 @@ export class SessionManager {
       toolCalls: outcome.toolCalls,
       rateLimitUtilization: outcome.rateLimit?.utilization,
       error: outcome.error,
+      output: outcome.text,
     });
     this.log.info(
       `[${name}] turn ${outcome.status} in ${formatDuration(outcome.durationMs)} (${outcome.toolCalls} tools)`,
@@ -479,7 +575,7 @@ export class SessionManager {
     // Only when the CLI really started the session (setup errors have nothing to learn from).
     // Learning turns resume with Claude, so agy sessions don't get one.
     const reasons =
-      session.started && session.harness !== 'agy'
+      session.started && !setupFailed && session.harness !== 'agy'
         ? learnReasons(project.config.selfImprove, outcome, toolErrors)
         : undefined;
     if (reasons) {

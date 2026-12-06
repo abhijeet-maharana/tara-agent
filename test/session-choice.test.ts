@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Approvals } from '../src/approvals/approvals.js';
-import { CONTEXT_LARGE, IDLE_LONG_MS, sessionChoice, TURNS_MANY } from '../src/approvals/session-choice.js';
+import { CONTEXT_LARGE, sessionChoice } from '../src/approvals/session-choice.js';
 import type { Project } from '../src/config/schema.js';
 import type { IncomingMessage } from '../src/sessions/manager.js';
 import { type Item, Store } from '../src/store/store.js';
@@ -39,43 +39,47 @@ const state = (over: { turns?: number; contextTokens?: number; lastAt?: number }
 
 describe('sessionChoice: where a decision is acted on', () => {
   it('continues a small, recent session and offers a new one instead', () => {
-    expect(sessionChoice(card(), started, state(), NOW)).toEqual({
+    expect(sessionChoice(card(), started, state())).toEqual({
       mode: 'continue',
       alternative: 'new',
-      why: 'follow-up in a small session (30k tokens, 2 turns)',
+      why: 'follow-up in the same session (30k tokens, 2 turns)',
     });
   });
 
-  it.each([
-    ['a large context', state({ contextTokens: CONTEXT_LARGE }), /^large context \(100k tokens\)$/],
-    ['a long thread', state({ turns: TURNS_MANY }), /^long session \(8 turns\)$/],
-    ['an idle session', state({ lastAt: NOW - IDLE_LONG_MS }), /^session idle for 3 days$/],
-  ])('advises a new session for %s, and still offers to continue', (_, s, why) => {
-    const choice = sessionChoice(card(), started, s, NOW);
-    expect(choice).toMatchObject({ mode: 'new', alternative: 'continue' });
-    expect(choice?.why).toMatch(why);
+  it('advises a new session for a large context, and still offers to continue', () => {
+    const choice = sessionChoice(card(), started, state({ contextTokens: CONTEXT_LARGE }));
+    expect(choice).toEqual({ mode: 'new', alternative: 'continue', why: 'large context (150k tokens)' });
+  });
+
+  it('continues a long or idle session while its context is under the limit', () => {
+    const choice = sessionChoice(
+      card(),
+      started,
+      state({ turns: 40, lastAt: NOW - 30 * 86_400_000, contextTokens: CONTEXT_LARGE - 1 }),
+    );
+    expect(choice).toMatchObject({ mode: 'continue', alternative: 'new' });
   });
 
   it('has one way only when the other is impossible', () => {
     // No handoff notes: only the run that asked knows what to do.
-    expect(sessionChoice(card({ handoff: undefined }), started, state(), NOW)).toEqual({
+    expect(sessionChoice(card({ handoff: undefined }), started, state())).toEqual({
       mode: 'continue',
       why: 'no handoff notes, so only the run that asked knows what to do',
     });
     // A root action reports back to the run that asked.
-    expect(sessionChoice(card(), started, state(), NOW, { rootAction: true })?.mode).toBe('continue');
+    expect(sessionChoice(card(), started, state(), { rootAction: true })?.mode).toBe('continue');
     // No session (never started, or no thread): only a new one.
-    expect(sessionChoice(card(), undefined, undefined, NOW)).toEqual({
+    expect(sessionChoice(card(), undefined, undefined)).toEqual({
       mode: 'new',
       why: 'the run that asked has no session to continue',
     });
-    expect(sessionChoice(card(), { started: false }, undefined, NOW)?.alternative).toBeUndefined();
+    expect(sessionChoice(card(), { started: false }, undefined)?.alternative).toBeUndefined();
   });
 
   it('gives no advice for drafts, notices, or cards with nowhere to act', () => {
-    expect(sessionChoice(card({ mode: 'queue' }), started, state(), NOW)).toBeUndefined();
-    expect(sessionChoice(card({ kind: 'notice' }), started, state(), NOW)).toBeUndefined();
-    expect(sessionChoice(card({ handoff: undefined, threadTs: undefined }), undefined, undefined, NOW)).toBe(
+    expect(sessionChoice(card({ mode: 'queue' }), started, state())).toBeUndefined();
+    expect(sessionChoice(card({ kind: 'notice' }), started, state())).toBeUndefined();
+    expect(sessionChoice(card({ handoff: undefined, threadTs: undefined }), undefined, undefined)).toBe(
       undefined,
     );
   });
@@ -84,7 +88,7 @@ describe('sessionChoice: where a decision is acted on', () => {
 describe('cards show the advice, refresh it after each run, and use it (or the override)', () => {
   function setup() {
     const project = makeProject();
-    let now = NOW;
+    const now = NOW;
     const store = new Store(':memory:', () => now);
     const chat = new FakeChat('ts');
     const approvals = new Approvals({
@@ -134,9 +138,6 @@ describe('cards show the advice, refresh it after each run, and use it (or the o
       fresh,
       run,
       ask,
-      tick: (ms: number) => {
-        now += ms;
-      },
     };
   }
   const flush = () => new Promise((r) => setTimeout(r, 5));
@@ -195,29 +196,6 @@ describe('cards show the advice, refresh it after each run, and use it (or the o
     await approvals.settled();
     expect(fresh).toHaveLength(1);
     expect(store.getItem(b.id)?.session).toBe('new');
-  });
-
-  it('keeps to the advice the person saw, even if it would differ by now', async () => {
-    const { approvals, store, ask, run, tick, resumed } = setup();
-    run(20_000);
-    const { id } = await ask();
-    tick(IDLE_LONG_MS + 1); // the session went cold since the card was shown
-    await approvals.decide(id, { option: 'Approve', by: 'U1' });
-    await approvals.settled();
-    expect(store.getItem(id)?.session).toBe('continue');
-    expect(resumed).toHaveLength(1);
-  });
-
-  it('brings the card in line when the advice changed with time alone (the page asks)', async () => {
-    const { approvals, store, chat, ask, run, tick } = setup();
-    run(20_000);
-    const { id } = await ask();
-    tick(IDLE_LONG_MS + 1);
-    const { choice, done } = approvals.syncAdvice(store.getItem(id) as Item);
-    await done;
-    expect(choice?.mode).toBe('new');
-    expect(store.getItem(id)?.session).toBe('new');
-    expect(JSON.stringify(chat.updates.at(-1)?.blocks)).toContain('session idle for 3 days');
   });
 
   it('ignores an override the card cannot use', async () => {

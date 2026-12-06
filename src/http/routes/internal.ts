@@ -20,6 +20,9 @@ const required = (v: unknown, name: string) => {
  *   POST /internal/secret-run          {command, args?, reason, title?} → {ran, ok, result} | {id}  (chat turns only)
  *   POST /internal/secret-run-output   {id?} → the run's masked output, or the project's runs
  *   POST /internal/secret-run-stop     {id}
+ *   POST /internal/ask                 {question, options, recommended?, reason?} posts the question with a
+ *                                      button per answer (the recommended one marked, with why) and a box for
+ *                                      the person's own answer
  *   POST /internal/permission          {tool_name, input}  → {id}
  *   GET  /internal/permission/<id>?wait=45                 → {decision | null}
  *   GET  /internal/jobs, POST /internal/run-job {id}        (chat turns only)
@@ -82,6 +85,22 @@ export function internalRoutes(bridge: Bridge): Route<unknown>[] {
     ),
     post('secret-run-output', (body, t) => bridge.secretRunOutput(t, str(body.id))),
     post('secret-run-stop', (body, t) => bridge.secretRunStop(t, required(body.id, 'id'))),
+    post('ask', (body, t) => {
+      const options = Array.isArray(body.options)
+        ? body.options.filter((o): o is string => typeof o === 'string' && Boolean(o.trim()))
+        : [];
+      if (options.length < 2 || options.length > 6 || options.some((o) => o.length > 75))
+        throw new HttpError(400, '"options" must be 2 to 6 answers of at most 75 characters');
+      const recommended = typeof body.recommended === 'number' ? body.recommended : 0;
+      if (!Number.isInteger(recommended) || recommended < 0 || recommended >= options.length)
+        throw new HttpError(400, '"recommended" must be the index of one of the options');
+      return bridge.askQuestion(t, {
+        question: required(body.question, 'question').slice(0, 500),
+        options,
+        recommended,
+        reason: str(body.reason)?.slice(0, 300),
+      });
+    }),
     post('file', (body, t) =>
       bridge.sendFile(t, {
         path: required(body.path, 'path'),

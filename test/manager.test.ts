@@ -44,6 +44,8 @@ const ok = (o: Partial<RunOutcome> = {}): RunOutcome => ({
 function setup(
   opts: {
     project?: Project;
+    /** More projects after the first. */
+    others?: Project[];
     outcomes?: RunOutcome[];
     env?: NodeJS.ProcessEnv;
     host?: HostConfig;
@@ -59,7 +61,7 @@ function setup(
   const outcomes = [...(opts.outcomes ?? [])];
   let ids = 0;
   const manager = new SessionManager({
-    projects: [opts.project ?? project()],
+    projects: [opts.project ?? project(), ...(opts.others ?? [])],
     host: opts.host ?? host,
     store,
     chat,
@@ -177,6 +179,37 @@ describe('SessionManager', () => {
 
     expect(chat.stream.text()).toContain('**Answer**');
     expect(chat.stream.titles().at(-1)).toMatch(/^✅ Done · 3s · 1 step · claude-sonnet-5-5$/);
+  });
+
+  it('sends an edited message after the reply before it, putting files back first when asked', async () => {
+    const { calls, manager, store } = setup();
+    await manager.handle(msg('hello'));
+    const rewind = { sessionId: 'sid-1', message: 'u2', at: 'a1', files: true };
+    await manager.handle(msg('hello again', { ts: '100.3', rewind }));
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toMatchObject({
+      args: ['-p', '--resume', 'sid-1', '--rewind-files', 'u2'],
+      standalone: true,
+    });
+    expect(calls[2]?.args.join(' ')).toContain('--resume sid-1 --resume-session-at a1');
+    expect(calls[2]?.prompt).toBe('## Message\n\nhello again');
+    // An edit is never kept for crash recovery: replayed plainly it would land after what it replaced.
+    expect(store.inbox()).toHaveLength(0);
+  });
+
+  it('refuses an edit made on a session the thread has left, and one whose files could not be put back', async () => {
+    const { calls, manager, chat } = setup({
+      outcomes: [ok(), { ...ok(), status: 'error', error: 'not a user message' }],
+    });
+    await manager.handle(msg('hello'));
+    await manager.handle(msg('x', { ts: '100.3', rewind: { sessionId: 'old', message: 'u2', at: 'a1' } }));
+    await manager.handle(
+      msg('y', { ts: '100.4', rewind: { sessionId: 'sid-1', message: 'u2', at: 'a1', files: true } }),
+    );
+    // Neither edit reached Claude: only the first turn and the failed file rewind ran.
+    const turns = calls.filter((c) => !c.prompt.includes('Reply with exactly NONE'));
+    expect(turns.map((c) => c.args.includes('--rewind-files'))).toEqual([false, true]);
+    expect(chat.stream.text()).toContain('not a user message');
   });
 
   it('runs every turn at the host effort level when one is set', async () => {
@@ -496,6 +529,20 @@ describe('SessionManager', () => {
     await second;
   });
 
+  it('"Send now" stops the running turn and runs the message next, without the waiting note', async () => {
+    const { chat, calls, manager } = blocking();
+    const first = manager.handle(msg('long job'));
+    await new Promise((r) => setTimeout(r, 10));
+    const second = manager.handle({ ...msg('do this instead', { ts: '100.2' }), now: true });
+    await first;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(chat.texts().some((t) => t.startsWith('⏳ Noted.'))).toBe(false);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.prompt).toMatch(/^## Message\n\ndo this instead/);
+    await manager.handle(msg('stop', { ts: '100.3' }));
+    await second;
+  });
+
   it('makes a reply wait for a job holding the thread, and stops the job on "stop"', async () => {
     const threads = new Threads();
     const chat = new FakeChat('bot.');
@@ -550,6 +597,45 @@ describe('"Run <id>"', () => {
     expect(started).toEqual([['shop', 'find-jobs', 'U1', { channel: 'web-shop', ts: '100.1' }]]);
     expect(calls).toHaveLength(0);
     expect(chat.texts()).toEqual([]);
+  });
+
+  it('offers "Run in <project>" when only another project has the job, and else asks Claude', async () => {
+    const job = {
+      id: 'review-next',
+      name: 'Review Next',
+      enabled: true,
+      running: false,
+      tz: 'UTC',
+      skills: [],
+      model: 'opus',
+    };
+    const started: unknown[][] = [];
+    const jobs: JobControl = {
+      list: (p) => (p === 'ops' ? [job] : []),
+      trigger: (...args) => {
+        started.push(args);
+        return 'started';
+      },
+    };
+    const ops = { ...project({ name: 'ops', title: 'Ops' }), dir: '/ops' };
+    const { chat, calls, manager } = setup({ jobs, others: [ops] });
+    await manager.handle(msg('Run Review Next'));
+    expect(started).toEqual([]);
+    expect(calls).toHaveLength(0);
+    expect(chat.blockPosts).toHaveLength(1);
+    expect(chat.blockPosts[0]?.text).toBe('🧭 *Review Next* is a job of *Ops*, not shop.');
+    expect(chat.blockPosts[0]?.blocks[1]?.elements).toEqual([
+      expect.objectContaining({
+        action_id: 'tara:move:ops',
+        value: 'ops',
+        text: { type: 'plain_text', text: 'Run in Ops' },
+      }),
+    ]);
+
+    // Inside a conversation it stays a normal message.
+    await manager.handle(msg('run review next', { ts: '100.2' }));
+    expect(chat.blockPosts).toHaveLength(1);
+    expect(calls).toHaveLength(1);
   });
 });
 

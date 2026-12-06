@@ -49,6 +49,7 @@ import {
 import type { Block, ChatPort, IncomingMessage, Logger } from '../sessions/manager.js';
 import { threadKey } from '../sessions/manager.js';
 import { ITEM_STATUSES, type ItemStatus, type Store } from '../store/store.js';
+import { nodeBin } from '../util/node-bin.js';
 import type { SignInResult } from '../vault/sign-in.js';
 import { type Vault, VaultError } from '../vault/vault.js';
 
@@ -148,13 +149,21 @@ export const BRIDGE_PROMPT = `tara tools (tara MCP server):
   Give every card \`handoff\` notes: the decision may be acted on by a fresh session in a new thread (the usual choice once this session is large or long), which has only the card, those notes and the project memory, not this conversation; otherwise this session continues with it. Write them for someone who wasn't here: what to do on each option, with every id, URL, file path, number and command it needs. Leave \`handoff\` out only when the answer must come back to this very session (an OTP or a login in a browser you have open): it then arrives here as your next message, starting with "USER DECISION".
 - Drafts that should go out later (messages, emails, applications, posts) go through \`propose_item\` with the queue that sends them: one card each, approved or edited on the Approvals page, then run at the queue's time. Never send them yourself.
 - Close a waiting card yourself with \`withdraw_card\` (its id from \`list_items\`, and why) whenever it no longer needs the person: they did it themselves, the role or post is gone, it is a duplicate, or a newer card replaces it. No approval is needed to close a card. Never ask them to tap a button just to clear it, and never leave a card they cannot act on.
-- To share a screenshot, PDF, CSV or image, save it inside the project (e.g. .scratch/) and call \`send_file\`.`;
+- To share a screenshot, PDF, CSV or image, save it inside the project (e.g. .scratch/) and call \`send_file\`.
+- When you end your turn with a question whose answer is one of a few choices, also call \`ask_question\` with those choices, the one you recommend and why in one sentence: they become buttons under your reply (the person is usually on a phone), and the one tapped arrives as your next message. Keep the question in your reply too. Decisions before acting stay \`request_approval\` cards.`;
 
 /** Appended when the vault is on (TARA_VAULT_KEY set). */
 export const VAULT_PROMPT = `Saved logins (tara MCP server): when a site in the shared Chrome asks you to sign in, check \`vault_logins\` and, if one fits, call \`vault_sign_in\` before raising a login card; then reload your own tab. Raise the card only when it reports captcha, needs-code, failed or wrong-site, or no login fits. Never ask a person for a password, and never type one yourself.`;
 
 /** Without root actions on the host: a run can still ask a person to run a command for it. */
 export const PRIVILEGED_MANUAL_PROMPT = `Root access (you have no sudo): when something needs root or fails with Permission denied outside your reach, call \`request_privileged\` with \`command\` (the exact shell command a person should run) and end your turn; you continue once they have run it.`;
+
+/**
+ * The `action_id` prefix of a question's answer buttons (`ask_question`); the index follows, or `other`
+ * for the person's own words from the box under them (`ANSWER_OTHER`).
+ */
+export const ANSWER = 'tara:answer:';
+export const ANSWER_OTHER = `${ANSWER}other`;
 
 /** Modes in which Claude never asks, so there is nothing to route to buttons. */
 const NEVER_ASKS: PermissionMode[] = ['bypassPermissions', 'dontAsk'];
@@ -206,6 +215,8 @@ export class Bridge {
 
   private readonly runs = new Map<string, RunContext>();
   private readonly permissions = new Map<string, PendingPermission>();
+  /** Questions already answered (by message ts): a second tap, or a double tap, sends nothing. */
+  private readonly answered = new Set<string>();
   private configDir: string | undefined;
   private readonly now: () => number;
   private readonly newId: () => string;
@@ -232,7 +243,7 @@ export class Bridge {
     const config = {
       mcpServers: {
         tara: {
-          command: process.execPath,
+          command: nodeBin(),
           args: [server],
           env: {
             TARA_API: this.deps.apiUrl,
@@ -431,12 +442,21 @@ export class Bridge {
       throw new BridgeError(400, 'Give either an "action" or a "command"');
     if (input.command) {
       const command = input.command.trim();
+      const move = this.deps.approvals.continueOption(ctx.project.config.name);
+      const run = this.deps.approvals.commandOption();
+      const user = this.deps.privileged?.commandUser;
       return this.deps.approvals
         .requestDecision(ctx, {
           kind: PRIVILEGED_KIND,
-          title: input.title?.trim() || `Run as root: ${command.split('\n')[0]?.slice(0, 100)}`,
-          details: `${reason}\n\nPlease run this on the machine, then continue:\n\`\`\`\n${command}\n\`\`\``,
-          options: ['I ran it, continue', 'Reject'],
+          title: input.title?.trim() || `Run as ${user ?? 'root'}: ${command.split('\n')[0]?.slice(0, 100)}`,
+          details: `${reason}\n\n${
+            run ? `**${run}** runs exactly this:` : 'Please run this on the machine, then continue:'
+          }\n\`\`\`\n${command}\n\`\`\``,
+          // The command the card runs is this read-only field: the seal covers it and nobody edits it.
+          fields: run
+            ? [{ key: 'command', label: 'Command', type: 'textarea', value: command, readOnly: true }]
+            : undefined,
+          options: [...(run ? [run] : []), 'I ran it, continue', ...(move ? [move] : []), 'Reject'],
         })
         .catch(asBridgeError);
     }
@@ -870,8 +890,69 @@ export class Bridge {
     });
   }
 
-  /** Handles a tap on a permission prompt's Allow or Deny (approval cards are decided on the Approvals page). */
+  /** Posts a question with one button per answer (`ask_question`): a tap is sent into the thread as a reply. */
+  async askQuestion(
+    token: string | undefined,
+    input: { question: string; options: string[]; recommended?: number; reason?: string },
+  ): Promise<{ ts: string }> {
+    const ctx = this.run(token);
+    const best = input.recommended ?? 0;
+    const blocks: Block[] = [
+      { type: 'section', text: { type: 'mrkdwn', text: `*❓ ${input.question}*` } },
+      {
+        type: 'context',
+        elements: [
+          {
+            type: 'mrkdwn',
+            text: `⭐ Recommended: *${input.options[best]}*${input.reason ? `. ${input.reason}` : ''}`,
+          },
+        ],
+      },
+      {
+        type: 'actions',
+        elements: input.options.map((option, i) => ({
+          type: 'button',
+          text: { type: 'plain_text', text: i === best ? `⭐ ${option}` : option },
+          action_id: `${ANSWER}${i}`,
+          value: option,
+          ...(i === best && { style: 'primary' }),
+        })),
+      },
+    ];
+    const ts = await this.deps.chat.postBlocks(ctx.channel, ctx.threadTs, `❓ ${input.question}`, blocks);
+    return { ts };
+  }
+
+  /**
+   * A tap on one of a question's answers: the question shows what was chosen (its buttons go), and the
+   * answer continues the thread like a typed reply. Not awaited: the turn it starts can take long.
+   */
+  private async answer(tap: ButtonTap): Promise<void> {
+    if (this.answered.has(tap.messageTs)) return;
+    this.answered.add(tap.messageTs);
+    const threadTs = tap.threadTs ?? tap.messageTs;
+    const asked = this.deps.store
+      .webThread(tap.channel, threadTs)
+      .find((m) => m.ts === tap.messageTs)
+      ?.text.replace(/^❓\s*/, '');
+    await this.deps.chat
+      .update(tap.channel, tap.messageTs, `❓ ${asked ?? 'Question'}: ${tap.value}`, [
+        { type: 'section', text: { type: 'mrkdwn', text: `*❓ ${asked ?? 'Question'}*` } },
+        { type: 'context', elements: [{ type: 'mrkdwn', text: `✅ ${tap.value}` }] },
+      ])
+      .catch((err: Error) => this.deps.log.warn(`could not update the question: ${err.message}`));
+    void this.onDecision?.({
+      channel: tap.channel,
+      threadTs,
+      ts: tap.messageTs,
+      user: tap.user,
+      text: tap.value,
+    }).catch((err: Error) => this.deps.log.warn(`answer in ${tap.channel}:${threadTs}: ${err.message}`));
+  }
+
+  /** Handles a tap on a permission prompt's Allow or Deny, or a question's answer (`ask_question`). */
   async handleButton(tap: ButtonTap): Promise<void> {
+    if (tap.actionId.startsWith(ANSWER)) return this.answer(tap);
     if (tap.actionId !== 'tara:perm:allow' && tap.actionId !== 'tara:perm:deny') return;
     const pending = this.permissions.get(tap.value);
     if (!pending || pending.result) return;

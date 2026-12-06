@@ -10,15 +10,18 @@ import { markdownDoc } from './markdown-doc.js';
  * project, on the dashboard.
  */
 
-const CSS = `<style>
-.crumbs{display:flex;flex-wrap:wrap;gap:4px;font-size:13px;color:var(--text-dim);margin:-8px 0 14px;overflow-wrap:anywhere}
-.crumbs a{text-decoration:none}
-.st{display:inline-grid;place-items:center;min-width:22px;height:20px;padding:0 5px;border-radius:5px;font-size:11.5px;font-weight:700;flex:none}
+/** A change's badge, path and line counts: also on a session's "Files changed" card. */
+const CHANGE_CSS = `.st{display:inline-grid;place-items:center;min-width:22px;height:20px;padding:0 5px;border-radius:5px;font-size:11.5px;font-weight:700;flex:none}
 .st.modified{background:var(--amber-dim);color:var(--amber)}.st.added,.st.untracked{background:var(--green-dim);color:var(--green)}
 .st.deleted,.st.conflict{background:var(--red-dim);color:var(--red)}
 .path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;overflow-wrap:anywhere}.path .dir{color:var(--text-dim)}
 .plus{color:var(--green)}.minus{color:var(--red)}.num{font-size:12.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
-.diff,.src{margin:0;background:var(--bg);border:1px solid var(--border);border-radius:8px;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden}
+`;
+
+const CSS = `<style>
+.crumbs{display:flex;flex-wrap:wrap;gap:4px;font-size:13px;color:var(--text-dim);margin:-8px 0 14px;overflow-wrap:anywhere}
+.crumbs a{text-decoration:none}
+${CHANGE_CSS}.diff,.src{margin:0;background:var(--bg);border:1px solid var(--border);border-radius:8px;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden}
 .diff>div,.src>div{display:grid;grid-template-columns:44px 1fr}
 .diff i,.src i{font-style:normal;text-align:right;padding:0 8px 0 4px;color:var(--text-dim);opacity:.6;user-select:none;border-right:1px solid var(--border)}
 .diff code,.src code{background:none;border:0;border-radius:0;padding:0 8px;font-size:inherit;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
@@ -498,4 +501,49 @@ export function codeSearchPage(
       'File names and text',
     )}${body}`,
   );
+}
+
+/** A file a session's edit tools wrote, with where it sits in the Code page's repos now. */
+export interface SessionEdit {
+  /** Absolute path, as the tool wrote it. */
+  file: string;
+  edits: number;
+  /** The repo it is in, with its path there; undefined when it is in none of them. */
+  repo?: CodeRepo;
+  path?: string;
+  /** The Code page serves it: git lists it, and it isn't ignored or excluded. */
+  shown?: boolean;
+  /** Its uncommitted change now; undefined when it was committed since, or the edits undone. */
+  change?: Change;
+}
+
+/** More files than this: the session's "Files changed" list starts closed. */
+const EDITS_OPEN_UP_TO = 12;
+
+/**
+ * A session's "Files changed" card: each file its edit tools wrote, linked to its diff on the Code
+ * page while it is uncommitted, else to the file. Changes made by Bash or MCP tools aren't known.
+ */
+export function sessionEditsHtml(edits: SessionEdit[]): string {
+  if (!edits.length) return '';
+  const times = (n: number) => `<span class="dim num">${n} ${n === 1 ? 'edit' : 'edits'}</span>`;
+  const row = (e: SessionEdit) => {
+    const where = e.repo && e.path !== undefined ? e.path : e.file;
+    const repo = e.repo ? ` <span class="dim">${esc(e.repo.title)}</span>` : '';
+    const label = `<span class="grow">${pathHtml(where)}${repo}</span>`;
+    if (e.repo && e.path !== undefined && e.change)
+      return `<a class="row" href="${repoUrl(e.repo, 'diff', e.path)}">${stateBadge(e.change)}${label}${counts(e.change)}</a>`;
+    if (e.repo && e.path !== undefined && e.shown)
+      return `<a class="row" href="${repoUrl(e.repo, 'file', e.path)}" title="No uncommitted change: committed, or the edits were undone"><span class="st done">✓</span>${label}${times(e.edits)}</a>`;
+    const why = e.repo
+      ? 'Ignored by git (or hidden from the Code page)'
+      : 'Not in a repo the Code page shows';
+    return `<div class="row" title="${why}"><span class="st">·</span>${label}${times(e.edits)}</div>`;
+  };
+  const open = edits.length <= EDITS_OPEN_UP_TO;
+  const pending = edits.filter((e) => e.change).length;
+  const sub = `${edits.length} ${edits.length === 1 ? 'file' : 'files'}${pending ? ` · ${pending} not committed` : ''}`;
+  const note =
+    'From the edit tools; files changed by shell commands are on the <a href="/code">Code</a> page.';
+  return `<style>${CHANGE_CSS}.st.done{background:var(--green-dim);color:var(--green)}</style><details class="card spaced edits"${open ? ' open' : ''}><summary class="title">Files changed <span class="dim">${sub}</span></summary><div class="todo">${edits.map(row).join('')}</div><div class="dim sub">${note}</div></details>`;
 }

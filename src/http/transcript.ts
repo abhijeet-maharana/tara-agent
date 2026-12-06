@@ -6,8 +6,21 @@ import { describeTool } from '../runner/stream.js';
 
 /** One readable step of a Claude Code session. */
 export type TranscriptEntry =
-  | { kind: 'user'; time?: string; text: string }
+  | {
+      kind: 'user';
+      time?: string;
+      text: string;
+      /** The message's id in the transcript: the session page's Edit names it (`POST /sessions/<id>/edit`). */
+      uuid?: string;
+      /**
+       * The reply an edit of this message resumes after (`--resume-session-at`): the last assistant
+       * message before it. Unset on the first message, whose edit starts a fresh session.
+       */
+      resumeAt?: string;
+    }
   | { kind: 'assistant'; time?: string; text: string }
+  /** A background task Claude started (Bash or an agent in the background) ended: its one-line summary. */
+  | { kind: 'notice'; time?: string; text: string; failed?: boolean; toolUseId?: string }
   | {
       kind: 'tool';
       time?: string;
@@ -17,7 +30,14 @@ export type TranscriptEntry =
       input: string;
       result?: string;
       isError?: boolean;
+      /** The file an edit tool (Write, Edit, MultiEdit, NotebookEdit) wrote. */
+      file?: string;
+      /** Started in the background (`run_in_background`): a notice with its id says when it ended. */
+      background?: boolean;
     };
+
+/** Tools that write a file named in their input; other writes (Bash, MCP tools) can't be told apart. */
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 
 const MAX_TOOL_TEXT = 6_000;
 
@@ -48,6 +68,46 @@ function resultText(content: unknown): string {
   return '';
 }
 
+/** A `<task-notification>` message's summary and whether the task failed; undefined for any other text. */
+function taskNotice(text: string): { text: string; failed?: boolean; toolUseId?: string } | undefined {
+  const block = /^\s*<task-notification>([\s\S]*?)<\/task-notification>/.exec(text)?.[1];
+  if (block === undefined) return undefined;
+  const tag = (name: string) =>
+    new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(block)?.[1]?.trim() || undefined;
+  const status = tag('status');
+  const failed = status !== undefined && !/^completed$/i.test(status);
+  const toolUseId = tag('tool-use-id');
+  return {
+    text: tag('summary') ?? `Background task ${status ?? 'ended'}`,
+    ...(failed && { failed }),
+    ...(toolUseId && { toolUseId }),
+  };
+}
+
+/**
+ * The records of the conversation as it stands. A transcript is a tree: each record names its parent
+ * (`parentUuid`; `logicalParentUuid` across a compaction), and an edited message (`--resume-session-at`)
+ * starts a new branch while the old one stays in the file. The newest record is on the live branch, so
+ * its ancestors are kept, in file order. A transcript without ids (older ones) is kept whole.
+ */
+function activeBranch(records: Json[]): Json[] {
+  const byId = new Map<string, Json>();
+  let leaf: Json | undefined;
+  for (const r of records)
+    if (typeof r.uuid === 'string') {
+      byId.set(r.uuid, r);
+      leaf = r;
+    }
+  if (!leaf) return records;
+  const live = new Set<Json>();
+  for (let r: Json | undefined = leaf; r && !live.has(r); ) {
+    live.add(r);
+    const parent: unknown = r.parentUuid ?? r.logicalParentUuid;
+    r = typeof parent === 'string' ? byId.get(parent) : undefined;
+  }
+  return records.filter((r) => typeof r.uuid !== 'string' || live.has(r));
+}
+
 /**
  * The conversation in a Claude Code transcript (JSONL): prompts, replies, and each tool call with
  * its result. Internal records (request shapes, attachments, thinking, sub-agent sidechains, meta
@@ -56,19 +116,41 @@ function resultText(content: unknown): string {
 export function parseTranscript(jsonl: string): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   const tools = new Map<string, Extract<TranscriptEntry, { kind: 'tool' }>>();
-  for (const line of jsonl.split('\n')) {
-    let e: unknown;
-    try {
-      e = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!isObject(e) || e.isSidechain || e.isMeta || !isObject(e.message)) continue;
+  const records = activeBranch(
+    jsonl.split('\n').flatMap((line) => {
+      try {
+        const e: unknown = JSON.parse(line);
+        return isObject(e) && !e.isSidechain ? [e] : [];
+      } catch {
+        return [];
+      }
+    }),
+  );
+  // The last assistant message so far: where an edit of the next prompt resumes.
+  let lastReply: string | undefined;
+  for (const e of records) {
+    if (e.isMeta || !isObject(e.message)) continue;
     const time = typeof e.timestamp === 'string' ? e.timestamp : undefined;
     const content = e.message.content;
+    const uuid = typeof e.uuid === 'string' ? e.uuid : undefined;
+    const prompt = (text: string) =>
+      entries.push({
+        kind: 'user',
+        time,
+        text,
+        ...(uuid && { uuid }),
+        ...(lastReply && { resumeAt: lastReply }),
+      });
+    if (e.type === 'assistant' && uuid) lastReply = uuid;
     if (e.type === 'user') {
+      // Claude Code tells the model a background task ended with a raw XML block: show its summary instead.
+      const note = typeof content === 'string' ? taskNotice(content) : undefined;
+      if (note) {
+        entries.push({ kind: 'notice', time, ...note });
+        continue;
+      }
       if (typeof content === 'string') {
-        entries.push({ kind: 'user', time, text: content });
+        prompt(content);
         continue;
       }
       for (const c of Array.isArray(content) ? content : []) {
@@ -80,7 +162,7 @@ export function parseTranscript(jsonl: string): TranscriptEntry[] {
             tool.isError = c.is_error === true;
           }
         } else if (c.type === 'text' && typeof c.text === 'string') {
-          entries.push({ kind: 'user', time, text: c.text });
+          prompt(c.text);
         }
       }
     } else if (e.type === 'assistant') {
@@ -90,6 +172,9 @@ export function parseTranscript(jsonl: string): TranscriptEntry[] {
           entries.push({ kind: 'assistant', time, text: c.text });
         } else if (c.type === 'tool_use') {
           const name = typeof c.name === 'string' ? c.name : 'tool';
+          const input = isObject(c.input) ? c.input : {};
+          const target = input.file_path ?? input.notebook_path;
+          const file = EDIT_TOOLS.has(name) && typeof target === 'string' && target ? target : undefined;
           const tool = {
             kind: 'tool' as const,
             time,
@@ -97,6 +182,8 @@ export function parseTranscript(jsonl: string): TranscriptEntry[] {
             name,
             summary: describeTool(name, c.input),
             input: cap(JSON.stringify(c.input ?? {}, null, 2)),
+            ...(file && { file }),
+            ...(input.run_in_background === true && { background: true }),
           };
           tools.set(tool.id, tool);
           entries.push(tool);
@@ -105,6 +192,31 @@ export function parseTranscript(jsonl: string): TranscriptEntry[] {
     }
   }
   return entries;
+}
+
+/** Background tasks Claude started that have not ended yet (no notice names them). */
+export function openBackgroundTools(
+  entries: TranscriptEntry[],
+): Array<Extract<TranscriptEntry, { kind: 'tool' }>> {
+  const ended = new Set(entries.flatMap((e) => (e.kind === 'notice' && e.toolUseId ? [e.toolUseId] : [])));
+  return entries.flatMap((e) =>
+    e.kind === 'tool' && e.background && !e.isError && !ended.has(e.id) ? [e] : [],
+  );
+}
+
+/**
+ * The files a session's edit tools wrote, most recently edited first, with how many edits each got.
+ * Failed edits don't count.
+ */
+export function editedFiles(entries: TranscriptEntry[]): Array<{ file: string; edits: number }> {
+  const seen = new Map<string, number>();
+  for (const e of entries) {
+    if (e.kind !== 'tool' || !e.file || e.isError) continue;
+    const n = seen.get(e.file) ?? 0;
+    seen.delete(e.file);
+    seen.set(e.file, n + 1);
+  }
+  return [...seen].reverse().map(([file, edits]) => ({ file, edits }));
 }
 
 /**

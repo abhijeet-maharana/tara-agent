@@ -19,10 +19,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 const TOOL = fileURLToPath(new URL('../deploy/release/tara-release.mjs', import.meta.url));
 
 /** Runs the tool without blocking this process (the fake service's health server must keep answering). */
-function tool(config: string, args: string[], spec: object = {}) {
+function tool(config: string, args: string[], spec: object = {}, env: Record<string, string> = {}) {
   return new Promise<{ code: number; out: string }>((resolve) => {
     const p = spawn(process.execPath, ['--no-warnings', TOOL, ...args], {
-      env: { PATH: process.env.PATH, TARA_RELEASE_CONFIG: config },
+      env: { PATH: process.env.PATH, TARA_RELEASE_CONFIG: config, ...env },
     });
     let out = '';
     p.stdout.on('data', (d) => (out += d));
@@ -153,4 +153,42 @@ describe('tara-release', () => {
     const cmd = await tool(config, ['new', 'shop'], { check: ['typecheck; rm -rf /'] });
     expect(cmd.out).toContain('Not an npm script name');
   });
+
+  it('reports the outcome to the chat thread that started a drained deploy', async () => {
+    const base = realpathSync(mkdtempSync(path.join(tmpdir(), 'tara-release-')));
+    const reports: Array<{ thread: string; text: string }> = [];
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        if (req.url === '/threads/message') reports.push(JSON.parse(body));
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{"idle":true}');
+      });
+    });
+    await new Promise<void>((r) => server?.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const config = path.join(base, 'services.json');
+    const tokenFile = path.join(base, 'token.env');
+    writeFileSync(tokenFile, 'TARA_ADMIN_TOKEN=t\n');
+    writeFileSync(
+      config,
+      JSON.stringify({
+        services: { agent: { base, restart: ['true'], health: `${url}/health`, drain: { url, tokenFile } } },
+      }),
+    );
+    const spec = { app: 'app' };
+    const made = await tool(config, ['new', 'agent'], spec);
+    mkdirSync(path.join(made.out.trim(), 'app'), { recursive: true });
+    writeFileSync(path.join(made.out.trim(), 'app', 'package.json'), '{}');
+    const id = path.basename(made.out.trim());
+
+    const res = await tool(config, ['activate', 'agent', id], spec, {
+      TARA_THREAD: 'web-admin:1796540045.900000',
+    });
+    expect(res.code).toBe(0);
+    expect(res.out).toContain('reported to web-admin:1796540045.900000');
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.thread).toBe('web-admin:1796540045.900000');
+    expect(reports[0]?.text).toContain(`✓ agent ${id} is live and healthy`);
+  }, 30_000);
 });

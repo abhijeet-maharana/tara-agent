@@ -1,7 +1,9 @@
 import type { IncomingMessage } from 'node:http';
+import path from 'node:path';
 import type { QueueConfig } from '../../config/schema.js';
+import type { Task } from '../../runner/activity.js';
 import { threadKey } from '../../sessions/manager.js';
-import type { ItemStatus } from '../../store/store.js';
+import type { ItemStatus, SessionState } from '../../store/store.js';
 import { dayKey } from '../../util/time.js';
 import { isWebChannel } from '../../web/chat.js';
 import { type ApprovalsTab, approvalsPage, ITEMS_LIMIT, isNotice, unlockPage } from '../approvals.js';
@@ -14,16 +16,22 @@ import {
   codeRepoPage,
   codeSearchPage,
   codeTreePage,
+  type SessionEdit,
+  sessionEditsHtml,
 } from '../code.js';
 import { FREQUENT_MS, type ServerContext } from '../context.js';
 import {
   anchor,
   type DashboardContext,
+  doneBars,
   errorPage,
   homeParts,
   type JobView,
   jobsPage,
+  jobsViewParam,
   jobWeeks,
+  type LiveCard,
+  lastLine,
   modelUses,
   runHref,
   runPage,
@@ -40,8 +48,14 @@ import { loadQuotes, pickQuote } from '../quotes.js';
 import { remindersPage } from '../reminders-page.js';
 import { makeRoute, type Route, type RouteRequest } from '../router.js';
 import { isDayKey, schedulePage } from '../schedule.js';
-import { BUTTONS_SCRIPT, isPickNote, threadNotes, threadPage } from '../thread.js';
-import { firstPrompt, splitMessage } from '../transcript.js';
+import { BUTTONS_SCRIPT, isPickNote, threadNotes, threadPage, threadQuestions } from '../thread.js';
+import {
+  editedFiles,
+  firstPrompt,
+  openBackgroundTools,
+  splitMessage,
+  type TranscriptEntry,
+} from '../transcript.js';
 import { vaultPage } from '../vault-page.js';
 
 /** A dashboard page: its HTML, or undefined to fall through to the JSON API of the same path. */
@@ -81,11 +95,53 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       }));
     });
 
-  const sessionsList = ({ url }: RouteRequest, ctx: DashboardContext) => {
+  /** A live run's page: its session; a job step (a session of its own, no thread) links to its job. */
+  const liveHref = (t: Task) =>
+    t.thread
+      ? `/t/${encodeURIComponent(t.thread.channel)}/${encodeURIComponent(t.thread.ts)}`
+      : t.jobId
+        ? `/jobs#${anchor({ project: t.project, id: t.jobId })}`
+        : undefined;
+
+  /** The Sessions page's "Running now" board: each running run, the cards its thread waits on, what else needs you. */
+  const liveBoardData = async (project?: string) => {
+    const waiting = store
+      .items({ statuses: ['pending', 'uncertain'], limit: ITEMS_LIMIT })
+      .filter((i) => !isNotice(i));
+    const runs = (options.activity?.tasks() ?? [])
+      .filter((t) => t.status === 'running' && (!project || t.project === project))
+      .map((t): LiveCard => {
+        const step = t.steps.at(-1);
+        return {
+          kind: t.kind,
+          project: t.project,
+          title: t.title,
+          jobId: t.jobId,
+          href: liveHref(t),
+          startedAt: t.startedAt,
+          step: step && { text: step.text, state: step.state, at: step.at },
+          stepCount: t.stepCount,
+          said: lastLine(t.text),
+          cards: waiting
+            .filter((i) => t.thread && i.channel === t.thread.channel && i.threadTs === t.thread.ts)
+            .map((i) => i.title),
+        };
+      });
+    const attention = await c.glance.attentionNow();
+    const urgent = (attention?.items ?? []).filter(
+      (i) => i.tier === 'urgent' && i.kind !== 'approval',
+    ).length;
+    return { runs, needs: { cards: waiting.length, urgent } };
+  };
+
+  const sessionsList = async ({ req, url }: RouteRequest, ctx: DashboardContext) => {
     const project = url.searchParams.get('project') || undefined;
     const kindParam = url.searchParams.get('kind');
     const kind = kindParam === 'job' || kindParam === 'chat' ? kindParam : undefined;
-    const total = store.sessionsCount({ project, kind });
+    const state: SessionState = url.searchParams.get('state') === 'done' ? 'done' : 'active';
+    const count = (s: SessionState) => store.sessionsCount({ project, kind, state: s });
+    const counts = { active: count('active'), done: count('done') };
+    const total = counts[state];
     const pages = Math.max(1, Math.ceil(total / SESSIONS_PAGE));
     const pageNo = Math.min(pages, Math.max(1, Math.floor(Number(url.searchParams.get('page')) || 1)));
     // Threads with a run working in them, and the job when it is one (its run isn't recorded yet).
@@ -97,6 +153,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
     const sessions = store.sessionsOverview({
       project,
       kind,
+      state,
       limit: SESSIONS_PAGE,
       offset: (pageNo - 1) * SESSIONS_PAGE,
     });
@@ -113,13 +170,65 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       ctx,
       sessions,
       c.jobNames(namesOf(ctx)),
-      { project, kind },
-      { preview: c.preview, runningThreads, now: now(), page: { at: pageNo, of: pages, total } },
+      { project, kind, state },
+      {
+        preview: c.preview,
+        runningThreads,
+        now: now(),
+        page: { at: pageNo, of: pages, total },
+        counts,
+        canTap: c.canDecide(req),
+        live: state === 'active' ? await liveBoardData(project) : undefined,
+      },
     );
   };
 
   /** A session's page: its transcript, live steps while it runs, its files and a reply box. */
-  const sessionView = (req: IncomingMessage, ctx: DashboardContext, id: string): string => {
+  /**
+   * The files a session's edit tools wrote, each with its repo on the Code page and its uncommitted
+   * change now. A repo that can't be read leaves its files without a change.
+   */
+  const sessionEdits = async (entries: TranscriptEntry[] | undefined): Promise<SessionEdit[]> => {
+    const edited = entries ? editedFiles(entries) : [];
+    if (!edited.length) return [];
+    const readers = code?.readers ?? [];
+    const inRepo = (file: string) =>
+      readers
+        .filter((r) => file.startsWith(`${path.resolve(r.repo.dir)}${path.sep}`))
+        .sort((a, b) => b.repo.dir.length - a.repo.dir.length)[0];
+    const located = edited.map((e) => ({ ...e, reader: inRepo(path.resolve(e.file)) }));
+    // Each repo's changes, and the files git serves (not ignored or excluded), so a link never 404s.
+    const states = new Map(
+      await Promise.all(
+        [...new Set(located.flatMap((e) => (e.reader ? [e.reader] : [])))].map(
+          async (r) =>
+            [
+              r,
+              {
+                changes: (await r.status().catch(() => undefined))?.changes ?? [],
+                files: new Set(await r.files().catch(() => [])),
+              },
+            ] as const,
+        ),
+      ),
+    );
+    return located.map(({ file, edits, reader }) => {
+      if (!reader) return { file, edits };
+      const rel = path.relative(path.resolve(reader.repo.dir), path.resolve(file)).split(path.sep).join('/');
+      const state = states.get(reader);
+      const change = state?.changes.find((c) => c.path === rel);
+      return {
+        file,
+        edits,
+        repo: reader.repo,
+        path: rel,
+        shown: Boolean(state?.files.has(rel)),
+        ...(change && { change }),
+      };
+    });
+  };
+
+  const sessionView = async (req: IncomingMessage, ctx: DashboardContext, id: string): Promise<string> => {
     const session = store.sessionsOverview({ sessionId: id, limit: 1 })[0];
     // Its latest run, even when the session's thread was cleared (a silent job run).
     const run = store.latestSessionRun(id) ?? session?.lastRun;
@@ -153,14 +262,32 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
           return { message: (first && splitMessage(first)?.message) ?? first, reply: run?.output };
         })
         .catch(() => undefined);
-    const notes =
-      key && onDashboard
-        ? {
-            html: threadNotes(store.webThread(channel, key.slice(at + 1)), canTap, now()),
-            script: canTap ? BUTTONS_SCRIPT : undefined,
-          }
-        : undefined;
+    // Opening a thread reads it. Done (Active → Done) is the owner's tap; the page links to the next active one.
+    if (key) store.markRead([key], now());
+    // The one after this in the Active list's order, wrapping to the top: taking the first other one
+    // would bounce between the top two (often both running) and never reach the rest.
+    const actives = key ? store.sessionsOverview({ state: 'active' }) : [];
+    const here = actives.findIndex((s) => s.threadKey === key);
+    const next = here < 0 ? actives[0] : (actives[here + 1] ?? (here > 0 ? actives[0] : undefined));
+    const active = Boolean(session?.active);
+    const left = store.activeCount() - (active ? 1 : 0);
+    const thread = key && onDashboard ? store.webThread(channel, key.slice(at + 1)) : undefined;
+    const notes = thread
+      ? {
+          html: threadNotes(thread, canTap, now()),
+          questions: threadQuestions(thread, canTap, now()),
+          script: canTap ? BUTTONS_SCRIPT : undefined,
+        }
+      : undefined;
     return sessionPage(ctx, session, id, entries, {
+      done: key
+        ? doneBars(key, {
+            active,
+            next: next && `/sessions/${encodeURIComponent(next.sessionId)}`,
+            left,
+            canTap: c.canDecide(req),
+          })
+        : undefined,
       notes,
       jobName,
       run,
@@ -170,6 +297,20 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       canRename: Boolean(session) && c.canDecide(req),
       voice: Boolean(options.transcribe),
       files,
+      edits: sessionEditsHtml(await sessionEdits(entries)),
+      // A chat's scratch folder is named by its session id, a job run's by the session's scratch id.
+      background: project
+        ? {
+            tasks:
+              options.background?.(
+                project,
+                jobId ?? 'chat',
+                (jobId && key && store.getSession(key)?.scratchId) || id,
+              ) ?? [],
+            tools: running && entries ? openBackgroundTools(entries) : [],
+            now: now(),
+          }
+        : undefined,
     });
   };
 
@@ -191,12 +332,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
         project: t.project,
         title: t.title,
         jobId: t.jobId,
-        // Its session; a job step (a session of its own, no thread) links to its job.
-        href: t.thread
-          ? `/t/${encodeURIComponent(t.thread.channel)}/${encodeURIComponent(t.thread.ts)}`
-          : t.jobId
-            ? `/jobs#${anchor({ project: t.project, id: t.jobId })}`
-            : undefined,
+        href: liveHref(t),
       }));
     return homeParts(ctx, {
       live,
@@ -460,7 +596,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
         ctx,
         jobViews(ctx).map((j) => ({ ...j, week: weeks.get(`${j.project}:${j.id}`) })),
         at,
-        url.searchParams.get('view') === 'on-demand' ? 'ondemand' : 'list',
+        jobsViewParam(url.searchParams.get('view')),
       );
     }),
     route('GET /runs/:id', ({ params }, ctx) => {

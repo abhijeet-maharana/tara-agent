@@ -49,11 +49,29 @@ function project(): Project {
   };
 }
 
-async function setup() {
+/** A helper whose command cards can run as `owner`, recording the commands instead of using sudo. */
+class CommandHelper extends Privileged {
+  ran: string[] = [];
+  override async runCommand(command: string) {
+    this.ran.push(command);
+    const ok = !command.includes('fail');
+    return { ok, exitCode: ok ? 0 : 2, command, output: ok ? 'done' : 'nope' };
+  }
+}
+
+async function setup(opts: { commandUser?: boolean } = {}) {
   const p = project();
   const chat = new FakeChat('ts');
   const store = new Store(':memory:');
-  const privileged = helper(ACTIONS);
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'tara-priv-')), 'privileged.json');
+  writeFileSync(file, JSON.stringify({ actions: ACTIONS }));
+  const privileged = opts.commandUser
+    ? new CommandHelper(
+        [process.execPath, HELPER],
+        { PATH: process.env.PATH, TARA_PRIV_CONFIG: file },
+        { user: 'owner', shell: ['/bin/zsh', '-lc'] },
+      )
+    : helper(ACTIONS);
   await privileged.load();
   let n = 0;
   const now = () => Date.parse('2026-10-26T08:30:00Z');
@@ -234,6 +252,38 @@ describe('request_privileged', () => {
     expect(chats[0]?.text).toContain('Ran `/bin/echo restarted`');
   });
 
+  it('a command card with Run as <user> runs exactly its command and continues the run with the output', async () => {
+    const { bridge, store, approvals, privileged, chats, token } = await setup({ commandUser: true });
+    const r = await bridge.requestPrivileged(token(), {
+      command: 'brew install ffmpeg',
+      reason: 'ffmpeg is missing',
+    });
+    expect(r).toEqual({ id: 'id1', options: ['Run as owner', 'I ran it, continue', 'Reject'] });
+    expect(store.getItem('id1')?.title).toBe('Run as owner: brew install ffmpeg');
+    // The command is a read-only field: an edit on the Approvals page can't change what runs.
+    await approvals.decide('id1', { option: 'Run as owner', by: 'U1', fields: { command: 'rm -rf /' } });
+    expect((privileged as CommandHelper).ran).toEqual(['brew install ffmpeg']);
+    expect(store.getItem('id1')).toMatchObject({ status: 'done', result: 'brew install ffmpeg: exit 0\ndone' });
+    expect(chats[0]?.text).toContain('USER DECISION on "Run as owner: brew install ffmpeg": Run as owner');
+    expect(chats[0]?.text).toContain('Ran `brew install ffmpeg` as owner: exit 0.');
+  });
+
+  it('a failed command says so; I ran it and Reject run nothing', async () => {
+    const { bridge, store, approvals, privileged, chats, token } = await setup({ commandUser: true });
+    const t = token();
+    await bridge.requestPrivileged(t, { command: 'make fail', reason: 'r' });
+    await approvals.decide('id1', { option: 'Run as owner', by: 'U1' });
+    expect(store.getItem('id1')?.status).toBe('failed');
+    expect(chats[0]?.text).toContain('`make fail` FAILED as owner (exit 2)');
+
+    await bridge.requestPrivileged(t, { command: 'echo a', reason: 'r' });
+    await approvals.decide('id2', { option: 'I ran it, continue', by: 'U1' });
+    await bridge.requestPrivileged(t, { command: 'echo b', reason: 'r' });
+    await approvals.decide('id3', { option: 'Reject', by: 'U1' });
+    expect((privileged as CommandHelper).ran).toEqual(['make fail']);
+    expect(bridge.prompt()).toContain('**Run as owner** button runs exactly that command');
+  });
+
   it('mentions the actions in the system prompt, or only the manual way without a helper', async () => {
     const { bridge } = await setup();
     expect(bridge.prompt()).toContain('`restart-shop`: Restart the shop server');
@@ -290,6 +340,28 @@ describe('sessions API for a person fixing a run', () => {
           text: 'Fixed the permissions, retry',
         },
       ]);
+      // By thread key (tara-release reporting a deploy back to the chat that started it).
+      const byKey = url.replace(/\/sessions\/.*/, '/threads/message');
+      const report = JSON.stringify({ thread: 'C1:100.1', text: 'Deploy report: live' });
+      expect((await fetch(byKey, { method: 'POST', body: report })).status).toBe(403);
+      const sentByKey = await fetch(byKey, {
+        method: 'POST',
+        body: report,
+        headers: { 'x-tara-admin': 'admin-key' },
+      });
+      expect(await sentByKey.json()).toEqual({ ok: true, threadKey: 'C1:100.1' });
+      expect(sent.at(-1)).toEqual({
+        channel: 'C1',
+        threadTs: '100.1',
+        ts: '100.1',
+        user: 'admin',
+        text: 'Deploy report: live',
+      });
+      const badKey = JSON.stringify({ thread: 'nokey', text: 'x' });
+      expect(
+        (await fetch(byKey, { method: 'POST', body: badKey, headers: { 'x-tara-admin': 'admin-key' } }))
+          .status,
+      ).toBe(400);
       const list = await fetch(url.replace(/\/sessions\/.*/, '/sessions?project=shop'));
       expect(((await list.json()) as { sessions: unknown[] }).sessions).toHaveLength(1);
     } finally {

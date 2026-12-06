@@ -93,7 +93,39 @@ export interface SessionOverview extends SessionRow {
   jobId?: string;
   /** Its name (thread_titles), when it has one. */
   title?: string;
+  /** On the Sessions page's Active tab: a run ended or a message came in since it was last marked done. */
+  active: boolean;
+  /** A run ended in its thread since the owner last opened it. */
+  unread: boolean;
 }
+
+/** Sessions on the Active tab, or on the Done tab. */
+export type SessionState = 'active' | 'done';
+
+/** Runs that count as something to read: not learning turns, not checks that found nothing to do. */
+const COUNTED = `x.kind != 'learn' AND x.status NOT IN ('silent', 'skipped') AND x.started_at >= ?`;
+
+/** SQL for when session `s` was last marked done (0: never). */
+const DONE_AT = 'COALESCE((SELECT d.done_at FROM thread_done d WHERE d.thread_key = s.thread_key), 0)';
+
+/**
+ * SQL for "session `s` is on the Active tab": since it was marked done, a counted run in its thread ended,
+ * or a message came into its thread (the owner's reply, a run starting to answer, a card, a file), or it
+ * has no run yet (a first turn still going, or stopped by a restart) and was used since. Takes
+ * `ACTIVE_ARGS` parameters, each the start of the window.
+ */
+const ACTIVE = `(EXISTS (SELECT 1 FROM runs x WHERE x.thread_key = s.thread_key AND ${COUNTED} AND x.ended_at > ${DONE_AT})
+  OR EXISTS (SELECT 1 FROM web_messages w
+    WHERE w.channel = substr(s.thread_key, 1, instr(s.thread_key, ':') - 1)
+      AND w.thread_ts = substr(s.thread_key, instr(s.thread_key, ':') + 1)
+      AND w.created_at >= ? AND w.created_at > ${DONE_AT})
+  OR (NOT EXISTS (SELECT 1 FROM runs x WHERE x.thread_key = s.thread_key) AND s.updated_at >= ?
+    AND s.updated_at > ${DONE_AT}))`;
+const ACTIVE_ARGS = 3;
+
+/** SQL for "a counted run in session `s`'s thread ended after the owner last opened it". */
+const UNREAD = `EXISTS (SELECT 1 FROM runs x WHERE x.thread_key = s.thread_key AND ${COUNTED}
+  AND x.ended_at > COALESCE((SELECT r.read_at FROM thread_reads r WHERE r.thread_key = s.thread_key), 0))`;
 
 export type HealthStatus = 'ok' | 'warn' | 'bad';
 
@@ -560,7 +592,30 @@ const MIGRATIONS = [
   // The CLI's latest usage report (every window with its share and reset time), so a restart doesn't
   // blank the 7-day window and the reset times on the home page and the glance until the next run.
   `CREATE TABLE claude_usage (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, at INTEGER NOT NULL);`,
+  // Unread (the Inbox's Unread list): when the owner last read each thread. A run that ends later makes
+  // it unread. Everything that ran before this table existed starts out read.
+  `CREATE TABLE thread_reads (thread_key TEXT PRIMARY KEY, read_at INTEGER NOT NULL);
+   INSERT INTO thread_reads (thread_key, read_at)
+     SELECT thread_key, MAX(ended_at) FROM runs WHERE thread_key IS NOT NULL GROUP BY thread_key;`,
+  // Done (the Sessions page's Active and Done tabs): when the owner last marked each thread done. A run that
+  // ends later brings it back to Active. What was read when this came in starts out done.
+  `CREATE TABLE thread_done (thread_key TEXT PRIMARY KEY, done_at INTEGER NOT NULL);
+   INSERT INTO thread_done (thread_key, done_at) SELECT thread_key, read_at FROM thread_reads;`,
 ];
+
+/** A thread with a run the owner hasn't read: how many such runs, and the latest. */
+export interface UnreadThread {
+  threadKey: string;
+  /** Runs that ended since the thread was last read. */
+  runs: number;
+  lastRun: StoredRun;
+  /** The job that ran in the thread, if any (a chat-only thread has none). */
+  jobId?: string;
+  title?: string;
+}
+
+/** How far back unread and Active look: older threads drop off both (and are deleted soon after). */
+export const UNREAD_DAYS = 30;
 
 /** A browser that asked for Web Push notifications (its PushSubscription). */
 export interface PushSubscriptionRow {
@@ -1000,24 +1055,32 @@ export class Store {
       project?: string;
       sessionId?: string;
       kind?: 'job' | 'chat';
+      state?: SessionState;
       limit?: number;
       offset?: number;
     } = {},
   ): SessionOverview[] {
     const { where, args } = this.sessionFilter(opts);
+    const since = this.now() - UNREAD_DAYS * 86_400_000;
     const rows = this.db
       .prepare(
         `SELECT s.thread_key, s.project, s.session_id, s.model, s.started, s.harness, s.created_at, s.updated_at,
            (SELECT COUNT(*) FROM runs x WHERE x.thread_key = s.thread_key) AS turns,
            (SELECT id FROM runs x WHERE x.thread_key = s.thread_key AND x.kind != 'learn' ORDER BY x.started_at DESC LIMIT 1) AS last_run_id,
            (SELECT job_id FROM runs x WHERE x.thread_key = s.thread_key AND x.job_id IS NOT NULL ORDER BY x.started_at LIMIT 1) AS job_id,
-           (SELECT title FROM thread_titles t WHERE t.thread_key = s.thread_key) AS title
+           (SELECT title FROM thread_titles t WHERE t.thread_key = s.thread_key) AS title,
+           ${ACTIVE} AS active,
+           ${UNREAD} AS unread
          FROM sessions s ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-         ORDER BY COALESCE((SELECT MAX(x.started_at) FROM runs x WHERE x.thread_key = s.thread_key), s.updated_at) DESC
+         ORDER BY MAX(
+           COALESCE((SELECT MAX(x.started_at) FROM runs x WHERE x.thread_key = s.thread_key), s.updated_at),
+           COALESCE((SELECT MAX(w.created_at) FROM web_messages w
+             WHERE w.channel = substr(s.thread_key, 1, instr(s.thread_key, ':') - 1)
+               AND w.thread_ts = substr(s.thread_key, instr(s.thread_key, ':') + 1)), 0)) DESC
          LIMIT ? OFFSET ?`,
       )
-      .all(...args, opts.limit ?? 200, opts.offset ?? 0) as Record<string, unknown>[];
-    return rows.map((r) => ({
+      .all(...Array(ACTIVE_ARGS + 1).fill(since), ...args, opts.limit ?? 200, opts.offset ?? 0);
+    return (rows as Record<string, unknown>[]).map((r) => ({
       threadKey: r.thread_key as string,
       project: r.project as string,
       sessionId: r.session_id as string,
@@ -1030,6 +1093,8 @@ export class Store {
       lastRun: r.last_run_id ? this.getRun(r.last_run_id as number) : undefined,
       jobId: (r.job_id as string | null) ?? undefined,
       title: (r.title as string | null) ?? undefined,
+      active: r.active === 1,
+      unread: r.unread === 1,
     }));
   }
 
@@ -1059,7 +1124,7 @@ export class Store {
   }
 
   /** How many sessions `sessionsOverview` would list without a limit (for its pages). */
-  sessionsCount(opts: { project?: string; kind?: 'job' | 'chat' } = {}): number {
+  sessionsCount(opts: { project?: string; kind?: 'job' | 'chat'; state?: SessionState } = {}): number {
     const { where, args } = this.sessionFilter(opts);
     return (
       this.db
@@ -1069,7 +1134,12 @@ export class Store {
   }
 
   /** A session is a job's when a run of a job happened in its thread; otherwise a chat. */
-  private sessionFilter(opts: { project?: string; sessionId?: string; kind?: 'job' | 'chat' }) {
+  private sessionFilter(opts: {
+    project?: string;
+    sessionId?: string;
+    kind?: 'job' | 'chat';
+    state?: SessionState;
+  }) {
     const where: string[] = [];
     const args: (string | number)[] = [];
     if (opts.project) {
@@ -1084,6 +1154,11 @@ export class Store {
       where.push(
         `${opts.kind === 'chat' ? 'NOT ' : ''}EXISTS (SELECT 1 FROM runs x WHERE x.thread_key = s.thread_key AND x.job_id IS NOT NULL)`,
       );
+    if (opts.state) {
+      where.push(`${opts.state === 'done' ? 'NOT ' : ''}${ACTIVE}`);
+      const since = this.now() - UNREAD_DAYS * 86_400_000;
+      args.push(...Array(ACTIVE_ARGS).fill(since));
+    }
     return { where, args };
   }
 
@@ -1107,6 +1182,10 @@ export class Store {
     // Dashboard threads go with their sessions' history (their files are swept by web/chat.ts).
     this.db.prepare('DELETE FROM web_messages WHERE updated_at < ?').run(before);
     this.db.prepare('DELETE FROM health_events WHERE at < ?').run(before);
+    // A read mark from before the Unread list's window covers nothing it shows.
+    const marks = Math.min(before, this.now() - UNREAD_DAYS * 86_400_000);
+    this.db.prepare('DELETE FROM thread_reads WHERE read_at < ?').run(marks);
+    this.db.prepare('DELETE FROM thread_done WHERE done_at < ?').run(marks);
     // Machine samples are small (one row per 5 min) and answer capacity questions over months, so
     // they are kept as long as runs. Log lines are only read for weeks; a month is plenty.
     this.db.prepare('DELETE FROM host_samples WHERE at < ?').run(before);
@@ -1203,6 +1282,104 @@ export class Store {
       .get(threadKey, threadKey) as { turns: number; last_at: number | null; context: number | null };
     if (!row.turns || row.last_at === null) return undefined;
     return { turns: row.turns, lastAt: row.last_at, contextTokens: row.context ?? undefined };
+  }
+
+  /**
+   * Threads with a run that ended after the owner last read them, newest first: chats and job runs alike,
+   * not learning turns or runs whose check found nothing to do (no model ran, nothing to read).
+   */
+  unreadThreads(limit = 100): UnreadThread[] {
+    const rows = this.db
+      .prepare(
+        `SELECT r.thread_key, COUNT(*) AS n, MAX(r.id) AS last_id,
+           (SELECT job_id FROM runs x WHERE x.thread_key = r.thread_key AND x.job_id IS NOT NULL
+             ORDER BY x.started_at DESC LIMIT 1) AS job_id,
+           (SELECT title FROM thread_titles t WHERE t.thread_key = r.thread_key) AS title
+         FROM runs r LEFT JOIN thread_reads t ON t.thread_key = r.thread_key
+         WHERE r.thread_key IS NOT NULL AND r.kind != 'learn' AND r.status NOT IN ('silent', 'skipped')
+           AND r.started_at >= ? AND r.ended_at > COALESCE(t.read_at, 0)
+         GROUP BY r.thread_key ORDER BY MAX(r.ended_at) DESC LIMIT ?`,
+      )
+      .all(this.now() - UNREAD_DAYS * 86_400_000, limit) as Array<{
+      thread_key: string;
+      n: number;
+      last_id: number;
+      job_id: string | null;
+      title: string | null;
+    }>;
+    return rows.flatMap((r) => {
+      const lastRun = this.getRun(r.last_id);
+      if (!lastRun) return [];
+      return [
+        {
+          threadKey: r.thread_key,
+          runs: r.n,
+          lastRun,
+          ...(r.job_id && { jobId: r.job_id }),
+          ...(r.title && { title: r.title }),
+        },
+      ];
+    });
+  }
+
+  /** How many threads `unreadThreads` would list (with none, the unread notification is closed). */
+  unreadCount(): number {
+    return (
+      this.db
+        .prepare(
+          `SELECT COUNT(DISTINCT r.thread_key) AS n
+           FROM runs r LEFT JOIN thread_reads t ON t.thread_key = r.thread_key
+           WHERE r.thread_key IS NOT NULL AND r.kind != 'learn' AND r.status NOT IN ('silent', 'skipped')
+             AND r.started_at >= ? AND r.ended_at > COALESCE(t.read_at, 0)`,
+        )
+        .get(this.now() - UNREAD_DAYS * 86_400_000) as { n: number }
+    ).n;
+  }
+
+  /** When the owner last read a thread (opened it, or marked it read). */
+  threadReadAt(threadKey: string): number | undefined {
+    return (
+      this.db.prepare('SELECT read_at FROM thread_reads WHERE thread_key = ?').get(threadKey) as
+        | { read_at: number }
+        | undefined
+    )?.read_at;
+  }
+
+  /** How many threads are on the Sessions page's Active tab (its sidebar badge and the app icon's count). */
+  activeCount(): number {
+    const since = this.now() - UNREAD_DAYS * 86_400_000;
+    return (
+      this.db
+        .prepare(`SELECT COUNT(DISTINCT s.thread_key) AS n FROM sessions s WHERE ${ACTIVE}`)
+        .get(...Array(ACTIVE_ARGS).fill(since)) as {
+        n: number;
+      }
+    ).n;
+  }
+
+  /** Marks threads done (and read) as of `at`: a later run or message brings them back to Active. */
+  markDone(threadKeys: string[], at = this.now()): void {
+    const mark = this.db.prepare(
+      `INSERT INTO thread_done (thread_key, done_at) VALUES (?, ?)
+       ON CONFLICT(thread_key) DO UPDATE SET done_at = MAX(done_at, excluded.done_at)`,
+    );
+    for (const k of threadKeys) mark.run(k, at);
+    this.markRead(threadKeys, at);
+  }
+
+  /** Moves threads back to Active (their runs of the last 30 days count again). */
+  markNotDone(threadKeys: string[]): void {
+    const drop = this.db.prepare('DELETE FROM thread_done WHERE thread_key = ?');
+    for (const k of threadKeys) drop.run(k);
+  }
+
+  /** Marks threads read as of `at`: what ends later is unread again. */
+  markRead(threadKeys: string[], at = this.now()): void {
+    const mark = this.db.prepare(
+      `INSERT INTO thread_reads (thread_key, read_at) VALUES (?, ?)
+       ON CONFLICT(thread_key) DO UPDATE SET read_at = MAX(read_at, excluded.read_at)`,
+    );
+    for (const k of threadKeys) mark.run(k, at);
   }
 
   runsSince(since: number): StoredRun[] {
@@ -2242,6 +2419,17 @@ export class Store {
   skippedAttention(): Set<string> {
     const rows = this.db.prepare('SELECT key FROM skipped_attention').all() as Array<{ key: string }>;
     return new Set(rows.map((r) => r.key));
+  }
+
+  /** When a push key was sent, if it was. */
+  pushedAt(key: string): number | undefined {
+    return (this.db.prepare('SELECT at FROM push_sent WHERE key = ?').get(key) as { at: number } | undefined)
+      ?.at;
+  }
+
+  /** Sets when a push key was sent (a repeating one, such as the unread digest). */
+  setPushed(key: string, at: number): void {
+    this.db.prepare('INSERT OR REPLACE INTO push_sent (key, at) VALUES (?, ?)').run(key, at);
   }
 
   /** Forgets pushed keys older than `before`: an item still open by then is pushed once more. */

@@ -30,6 +30,8 @@ import {
   buildHandoffPrompt,
   buildJobPrompt,
   type DecidedCard,
+  decidedCardPost,
+  decisionResultPost,
   decisionWithCard,
   failedReply,
   identityPrompt,
@@ -226,6 +228,8 @@ export async function runJob(
   const lessons: LearnRequest[] = [];
   /** What the job's gate printed, when it let the run through: kept on the run. */
   let gateOutput: string | undefined;
+  /** Acting on a decision: this run's new thread, linked from the earlier one when the run ends. */
+  let decisionUrl: string | undefined;
   const record = (status: JobStatus, extra: Partial<RunRecord> = {}) => {
     store.recordRun({
       kind: 'job',
@@ -239,6 +243,19 @@ export async function runJob(
     });
     log.info(`[${project.config.name}] job ${job.id} ${status} in ${formatDuration(now() - startedAt)}`);
     onDone?.(status, extra.toolCalls);
+    // The earlier thread ends with what happened here, so it reads as finished without opening this one.
+    if (trigger.kind === 'decision')
+      chat
+        .post(
+          trigger.from.channel,
+          trigger.from.threadTs,
+          decisionResultPost(
+            trigger.card.title,
+            { status, output: extra.output, error: extra.error },
+            decisionUrl,
+          ),
+        )
+        .catch((err: Error) => log.warn(`could not post the result in the earlier thread: ${err.message}`));
     return status;
   };
 
@@ -316,12 +333,9 @@ export async function runJob(
     const origin = from && store.getSession(threadKey(from.channel, from.threadTs));
     if (trigger.kind === 'decision' && from) {
       const here = deps.threadUrl?.(channel, rootTs);
+      decisionUrl = here;
       const there = deps.threadUrl?.(from.channel, from.threadTs);
-      await chat.post(
-        channel,
-        rootTs,
-        `📝 *${trigger.card.title}*${there ? ` · <${there}|earlier session>` : ''}`,
-      );
+      await chat.post(channel, rootTs, decidedCardPost(trigger.card, there));
       await chat
         .post(
           from.channel,

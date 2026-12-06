@@ -6,6 +6,7 @@ import path from 'node:path';
 import { parseStatus } from '../code/repo.js';
 import type { HostConfig, Project } from '../config/schema.js';
 import { signalGroup } from '../runner/as-user.js';
+import { nodeBin } from '../util/node-bin.js';
 
 /**
  * Secret runs (host `secretRuns`): commands a chat run may start with secrets it never sees, like a dev
@@ -344,7 +345,7 @@ export class SecretRuns {
       ...plan.env,
     };
     const launch = (this.opts.launch ?? this.sudoLaunch)(
-      [process.execPath, '-e', SECRET_EXEC, '--', ...plan.argv],
+      [nodeBin(), '-e', SECRET_EXEC, '--', ...plan.argv],
       plainEnv,
     );
     const child = spawn(launch.bin, launch.args, {

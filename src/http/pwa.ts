@@ -35,7 +35,8 @@ function offlinePage(agentName: string): string {
 }
 
 /**
- * The service worker: shows pushed notifications (src/web/push.ts) and opens their page on a tap, and
+ * The service worker: shows pushed notifications (src/web/push.ts) and opens their page on a tap, puts
+ * the Sessions page's Active count on the app icon, and
  * shows the offline page when a page can't load. Nothing is cached: every page is read fresh.
  */
 export function serviceWorker(agentName: string): string {
@@ -50,6 +51,8 @@ self.addEventListener('fetch', (e) => {
 self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch { d = { title: e.data && e.data.text() }; }
+  // The Active count goes on the app icon.
+  if (typeof d.count === 'number') try { self.navigator.setAppBadge?.(d.count); } catch {}
   // Every push must show a notification (Safari ends the subscription otherwise).
   e.waitUntil(self.registration.showNotification(d.title || NAME, {
     body: d.body || '',

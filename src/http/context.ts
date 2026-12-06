@@ -6,11 +6,12 @@ import type { Project, QueueConfig } from '../config/schema.js';
 import type { RateLimit } from '../runner/stream.js';
 import { threadKey } from '../sessions/manager.js';
 import { addDays, midnight } from '../util/time.js';
+import { type ImageUpload, parseImages } from '../web/images.js';
 import { ITEMS_LIMIT, isNotice } from './approvals.js';
 import { type DashboardContext, type HomeUsage, jobState, tabbed } from './dashboard.js';
 import { Glance, type NextRun } from './glance.js';
 import { ADMIN_COOKIE, adminCookieValue, cookie, localAddress, sameSecret } from './guards.js';
-import { DAY_MS, HttpError } from './io.js';
+import { DAY_MS, HttpError, str } from './io.js';
 import { MAX_RUNS_PER_DAY, type PlanJob, planDay } from './schedule.js';
 import type { HttpOptions } from './server.js';
 import { firstPromptOf, readTranscript } from './transcript.js';
@@ -133,7 +134,8 @@ export function serverContext(options: HttpOptions) {
   const transcript = (id: string, dir?: string) => {
     const dirs = dir ? [dir] : projects.map((p) => p.dir);
     for (const d of dirs) {
-      const entries = readTranscript(d, id, undefined, options.readAs);
+      const own = options.runUserFor?.(d);
+      const entries = readTranscript(d, id, own?.configDir, own?.readAs ?? options.readAs);
       if (entries) return entries;
     }
     return undefined;
@@ -145,7 +147,10 @@ export function serverContext(options: HttpOptions) {
     const known = previews.get(sessionId);
     if (known !== undefined) return known;
     const dir = project(projectName)?.dir;
-    const found = dir ? firstPromptOf(dir, sessionId, undefined, options.readAs) : undefined;
+    const own = dir ? options.runUserFor?.(dir) : undefined;
+    const found = dir
+      ? firstPromptOf(dir, sessionId, own?.configDir, own?.readAs ?? options.readAs)
+      : undefined;
     if (found !== undefined) {
       if (previews.size >= 5000) previews.clear(); // transcripts are kept 14 days: far fewer sessions
       previews.set(sessionId, found);
@@ -340,6 +345,7 @@ export function serverContext(options: HttpOptions) {
       vault: Boolean(options.vault),
       data: dash.projects.some((p) => p.config.dataUrl),
       unhealthy: options.health ? redChecks().length : undefined,
+      active: options.store.activeCount(),
     };
   };
 
@@ -356,6 +362,25 @@ export function serverContext(options: HttpOptions) {
     now,
     log: options.log,
   });
+
+  /** A chat box's attached images (`images` of the body, src/web/images.ts), or 400. */
+  const images = (v: unknown): ImageUpload[] => {
+    let list: ImageUpload[];
+    try {
+      list = parseImages(v);
+    } catch (err) {
+      throw new HttpError(400, (err as Error).message);
+    }
+    if (list.length && !options.images) throw new HttpError(404, 'Images are not set up here');
+    return list;
+  };
+  /** A chat box's text, or 400; with images and no words, a line asking Claude to look at them. */
+  const messageText = (v: unknown, imageCount: number): string => {
+    const text = str(v)?.slice(0, 20_000);
+    if (text) return text;
+    if (imageCount) return imageCount === 1 ? 'See the attached image.' : 'See the attached images.';
+    throw new HttpError(400, '"text" is required');
+  };
 
   return {
     options,
@@ -385,5 +410,7 @@ export function serverContext(options: HttpOptions) {
     codeReader,
     searchAll,
     pageContext,
+    images,
+    messageText,
   };
 }

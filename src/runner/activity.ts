@@ -52,8 +52,11 @@ export const MAX_STEPS = 40;
 const MAX_TEXT = 4000;
 /** Finished tasks kept for tabs that open later. */
 const KEEP_DONE = 12;
-/** Changes inside a run are sent at most this often; start and end go out at once. */
-const FLUSH_MS = 500;
+/**
+ * Changes inside a run are sent at most this often; start and end go out at once. Short, so a session
+ * page streaming them (`GET /sessions/<id>/events`) shows the reply as it is written.
+ */
+const FLUSH_MS = 150;
 
 /** Removes things that look like secrets from text shown on screen: keys, tokens, passwords in URLs. */
 export function redact(text: string): string {

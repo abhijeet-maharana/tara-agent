@@ -124,5 +124,7 @@ if (noActivate) {
   console.log(`Not activated. Later: ${local ? '' : `ssh ${host} `}tara-release activate ${name} ${id}  (with the spec on stdin)`);
   process.exit(0);
 }
-const act = onHost(`tara-release activate ${name} ${id}`, spec, true);
+// From a tara-agent chat: tara-release reports the outcome back to its thread (ssh doesn't pass the env).
+const thread = /^[A-Za-z0-9._-]+:[0-9.]+$/.test(process.env.TARA_THREAD ?? '') ? `TARA_THREAD='${process.env.TARA_THREAD}' ` : '';
+const act = onHost(`${thread}tara-release activate ${name} ${id}`, spec, true);
 process.exit(act.status ?? 1);

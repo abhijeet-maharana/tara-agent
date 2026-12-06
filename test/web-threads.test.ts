@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Project } from '../src/config/schema.js';
+import { threadNotes, threadQuestions } from '../src/http/thread.js';
 import type { RunOptions, RunOutcome } from '../src/runner/run.js';
 import { Scheduler } from '../src/scheduler/scheduler.js';
 import { SessionManager } from '../src/sessions/manager.js';
 import { Threads } from '../src/sessions/threads.js';
-import { Store } from '../src/store/store.js';
+import { Store, type WebMessage } from '../src/store/store.js';
 import { WebChat, webChannel } from '../src/web/chat.js';
 import { testHost } from './fakes.js';
 
@@ -265,5 +266,94 @@ describe('sessions list pages', () => {
     expect(store.sessionsOverview({ limit: 2, offset: 4 }).map((s) => s.sessionId)).toEqual(['s1']);
     expect(store.sessionsCount({ kind: 'job' })).toBe(3);
     expect(store.sessionsOverview({ kind: 'chat' }).map((s) => s.sessionId)).toEqual(['s4', 's2']);
+  });
+});
+
+describe('questions on a session page', () => {
+  const question = (createdAt: number, tapped = false) =>
+    ({
+      id: 1,
+      channel: 'web-shop',
+      threadTs: '1.0',
+      ts: '2.0',
+      kind: 'blocks',
+      text: '❓ Which plan?',
+      data: [
+        { type: 'section', text: { type: 'mrkdwn', text: '*❓ Which plan?*' } },
+        ...(tapped
+          ? []
+          : [
+              {
+                type: 'actions',
+                elements: [{ type: 'button', action_id: 'tara:answer:0', value: 'Small', text: 'Small' }],
+              },
+            ]),
+      ],
+      createdAt,
+      updatedAt: createdAt,
+    }) as WebMessage;
+  const said = (createdAt: number) =>
+    ({
+      id: 2,
+      channel: 'web-shop',
+      threadTs: '1.0',
+      ts: '3.0',
+      kind: 'text',
+      user: 'dashboard',
+      text: 'hi',
+      createdAt,
+      updatedAt: createdAt,
+    }) as WebMessage;
+
+  it('shows an open question by the reply box, not with the posts at the top', () => {
+    const thread = [said(1), question(2)];
+    expect(threadQuestions(thread, true, 3)).toContain('data-tap="tara:answer:0"');
+    expect(threadQuestions(thread, true, 3)).toContain('class="answer-other"');
+    expect(threadQuestions(thread, false, 3)).not.toContain('answer-other');
+    expect(threadNotes(thread, true, 3)).not.toContain('Which plan');
+  });
+
+  it('folds a question once tapped, or once the person typed a reply instead', () => {
+    expect(threadQuestions([question(2, true)], true, 3)).toBe('');
+    expect(threadQuestions([question(2), said(3)], true, 4)).toBe('');
+    expect(threadNotes([question(2), said(3)], true, 4)).toContain('Posts in this thread (1)');
+  });
+});
+
+describe('approval cards on a session page', () => {
+  const card = (decided: boolean) =>
+    ({
+      id: 3,
+      channel: 'web-shop',
+      threadTs: '1.0',
+      ts: '4.0',
+      kind: 'blocks',
+      text: 'Approval needed: Cut bids',
+      data: [
+        { type: 'markdown', text: '**🟡 Approval needed: Cut bids**' },
+        ...(decided
+          ? []
+          : [
+              {
+                type: 'actions',
+                elements: [
+                  { type: 'button', action_id: 'tara:approval:0:continue', value: 'id1', text: 'Approve' },
+                  { type: 'button', action_id: 'tara:approval:1:continue', value: 'id1', text: 'Reject' },
+                ],
+              },
+            ]),
+      ],
+      createdAt: 2,
+      updatedAt: 2,
+    }) as WebMessage;
+
+  it("shows a waiting card's options to tap at the top, and folds it once decided", () => {
+    const open = threadNotes([card(false)], true, 3);
+    expect(open).toContain('data-tap="tara:approval:0:continue" data-value="id1"');
+    expect(open).toContain('href="/approvals"');
+    expect(open).not.toContain('Posts in this thread');
+    expect(threadNotes([card(false)], false, 3)).toContain('Unlock this browser');
+    expect(threadNotes([card(true)], true, 3)).toContain('Posts in this thread (1)');
+    expect(threadNotes([card(true)], true, 3)).not.toContain('data-tap');
   });
 });

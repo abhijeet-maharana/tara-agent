@@ -13,6 +13,7 @@ It is TypeScript source (no build step): run the service with `tsx`, or bundle i
 | `@tara-agent/kit` | Everything below |
 | `@tara-agent/kit/http` | `HttpError`, `handle` (JSON routes), `tailnetOnly`, `writeGuard`, `hostAndOrigin`, `adminCookie` (person-only routes), `clientIp`, `uiPrefix` |
 | `@tara-agent/kit/tara` | `taraClient` (`ask`, `propose`, `runJob`, `jobs`, `call`), `taraThread`, `TaraError` |
+| `@tara-agent/kit/log-time` | Import first in the entry file: every console line starts with its ISO time, so the Health → Logs page can place it |
 | `@tara-agent/kit` only | `openDb` (SQLite, WAL, numbered migrations from `<repo>/.tara/db/migrations`), `DataApi` and `loadTables` (the data API behind the dashboard's Data tab and the agents' data tools) |
 
 The subpaths don't load `node:sqlite`, so a service on older Node type definitions can use them. A TypeScript project with `"moduleResolution": "node"` ignores package `exports`; map the subpaths for types:

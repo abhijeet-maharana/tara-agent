@@ -162,6 +162,49 @@ server.registerTool(
 );
 
 server.registerTool(
+  'ask_question',
+  {
+    title: 'Ask with answer buttons',
+    description:
+      'When you end your turn with a question whose answer is one of a few choices, call this with the choices: ' +
+      'they show as buttons under your reply in this thread, and the one the person taps arrives as your next ' +
+      'message (they can also type their own answer in a box under them). Mark the answer you recommend ' +
+      'and say why in one sentence. Keep the question in your reply as well. Not for decisions ' +
+      'before acting (money, data, publishing, messages to others): those are request_approval cards. After ' +
+      'calling it, END YOUR TURN.',
+    inputSchema: {
+      question: z.string().min(1).max(500).describe('The question, short, e.g. "Which plan should I build?"'),
+      options: z
+        .array(z.string().min(1).max(75))
+        .min(2)
+        .max(6)
+        .describe('The answers, each a short button label'),
+      recommended: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe('Index in `options` of the answer you recommend (default 0, the first)'),
+      reason: z
+        .string()
+        .min(1)
+        .max(300)
+        .describe('One short sentence: why you recommend that answer (shown with it)'),
+    },
+  },
+  async (args) => {
+    try {
+      await api('/internal/ask', args);
+      return text(
+        'Question posted with answer buttons. End your turn now: the answer arrives as your next message.',
+      );
+    } catch (err) {
+      return text(`Could not post the question: ${(err as Error).message}`, true);
+    }
+  },
+);
+
+server.registerTool(
   'request_privileged',
   {
     title: 'Ask for something only root can do',
@@ -181,7 +224,7 @@ server.registerTool(
         .string()
         .max(2000)
         .optional()
-        .describe('Only when no action fits: the exact shell command a person should run'),
+        .describe('Only when no action fits: the exact shell command to run'),
       reason: z
         .string()
         .min(1)
@@ -196,7 +239,9 @@ server.registerTool(
       if (r.ran) return text(r.result ?? '', !r.ok);
       return text(
         'Approval card posted (Approvals page and this thread). Stop now: end your turn. The decision, and the ' +
-          "command's output if it ran, arrives as your next message.",
+          "action's output if it ran, arrives as your next message. A `command` card runs its command only when your " +
+          'instructions say it has a "Run as <user>" button; otherwise the person runs it themselves (or, if the card ' +
+          'offers it, continues the work in another project), so tell them which.',
       );
     } catch (err) {
       return text(`Could not ask for it: ${(err as Error).message}`, true);

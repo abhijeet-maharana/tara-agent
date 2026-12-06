@@ -24,6 +24,8 @@ Every setting tara-agent reads, plus the job conventions, approval tools, queues
 | `claude.chatTimeoutMinutes` | `20` | Time limit per chat turn |
 | `claude.effort` | model's default | `--effort` for every run: `low`, `medium`, `high`, `xhigh` or `max`. A job's own `effort` wins |
 | `claude.runAs` | none | Run Claude and pre-run scripts as this OS user through sudo ([split users](security.md#split-users-approvals)) |
+| `claude.runAsFor` | none | Project folder → OS user its runs go as instead of `claude.runAs`, e.g. a full-access project as the owner's account ([projects that run as another user](security.md#projects-that-run-as-another-user)) |
+| `claude.continueIn` | none | A project (by name, usually one in `claude.runAsFor`) where a "run this yourself" card can carry on: the card gets **Continue in <project>**, which starts a chat there with the card and the session that raised it (read as data, never resumed) and marks the old thread done ([security](security.md#projects-that-run-as-another-user)) |
 | env `TARA_CLAUDE_OAUTH_TOKEN_FILE` | none | A file holding a `claude setup-token` token the runs log in with instead of the run user's login file; needed on macOS, where logins live in a keychain services can't open. Readable by tara-agent's user only; each run gets the token through a pipe on fd 3 (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`; the CLI reads none from an open file), never in its environment. The file's modification time is the token's start: the Health page warns from 30 days before its 1-year end (an urgent push once the check turns red) |
 | `agy.bin` | `agy` | Antigravity CLI path, for [agy jobs](#agy-jobs). Under `claude.runAs` the run user's install, e.g. `/home/tara/.local/bin/agy` (macOS: `/Users/tara/.local/bin/agy`) |
 | `stateDir` | `~/.local/state/tara-agent` | SQLite database, and default home of scratch and job data folders |
@@ -43,18 +45,21 @@ Every setting tara-agent reads, plus the job conventions, approval tools, queues
 | `github` | none | Projects whose runs may open pull requests: a list of `{project, repo, base}` (`repo` is `owner/name`, `base` defaults to `main`). Token: `TARA_GITHUB_TOKEN` in tara-agent's env, never given to a run. Runs get `start_pull_request` (a fresh copy of `base`, or of the PR's branch, in a temp folder) and `open_pull_request` (commit, push to `<agentName>/<name>`, open or update the PR). No merges, no force pushes, no `.github/`, env or key files ([pull requests](security.md#pull-requests)). They also get `read_ci_job` (read-only: a job's failed steps and log excerpt; the token needs **Actions** read) ([CI jobs](security.md#ci-jobs)) |
 | `secretRuns` | off | Commands a chat run may start with secrets it never sees: `user`, `home`, and per project a values `file` and `commands` (`description`, `run`, `cwd`, `keys`, `args`, `input`, `background`, `timeoutMinutes`, `env`). See [secret runs](security.md#secret-runs) |
 | `privileged.command` | off | Root actions a run may ask for through the root-owned helper `deploy/tara-priv.mjs`, usually `["sudo", "-n", "/usr/local/sbin/tara-priv"]` ([privileged actions](security.md#privileged-actions)) |
+| `privileged.commandUser` | unset | A free-form `command` card gets **Run as <user>**: approving it runs the exact command as this OS user through sudo and continues the run with its output ([privileged actions](security.md#privileged-actions)) |
+| `privileged.commandShell` | `["/bin/sh", "-lc"]` | The shell and flags such a command runs in, the command last |
 | `http` | `127.0.0.1:4100` | Local API and dashboard (`enabled`, `bind`, `port`, `allowFrom`). Set `TARA_HTTP_TOKEN` to require a bearer token (open a page once with `?token=…` to sign a browser in). The MCP tools need it enabled |
 | `http.allowFrom` | `127.0.0.0/8`, `::1/128` | CIDR ranges allowed to connect. Transcripts hold everything Claude saw, so keep this to a trusted network, e.g. add `100.64.0.0/10` and `fd7a:115c:a1e0::/48` for Tailscale |
-| `http.hosts` | none | Extra host names the dashboard is opened by, when `bind` is beyond localhost. IP addresses, `localhost`, one-word names (`jarvis`), Tailscale names (`*.ts.net`) and the host of `dashboardUrl` always work; a request whose Host is any other name is refused (it stops DNS-rebinding pages). Add a LAN name like `jarvis.home.lan` here |
+| `http.hosts` | none | Extra host names the dashboard is opened by, when `bind` is beyond localhost. IP addresses, `localhost`, one-word names (`desk`), Tailscale names (`*.ts.net`) and the host of `dashboardUrl` always work; a request whose Host is any other name is refused (it stops DNS-rebinding pages). Add a LAN name like `desk.home.lan` here |
+| `http.decisionsFromLocal` | `false` | Take chat and decisions from the machine tara-agent runs on, to try it on one computer. Normally refused there, so a Claude run can't approve its own drafts; with this on, a run as the same user can. Logs a warning at start. Turn it off once you use a phone or split users ([split users](security.md#split-users-approvals)) |
 | `http.fallback` | none | URL that receives every request tara-agent doesn't serve, passed through unchanged. Useful when taking over a port from another service |
 | `http.tls` | off | Also serve HTTPS on `port` (default `4443`) with `cert` and `key` files, e.g. from `tailscale cert`. The certificate is re-read when its file changes, so renewing it needs no restart. `tls.appPort`: the HTTPS twin of `http.appPort` |
 | `http.appPort` | off | Serve project apps shown as tabs (`/app/<name>/…`) on this port, another origin than the dashboard, so an app's pages can't use your unlocked browser to decide cards. The frame follows the app's address through a small script the proxy adds to its HTML pages. Old `/app/…` links on the dashboard's port are sent on. An app that decided cards from its own pages (`fetch('/items/<id>/decide')`) can't any more ([project tabs](security.md#project-tabs)) |
 | `trusted` | none | Settings of a project that only the host config may set, keyed by its repo path as listed in `projects`: any of `permissionMode`, `billing`, `systemPromptFile`, `dashboardUrl`, `healthUrl`, `keepTabsUrl`, `approvals`, `reminders`, plus `executorUrls` (the only URLs its queues may send to). For a listed project those keys come from here only; the repo's values are ignored and shown on the Health page when they differ ([pinned project settings](security.md#pinned-project-settings)) |
 | `http.quietHours` | `23:00`–`07:00` | `{from, to}` in local `HH:MM`, sent in `GET /glance` as `quiet`: desk panels such as the macOS desk widget hold their notifications then |
 | `code` | on, the projects | The Code page: `repos` (`path`, `gitDir`, `title`, `askIn`) and `exclude` globs never shown (default `.env*`, `*.pem`, `*.key`). See [code-view.md](code-view.md) |
-| `push` | off | Web Push for the dashboard installed as an app ([Installed app](#installed-app)): `{subject}` (`mailto:you@example.com` or an `https://` URL; push services such as Apple's need it). A notification for each new `urgent` item of `/attention` only, held during `http.quietHours`. The VAPID keys are made on first start in `<stateDir>/vapid.json` |
+| `push` | off | Web Push for the dashboard installed as an app ([Installed app](#installed-app)): `{subject}` (`mailto:you@example.com` or an `https://` URL; push services such as Apple's need it). A notification for each new `urgent` item of `/attention`, and one for what is unread that replaces itself: `unread` `all` (default: a chat's reply 45 s after it is done unless its page is open, job results at most every `unreadEveryMinutes`, default 120), `chats` (replies only) or `off`. All held during `http.quietHours`. The VAPID keys are made on first start in `<stateDir>/vapid.json` |
 | `attention` | GitHub on, nothing urgent | What needs you (`GET /attention`): `github` (your open PRs and review requests through `gh`, logged in as the user tara-agent runs as) and `urgent` rules that put a failing job in the urgent tier: `{consecutiveFailures: 3}` or `{job: "project/jobId"}` |
-| `health` | on, every 5 min | The Health page (see [Dashboard](#dashboard)): `enabled`, `intervalMinutes`, `stuckMinutes` (180: a run going longer is stuck), `failingAfter` (3: failures in a row that turn a job red), `diskWarnPercent` / `diskBadPercent` (85 / 95; macOS 80 / 95), `logUnits` (services whose warnings and errors the Logs view shows. Linux: systemd units, and tara-agent's user must read the journal: `sudo usermod -aG systemd-journal <user>`. macOS: launchd labels, read from `logDir`/`<label>.log`, default `/Library/Logs/tara-agent`) |
+| `health` | on, every 5 min | The Health page (see [Dashboard](#dashboard)): `enabled`, `intervalMinutes`, `stuckMinutes` (180: a run going longer is stuck), `failingAfter` (3: failures in a row that turn a job red), `diskWarnPercent` / `diskBadPercent` (85 / 95; macOS 80 / 95), `logUnits` (services whose warnings and errors the Logs view shows. Linux: systemd units, and tara-agent's user must read the journal: `sudo usermod -aG systemd-journal <user>`. macOS: launchd labels, read from `logDir`/`<label>.log`, default `/Library/Logs/tara-agent`; lines need an ISO time at the start, which `import '@tara-agent/kit/log-time'` adds) |
 
 ## Project config
 
@@ -113,7 +118,7 @@ A fuller file:
 | Key | Default | Meaning |
 |---|---|---|
 | `skill` | required | The job's skill: its instructions, id and name |
-| `cron` | none | Cron expression (5 or 6 fields). Leave it out for a job a queue runs (its `executor`) or an **on-demand** job, listed on the Jobs page's **On demand** tab and started only with **Run now** there, `POST /jobs/<project>/<id>/run`, or by asking in chat (`run_job`) |
+| `cron` | none | Cron expression (5 or 6 fields). Leave it out for a job a queue runs (its `executor`) or an **on-demand** job, listed on the Jobs page's **All** and **On demand** tabs and started only with **Run now** there, `POST /jobs/<project>/<id>/run`, or by asking in chat (`run_job`) |
 | `tz` | file-level `tz`, else host `timezone` | Timezone of `cron` |
 | `harness` | `claude` | The CLI the job runs on: `claude`, or `agy` ([agy jobs](#agy-jobs)) |
 | `model` | `sonnet` | Model for this job (for `agy`, an id from `agy models`, e.g. `gemini-4-hydrogen-high`) |
@@ -169,7 +174,7 @@ Check yesterday's late orders in that output and summarise them. On STATUS: FAIL
 
 Every run happens in a **dashboard thread** of its project (`web-<project>`). Its first message is `Run <name>`, and everything else (status, the answer, cards, notes, learning notes) follows in that thread. The name is always in title case: a kebab-case id is never shown raw (`code-question` → `Run Code Question`; two jobs sharing a name → their ids, e.g. `Run Pnl 2`). Things that aren't job runs follow the same rule: a Code-page question opens a `Run Code Question` thread, a reminder a `Run Reminder` thread. An invalid jobs file opens no thread: it is in the logs and on the dashboard. A card a project server raises **for a run** (the run called the server) goes in that run's thread too: the server passes the run's `TARA_THREAD` as `thread` to `POST /items` or `POST /items/ask`. Cards a project server raises on its own (drafts, `POST /items/ask` questions and notices, no `thread`) are not runs: they wait on the Approvals page only. Once the agent has to act on one (a decision on a question, a revise, a note from the page), a `Run <Kind>` thread opens for it (e.g. `Run Decision`, `Run Replies`) with the card's title as its first reply; its outcome follows there. A chat started in a thread of cards is told which cards it holds.
 
-1. **Start.** At cron time the scheduler opens a `Run <job name>` thread (the skill's words capitalised, e.g. `Run Google Analytics`) and starts the run there. Run now, `run_job`, queues, decisions on cards and scheduled tasks open one too. A `run <job name>` typed in the Inbox gets its own thread; typed as a reply in a session, the run happens in that thread.
+1. **Start.** At cron time the scheduler opens a `Run <job name>` thread (the skill's words capitalised, e.g. `Run Google Analytics`) and starts the run there. Run now, `run_job`, queues, decisions on cards and scheduled tasks open one too. A `run <job name>` typed in the Inbox gets its own thread; typed as a reply in a session, the run happens in that thread. Typed in a project without that job, when exactly one other project has it, it gets a **Run in &lt;project&gt;** button that asks it there.
 2. **Claude** runs the job's skill section (its scripts first, as the section says), streaming into the thread.
 3. **The reply**: the part before a `---` line is the headline on the status line (the thread's first reply), the rest goes in the thread. A short reply with no `---` is all headline: it shows only on the status line, not again in the thread.
    - Nothing to report: a one-line `✅ …` reply. Claude's whole reply always goes in the thread, even a one-liner, so you can see what it checked. An empty reply shows "🔇 nothing to report" and a `🔇 Claude finished without a written reply` line in the thread; the thread and session stay, so you can ask why.
@@ -180,8 +185,8 @@ Other rules:
 
 - **Every slot runs at most once**, even across restarts. A job added while tara-agent was down doesn't run for past slots.
 - **Watching live:** the run's session page (Sessions, or the Inbox's "Running now" line and runs list) shows its steps and text live, then the whole transcript, the files it sent, and a **Reply** box (an unlocked browser) that continues the session. A run that replies nothing keeps its thread, with the steps it took, its session, a `🔇 … · nothing to report` status line and a line saying Claude wrote no reply.
-- **Results:** shown on the run's page and in the Inbox's **Runs** list (*needs you*, *failed* or *done*). A single run sends no notification. A job failing over and over (host `attention.urgent`) becomes an urgent item, which is pushed.
-- **Cards** a run leaves wait on the Approvals page. They also show in the run's thread with a **Decide on Approvals** link.
+- **Results:** shown on the run's page, on the Sessions page's **Active** tab until you mark it done (see [Active and Done](#active-and-done)), and in the Inbox's **Runs** list (*needs you*, *failed* or *done*). Unread results come in one notification at most every `push.unreadEveryMinutes`. A job failing over and over (host `attention.urgent`) becomes an urgent item, which is pushed.
+- **Cards** a run leaves wait on the Approvals page. They also show at the top of the run's thread, with their options to tap there; edits and notes stay on the Approvals page.
 - **Permission prompts** (which block their run) show in the thread with **Allow / Deny**, tapped on the page (an unlocked browser). A waiting prompt is urgent, so it is pushed.
 - **Usage limits.** A run stopped by the usage limit ends `⏸ skipped: Claude usage limit reached`, and scheduled runs on that CLI wait (their slots kept as `held`) until it resets; then the latest held slot of each job runs once. A lost login turns the **Claude login** Health check red, which is pushed.
 
@@ -288,6 +293,16 @@ Each session gets its own folders, passed as environment variables and as absolu
 - Cleanup only deletes folders tara-agent made (they hold a `.tara-scratch` marker).
 - Claude is told to keep temporary files out of the repo.
 
+### Work left running in the background
+
+A process a session starts to outlive its turn (a deploy that restarts tara-agent, a long build) shows on the session page under **In the background** when it writes one JSON file in `$TARA_SCRATCH/background/` (`src/runner/background.ts`):
+
+```json
+{ "label": "Deploy tara-agent", "pid": 4321, "startedAt": "2026-01-05T10:00:00Z", "log": "/path/to/deploy.log" }
+```
+
+When it ends, it adds `"endedAt"` (ISO time) and `"exitCode"`. The page shows running tasks with the last lines of their log, and ended ones for half an hour; a task whose process is gone without an end shows as stopped. It reads the box again every 10 s while something runs. Background tasks Claude itself starts (`run_in_background`) show there too while the turn runs, until Claude Code reports them ended.
+
 ## Shared browsers
 
 Jobs and chats use a project's Chrome (its `.mcp.json` `--browserUrl`) at the same time, with no locks. Each Claude run there gets a hook on that MCP server (`src/hooks/own-tabs.ts`, through `--settings`): page tools are refused until the run opens its own tab with `new_page`, and `select_page`/`close_page`, or a page tool given a `pageId`, work only on tabs it opened. A later turn of the same session (e.g. resumed after an approval card, with new page numbers) gets its tabs back by address: `list_pages`, then `select_page` or any page tool with the `pageId` of a page at an address it had (query and `#hash` ignored), so a sign-up can go on in its tab after a captcha or OTP card. Runs close their own tabs; tara closes stale ones (host `browsers`), but not a chat thread's tabs while that chat is still going. A page a person must finish, such as a form stopped at a captcha, is listed by the project's `keepTabsUrl` and never closed. Scripts that drive the same Chrome over CDP should follow the same rules: open their own tab, never reuse another, close only theirs.
@@ -320,7 +335,7 @@ Every run gets tara-agent's own MCP server alongside the repo's `.mcp.json` serv
 | `run_with_secrets`, `secret_run_output`, `secret_run_stop` | Chat runs of a project with host `secretRuns` commands only: starts an allowlisted command with secrets the run never sees, after a card that lists the files changed since the last commit; output comes back with every value shown as `[NAME]`. See [secret runs](security.md#secret-runs) |
 | `send_file` | Uploads a file (screenshot, PDF, CSV, image) into the thread. Only files inside the project or temp directory, up to 100 MB |
 | `permission` | In chat, when Claude wants a tool not in `allowedTools`, the thread gets **Allow / Deny** buttons (denied after 10 minutes). Scheduled jobs never wait on this |
-| `propose_item`, `list_items`, `finish_item` | Drafts that go out later (a message, email, post): each becomes a card on the Approvals page and, once approved, runs through a [queue](#queues) |
+| `propose_item`, `list_items`, `finish_item` | Drafts that go out later (a message, email, post): each becomes a card on the Approvals page (and, proposed in a run or chat, in its thread with buttons) and, once approved, runs through a [queue](#queues) |
 | `withdraw_card` | Closes any waiting card of the run's project, no approval needed (the person did it themselves, it no longer applies, a duplicate, or a newer card replaces it). It ends as cancelled with the reason; another project's cards are refused |
 | `set_reminder`, `list_reminders`, `cancel_reminder` | A reminder at a time (`at`, ISO with offset) or on a schedule (`cron`, host timezone). tara-agent posts it itself, no run: a `Run Reminder` thread on the dashboard and a push notification right away (not held by quiet hours), late ones marked late, a missed repeat posted once. `notify` also sends it to the project's `reminders.hookUrl`, only when the person asks |
 | `schedule_task` | Do something later, once: at `at` (ISO with offset) tara-agent opens a fresh `Run <title>` thread, posts the `note` and starts a chat run on it as whoever set it, then the task is gone. The note is all the run knows, so it must stand alone. Missed by more than host `catchUpHours`: skipped with a note in its thread and a push instead. Listed by `list_reminders` (`task: true`), stopped by `cancel_reminder`. Runs and chats with tara's tools get a short prompt section on when to use it vs `set_reminder` |
@@ -332,26 +347,24 @@ The tools reach tara-agent through the local API with a per-run token, so `http.
 
 ### Where a decision is acted on: a new session or the same one
 
-Every waiting card says where its decision will be acted on, on the Approvals page: `Upon approval, a new session will be created · large context (140k tokens)` or `Upon approval, this will continue in the existing session · follow-up in a small session (30k tokens, 2 turns)`. The advice comes from the session that raised the card (`src/approvals/session-choice.ts`):
+Every waiting card says where its decision will be acted on, on the Approvals page: `Upon approval, a new session will be created · large context (140k tokens)` or `Upon approval, this will continue in the existing session · follow-up in the same session (30k tokens, 2 turns)`. The advice comes from the session that raised the card (`src/approvals/session-choice.ts`):
 
 | The session | Advice |
 |---|---|
-| Context at or over 100k tokens (its last model call's input and cache tokens) | New session |
-| 8 or more turns in its thread | New session |
-| Idle for 3 days or more | New session |
-| Otherwise (a follow-up while it is still small) | Continue it |
+| Context at or over 150k tokens (its last model call's input and cache tokens) | New session |
+| Otherwise, however many turns or days idle | Continue it |
 | No handoff notes (an OTP, a login in its open browser), or a root action | Continue only |
 | No session to continue (never started, or no thread) | New only |
 
 - **Override it** on the card: on the Approvals page pick *use a new session* / *continue the existing session* before an option.
-- **The advice updates** after each run or turn in the card's thread (its context grew, more turns), and when the Approvals page finds it changed with time: the card's message in its thread is edited too. The decision records the mode it used (`items.session_mode`).
+- **The advice updates** after each run or turn in the card's thread (its context grew), and when the Approvals page finds it changed: the card's message in its thread is edited too. The decision records the mode it used (`items.session_mode`).
 - **Continuing** resumes the session that asked, in its own thread: a job's card resumes as the job (its slot, locks and timeout), a chat's card as the chat.
 
 A card raised with `handoff` notes is a complete brief: the card says what is proposed, the notes say how to carry it out (every id, URL, file path, number and command), for a session that never saw the run. In a **new session**:
 
 - **On a decision**, tara opens a new `Run <Job>` thread (a chat's card: `Run <Kind>`, e.g. `Run Decision`) and starts a **fresh session** there with the project memory, the card, its notes and the decision. A job's card runs as the job (its slot, locks, timeout, effort, and its [handoff](#handoff) harness when approved); a chat's card, or one whose job is gone, runs as a chat.
 - **A run that doesn't finish** (it times out, fails, ends ❌, hits its budget or the usage limit) while acting on an approved card: that card turns `failed` (`Not finished: <why>`) instead of staying `done`, and a new card **`Not finished: <title>`** (options *Continue it* / *Skip*, same kind) goes in that run's thread and waits on the Approvals page. *Continue it* resumes that run's session, which knows how far it got; in a new session its handoff notes are the original ones plus what happened, with the rule to check the current state and do only what is left. A run a person stopped raises nothing (`Approvals.unfinished`, `raiseUnfinished` in src/scheduler/job-runner.ts).
-- **Both threads link to each other**: the old one gets `➡️ Your decision on "<title>" continues in a new thread`, the new one starts with `📝 <title> · earlier thread`.
+- **Both threads link to each other**: the old one gets `➡️ Your decision on "<title>" continues in a new thread`, the new one starts with `📝 <title> · earlier thread`. When the new session ends, the old thread gets one more line with what happened there: `🏁 "<title>" in the new session: <first line of its reply>`. You still mark the old thread Done yourself.
 - **If the notes leave something out**, the new session is told where the earlier thread and its session transcript are, to read only the part it needs. A job's new session keeps the earlier run's scratch folder, so screenshots and downloads are still at the paths in the notes.
 - **A plain no** (Reject, Skip, … with no note) starts nothing: the card shows it, and later runs see it under recent decisions in the project memory. A no with a note starts a run that does what the note asks.
 - **Cards without notes** always resume the session that asked. Runs leave the notes out only when the answer must reach that very session (an OTP, a login in a browser it has open). Privileged cards always resume.
@@ -457,7 +470,17 @@ The dashboard installs as an app (a PWA) on a phone or computer. It opens on the
 1. **HTTPS.** Browsers only install apps and allow push over HTTPS. Set `http.tls` with a certificate for the machine's tailnet name (`tailscale cert`; the `tara-agent-cert` job renews it) and open `https://<machine>.<tailnet>.ts.net:<tls.port>`. Prefer this to `tailscale serve`: behind it every request comes from the machine itself, and decisions from this machine are refused.
 2. **Sign in and unlock.** Open it once with `?token=…`, or type the token in the sign-in form (an installed app has no address bar), then unlock it on `/unlock` to decide, chat and get notifications.
 3. **Install.** iPhone and iPad: Share → Add to Home Screen (iOS sends notifications only to Home Screen apps). Android and desktop Chrome: Install app.
-4. **Notifications.** Set `push` in the host config, then press **Turn on** on the Inbox inside the installed app. Only `urgent` items are pushed (`attention.urgent` decides what is urgent), once each; in `http.quietHours` they wait, and those still open when quiet hours end come as one notification. **Send a test** checks the device.
+4. **Notifications.** Set `push` in the host config, then press **Turn on** on the Inbox inside the installed app. `urgent` items are pushed (`attention.urgent` decides what is urgent), once each, and what is unread ([below](#active-and-done)) as one notification that replaces the last; in `http.quietHours` they wait, and what is still open when quiet hours end comes as one notification. **Send a test** checks the device.
+
+#### Active and Done
+
+The Sessions page has two tabs. **Active** holds every chat and job run you have not marked done; **Done** holds the rest. A new reply or job run in a Done session moves it back to Active, so nothing slips by, and a session you have handled leaves the list. Runs whose check found nothing to do (no model ran) and learning turns don't count.
+
+- **Mark done:** **✓** on a row, or tick rows and press **✓ Done (n)**, or **All done** (every active session of the chosen project and kind, as the list was shown: anything that ended later stays). On a session page, **✓ Done & next (n) →** marks it done and opens the next active one; **Next (n) →** skips it. A Done session's page has **Move back to Active**.
+- **Unread** is separate: a session is unread when a run ended since you last opened it. Its row is bold with an **unread** tag. Opening a session reads it, and an open page keeps it read (a reply that ends as you watch is not unread). Marking done also reads it.
+- **Counts:** the Sessions sidebar badge and, in the installed app, the app icon's badge show the Active count. When nothing is unread, the unread notification is removed.
+- **Notifications** (`push.unread`): a chat's reply 45 s after it is done (so not when its page is open), job results at most every `push.unreadEveryMinutes`. Each one lists everything unread and replaces the last, so they never pile up.
+- Kept in tara.db (`thread_done`, `thread_reads`); `POST /done` `{threads, undo?}` or `{all: <ms>, project?, kind?}`, `POST /read` `{threads}` (unlocked browser). Only the last 30 days count: an older session drops to Done, and `retentionDays` deletes it later.
 
 The manifest, service worker (`/sw.js`) and icons are served without the token: they hold only the agent's name. The service worker caches nothing; it shows notifications and a "can't reach" page when the machine is out of reach. Notifications go through the browser's push service (Apple, Google or Mozilla), encrypted end to end.
 
@@ -506,6 +529,7 @@ For scripts and dashboards on the same host (`127.0.0.1:4100` by default).
 | `GET /sessions?project=&limit=30` | Latest sessions with their last run |
 | `GET /sessions/<id>/transcript` | A session's conversation as JSON |
 | `POST /sessions/<id>/message` `{text}` | Continue a session's thread as the admin. Needs header `x-tara-admin: <TARA_ADMIN_TOKEN>` |
+| `POST /threads/message` `{thread, text}` | Continue a thread by its key (`<channel>:<ts>`), the message shown in it. Needs `x-tara-admin`. `tara-release` uses it to report a deploy to the chat that started it |
 | `POST /sessions/<id>/say` `{text}` | The session page's reply box: adds the message to its thread and continues the session (unlocked browser) |
 | `POST /buttons` `{channel, ts, threadTs?, actionId, value}` | A button in a dashboard thread: a permission prompt's Allow / Deny, "Which job should I run?", "Ask in &lt;project&gt;" (unlocked browser); → `{url}` when it opened another thread. Approval cards are decided on the Approvals page |
 
@@ -515,7 +539,7 @@ For scripts and dashboards on the same host (`127.0.0.1:4100` by default).
 |---|---|
 | `GET /items?project=&status=&kind=` | Approval items |
 | `GET /items/<id>` | One item, with its seal |
-| `POST /items` `{project, kind, key?, title, body?, fields?, media?, checks?, queue, window?, runAfter?, priority?, thread?}` | Propose a draft. `thread` (a run's `TARA_THREAD`) posts it in that run's thread; without it, the day's `<queue> cards` thread. `priority` (a number, higher first) lists the kind's drafts on the Approvals page best first and, once approved, puts the item in its queue ahead of approved items ranked lower |
+| `POST /items` `{project, kind, key?, title, body?, fields?, media?, checks?, queue, window?, runAfter?, priority?, thread?}` | Propose a draft. `thread` (a run's `TARA_THREAD`) posts it in that run's thread with its options as buttons; without it, it waits on the Approvals page only. `priority` (a number, higher first) lists the kind's drafts on the Approvals page best first and, once approved, puts the item in its queue ahead of approved items ranked lower |
 | `POST /items/ask` `{project, title, details?, options?, kind?, key?, thread?}` | Ask a person something (2 to 5 options): posted with its buttons in that run's thread when `thread` (a run's `TARA_THREAD`) is given, else in the day's `<kind>` thread, and the answer goes to Claude there. With `kind: "notice"` the first option only acknowledges it (no run) |
 | `POST /items/<id>/withdraw` `{reason?}` | Take back a waiting card |
 | `POST /items/<id>/report` `{status, result?}` | Report an `external` queue item: done, failed or waiting |

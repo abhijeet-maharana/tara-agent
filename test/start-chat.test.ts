@@ -29,7 +29,7 @@ function model(answer: string) {
   return { prompts, fetchImpl };
 }
 
-function setup(answer: string) {
+function setup(answer: string, extra: Project[] = []) {
   const store = new Store(':memory:');
   const web = new WebChat(store, '/tmp/tara-web-files-test');
   const handled: IncomingMessage[] = [];
@@ -38,7 +38,7 @@ function setup(answer: string) {
   const realFetch = globalThis.fetch;
   globalThis.fetch = m.fetchImpl;
   const chats = chatStarter({
-    projects: [project('shop', 'Shop', 'the online store'), project('home', 'Home')],
+    projects: [project('shop', 'Shop', 'the online store'), project('home', 'Home'), ...extra],
     web,
     store,
     handle: async (msg) => void handled.push(msg),
@@ -116,6 +116,18 @@ describe('chats from the Inbox', () => {
       expect(t.store.webThread(channel, ts)[1]?.text).toBe(
         "🧭 Auto-picked *Shop* (the picker didn't answer).",
       );
+    } finally {
+      t.restore();
+    }
+  });
+
+  it('never lets Auto pick a project that runs as another user, but starts there when chosen', async () => {
+    const t = setup('admin', [{ ...project('admin', 'Admin', 'anything on the machine'), runAs: 'owner' }]);
+    try {
+      const picked = await t.chats.start('auto', 'restart the server');
+      expect(picked.channel).not.toBe('web-admin');
+      expect(t.prompts[0]).not.toContain('admin');
+      expect((await t.chats.start('admin', 'restart the server')).channel).toBe('web-admin');
     } finally {
       t.restore();
     }

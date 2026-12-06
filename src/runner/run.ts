@@ -8,6 +8,7 @@ import type { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { Harness, RunMcpServer } from '../config/schema.js';
 import { projectBrowser } from '../http/browser-usage.js';
+import { nodeBin } from '../util/node-bin.js';
 import { asUser, type RunAs, signalGroup } from './as-user.js';
 import { parseStreamLine, type RateLimit, type StreamEvent, type TokenUsage } from './stream.js';
 
@@ -37,6 +38,8 @@ export interface RunOptions {
   agy?: { mcpConfig?: string; settings?: object };
   /** The job's own MCP servers (`${VAR}` already replaced), next to tara's. */
   mcpServers?: Record<string, RunMcpServer>;
+  /** A CLI operation that is not a turn (`--rewind-files`): it writes no result, and exit code 0 is ok. */
+  standalone?: boolean;
 }
 
 /** What a run is for. Runs without one (e.g. learning after a session) aren't shown on Command. */
@@ -247,7 +250,7 @@ export function ownTabsSettings(cwd: string): string | undefined {
   const { servers } = projectBrowser(cwd);
   if (servers.length === 0) return undefined;
   const names = servers.map((s) => s.replace(/[^\w-]/g, '')).join('|');
-  const hook = [{ type: 'command', command: `"${process.execPath}" "${OWN_TABS_HOOK}"`, timeout: 10 }];
+  const hook = [{ type: 'command', command: `"${nodeBin()}" "${OWN_TABS_HOOK}"`, timeout: 10 }];
   const matcher = `mcp__(${names})__.*`;
   // The vault's sign-in tab, when vault_sign_in hands it over at a code step, becomes the run's too.
   const handOver = { matcher: 'mcp__tara__vault_sign_in', hooks: hook };
@@ -274,7 +277,13 @@ export const runClaude: Runner = async (options) => {
   // A shared browser: keep this run on its own tabs (hooks/own-tabs.ts), whoever else uses it.
   const tabHooks = ownTabsSettings(options.cwd);
   const args = tabHooks ? beforeAllowedTools(withPrompt, ['--settings', tabHooks]) : withPrompt;
-  const env = tabHooks ? { ...options.env, TARA_RUN_NONCE: randomUUID() } : options.env;
+  // Snapshots of files before Claude edits them, so an edited message can also put the files back
+  // (`--rewind-files`, runner/args.ts): headless runs keep none unless asked.
+  const env = {
+    ...options.env,
+    CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: '1',
+    ...(tabHooks && { TARA_RUN_NONCE: randomUUID() }),
+  };
   const exit = await spawnCli({ ...options, env }, args, options.prompt, (line) => {
     for (const event of parseStreamLine(line)) {
       if (event.kind === 'init') init = event;
@@ -320,7 +329,7 @@ export const runClaude: Runner = async (options) => {
     // The job's `budgetUsd` (--max-budget-usd): the CLI stopped between turns.
     status = 'over-budget';
     error = `Stopped at its budget: $${(result.costUsd ?? 0).toFixed(2)} spent`;
-  } else if (result && !result.isError && exit.code === 0) {
+  } else if (exit.code === 0 && ((result && !result.isError) || options.standalone)) {
     status = 'ok';
   } else {
     status = 'error';

@@ -166,6 +166,41 @@ export interface DecidedCard {
   /** The card's item id: a run acting on it that doesn't finish marks it failed (`unfinished`). */
   itemId?: string;
   kind?: string;
+  /** The option the person chose, and their note: shown at the top of the new thread. */
+  option?: string;
+  note?: string;
+}
+
+/**
+ * The first reply in a new thread that acts on a decision: the card's question and what the person
+ * chose, so the thread reads on its own without opening the earlier one.
+ */
+export function decidedCardPost(card: DecidedCard, earlierUrl?: string): string {
+  const head = `📝 *${card.title}*${earlierUrl ? ` · <${earlierUrl}|earlier session>` : ''}`;
+  const chose = card.option
+    ? `${card.declined ? '❌' : '✅'} You chose *${card.option}*${card.note?.trim() ? `\nNote: ${card.note.trim()}` : ''}`
+    : '';
+  return [head, card.body.trim(), chose].filter(Boolean).join('\n\n');
+}
+
+/**
+ * The last line in the earlier thread once the new thread acting on its decision has finished: what
+ * happened there (the reply's first line), so the earlier thread shows how it ended without opening the
+ * new one.
+ */
+export function decisionResultPost(
+  title: string,
+  run: { status: string; output?: string; error?: string },
+  newUrl?: string,
+): string {
+  const ok = run.status === 'ok' || run.status === 'silent';
+  const said = (ok ? run.output : run.error || run.output)
+    ?.split('\n')
+    .map((l) => l.trim())
+    .find((l) => l && l !== '---');
+  const what = said ? said.slice(0, 300) : ok ? 'finished without a written reply' : `ended: ${run.status}`;
+  const where = newUrl ? `<${newUrl}|the new session>` : 'the new session';
+  return `🏁 "${title}" in ${where}: ${what}`;
 }
 
 const cardSection = (card: DecidedCard) =>

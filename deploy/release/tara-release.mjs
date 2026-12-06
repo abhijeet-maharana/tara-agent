@@ -16,6 +16,8 @@
  * label, its plist in /Library/LaunchDaemons/<label>.plist), the health URL, links to data
  * folders, `waitFor` (wait until a URL stops showing a text, e.g. a running job that calls this service),
  * and for tara-agent itself a drain (wait until no run is going before the restart).
+ * With TARA_THREAD set (a deploy started from a tara-agent chat), `activate` of a service with a drain
+ * continues that thread with the outcome (`POST /threads/message`), since the chat itself is gone by then.
  *
  * Layout: <base>/releases/<id>/ and <base>/current -> releases/<id>. The unit's WorkingDirectory points
  * into <base>/current, so a restart starts whatever `current` points at. Switching is one rename, so
@@ -51,8 +53,14 @@ const CONFIG = process.env.TARA_RELEASE_CONFIG || '/etc/tara-agent/services.json
 const DARWIN = process.platform === 'darwin';
 const ID = /^\d{8}-\d{6}$/;
 const SAFE_REL = /^[A-Za-z0-9._@-]+(\/[A-Za-z0-9._@-]+)*$/;
+/** A chat thread key (`<channel>:<ts>`), from TARA_THREAD. */
+const THREAD = /^[A-Za-z0-9._-]+:[0-9.]+$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = (m) => process.stdout.write(`${m}\n`);
+let lastLog = '';
+const log = (m) => {
+  lastLog = m;
+  process.stdout.write(`${m}\n`);
+};
 
 function fail(message, code = 1) {
   process.stderr.write(`${message}\n`);
@@ -213,6 +221,30 @@ async function healthy(s, seconds) {
 function secret(file, name) {
   const res = spawnSync('sudo', ['-n', 'sed', '-n', `s/^${name}=//p`, file], { encoding: 'utf8' });
   return res.status === 0 ? res.stdout.trim() : '';
+}
+
+/**
+ * A deploy of tara-agent started from one of its own chats (TARA_THREAD set, passed on by tara-deploy):
+ * that chat's turn has to end before the drain finishes and the restart ends its process, so nobody is
+ * left to report. Continue that thread with the outcome, so the session checks it and tells the owner.
+ */
+async function reportToThread(s, outcome) {
+  const thread = process.env.TARA_THREAD;
+  if (!s.drain || !thread || !THREAD.test(thread)) return;
+  const text =
+    `Deploy report from tara-release (the deploy started in this session has finished): ${outcome}\n` +
+    `Check it (\`curl -s ${s.drain.url}/health\`, and the deploy log if there is one), then tell the owner in a short reply whether it went live.`;
+  try {
+    const res = await fetch(`${s.drain.url}/threads/message`, {
+      method: 'POST',
+      headers: { 'x-tara-admin': secret(s.drain.tokenFile, s.drain.tokenVar ?? 'TARA_ADMIN_TOKEN'), 'content-type': 'application/json' },
+      body: JSON.stringify({ thread, text }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    log(res.ok ? `  reported to ${thread}` : `  report to ${thread} failed: HTTP ${res.status}`);
+  } catch (err) {
+    log(`  report to ${thread} failed: ${err.message}`);
+  }
 }
 
 /** tara-agent: stop starting runs, wait until nothing runs. Returns an undo for when we don't restart. */
@@ -459,9 +491,12 @@ switch (cmd) {
   case 'new':
     cmdNew(args[0]);
     break;
-  case 'activate':
-    process.exit(await cmdActivate(args[0], args[1]));
+  case 'activate': {
+    const code = await cmdActivate(args[0], args[1]);
+    await reportToThread(service(args[0]), lastLog);
+    process.exit(code);
     break;
+  }
   case 'rollback':
     process.exit(await cmdRollback(args[0]));
     break;

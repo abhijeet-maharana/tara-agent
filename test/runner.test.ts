@@ -3,7 +3,7 @@ import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { buildClaudeArgs } from '../src/runner/args.js';
+import { buildClaudeArgs, rewindFilesArgs } from '../src/runner/args.js';
 import { asUser, resolveRunAs } from '../src/runner/as-user.js';
 import { buildChildEnv } from '../src/runner/env.js';
 import { type RunOptions, runClaude } from '../src/runner/run.js';
@@ -145,6 +145,20 @@ describe('describeTool', () => {
 });
 
 describe('buildClaudeArgs', () => {
+  it('resumes after a given reply for an edited message, and rewinds files on its own', () => {
+    const args = buildClaudeArgs({
+      sessionId: 's1',
+      resume: true,
+      resumeAt: 'a1',
+      permissionMode: 'default',
+    });
+    expect(args.join(' ')).toContain('--resume s1 --resume-session-at a1');
+    expect(
+      buildClaudeArgs({ sessionId: 's1', resume: false, resumeAt: 'a1', permissionMode: 'default' }),
+    ).not.toContain('--resume-session-at');
+    expect(rewindFilesArgs('s1', 'u2')).toEqual(['-p', '--resume', 's1', '--rewind-files', 'u2']);
+  });
+
   it('starts a new session with --session-id and puts variadic tools last', () => {
     const args = buildClaudeArgs({
       sessionId: 'abc',

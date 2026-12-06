@@ -188,7 +188,7 @@ describe('schedule page', () => {
     expect(page).toContain(
       '<a class="chip on" href="/schedule" data-view="timeline" aria-current="page">Timeline</a>',
     );
-    expect(page).toContain('href="/jobs" data-view="list">List</a>');
+    expect(page).toContain('href="/jobs" data-view="all">All</a>');
     expect(page).toContain('<span class="dim">5 min</span>');
     expect(page).not.toContain('data-duration');
     expect(page).not.toContain('href="/schedule" class="nav-item'); // no Schedule in the sidebar

@@ -259,7 +259,7 @@ describe('approvals', () => {
       body: '**Saves** ₹1,240/week',
     });
 
-    // A tap on an approval button does nothing: cards are decided on the Approvals page.
+    // The bridge leaves an approval button alone: `Approvals.tap` decides it (see below).
     await bridge.handleButton({
       actionId: 'tara:approval:0',
       value: 'id1',
@@ -291,6 +291,21 @@ describe('approvals', () => {
         text: 'USER DECISION on "Cut 4 ad bids": Approve (chosen on the Approvals page at 08:30)',
       },
     ]);
+  });
+
+  it('decides a card from a tap on its button in the thread', async () => {
+    const { chat, store, bridge, ctx, approvals } = setup();
+    const { token } = openRun(bridge, ctx);
+    await bridge.requestApproval(token, { title: 'Cut 4 ad bids', details: 'Saves money' });
+    await expect(approvals.tap('tara:approval:9', 'id1', 'dashboard')).rejects.toMatchObject({ status: 400 });
+    await approvals.tap('tara:approval:1', 'id1', 'dashboard');
+    expect(store.getItem('id1')).toMatchObject({
+      status: 'rejected',
+      decision: 'Reject',
+      decidedBy: 'dashboard',
+    });
+    expect(JSON.stringify(chat.updates[0]?.blocks)).toContain('❌ *Reject*, chosen in its thread at 08:30');
+    await expect(approvals.tap('tara:approval:0', 'id1', 'dashboard')).rejects.toMatchObject({ status: 409 });
   });
 
   it('cuts a very long proposal in the thread, the whole of it on the Approvals page', async () => {
@@ -517,11 +532,12 @@ describe('claude args', () => {
     expect(args.join(' ')).toContain(
       '--mcp-config /tmp/x.json --permission-prompt-tool mcp__tara__permission',
     );
-    expect(args.slice(-7)).toEqual([
+    expect(args.slice(-8)).toEqual([
       '--allowedTools',
       'Read',
       'mcp__tara__request_approval',
       'mcp__tara__send_file',
+      'mcp__tara__ask_question',
       'mcp__tara__list_jobs',
       'mcp__tara__run_job',
       'mcp__tara__request_privileged',
@@ -592,6 +608,49 @@ describe('a decision resumes the session', () => {
   });
 });
 
+describe('questions with answer buttons', () => {
+  it('marks the recommended answer and says why', async () => {
+    const { chat, bridge, ctx } = setup();
+    const { token } = openRun(bridge, ctx);
+    await bridge.askQuestion(token, {
+      question: 'Which plan?',
+      options: ['Small', 'Big'],
+      recommended: 1,
+      reason: 'It covers next month too.',
+    });
+    const blocks = JSON.stringify(chat.blockPosts[0]?.blocks);
+    expect(blocks).toContain('⭐ Recommended: *Big*. It covers next month too.');
+    expect(blocks).toContain('"text":"⭐ Big"},"action_id":"tara:answer:1","value":"Big","style":"primary"');
+    expect(blocks).toContain('"text":"Small"},"action_id":"tara:answer:0","value":"Small"}');
+  });
+
+  it('posts one button per answer, and a tap continues the thread once with it', async () => {
+    const { chat, bridge, ctx, decisions } = setup();
+    const { token } = openRun(bridge, ctx);
+    const { ts } = await bridge.askQuestion(token, { question: 'Which plan?', options: ['Small', 'Big'] });
+    const posted = chat.blockPosts[0];
+    expect(posted?.text).toBe('❓ Which plan?');
+    expect(JSON.stringify(posted?.blocks)).toContain('"action_id":"tara:answer:1","value":"Big"');
+
+    const tap = {
+      actionId: 'tara:answer:1',
+      value: 'Big',
+      user: 'dashboard',
+      channel: 'web-shop',
+      messageTs: ts,
+    };
+    await bridge.handleButton({ ...tap, threadTs: '100.1' });
+    await bridge.handleButton({ ...tap, threadTs: '100.1' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(decisions).toEqual([
+      { channel: 'web-shop', threadTs: '100.1', ts, user: 'dashboard', text: 'Big' },
+    ]);
+    // The question keeps its words and shows the answer; its buttons are gone.
+    expect(JSON.stringify(chat.updates.at(-1)?.blocks)).toContain('✅ Big');
+    expect(JSON.stringify(chat.updates.at(-1)?.blocks)).not.toContain('tara:answer');
+  });
+});
+
 describe('MCP server end to end', () => {
   it('lists the tools and posts an approval through the local API', async () => {
     const { bridge, chat, store, ctx } = setup();
@@ -621,6 +680,7 @@ describe('MCP server end to end', () => {
     try {
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
+        'ask_question',
         'finish_item',
         'list_items',
         'permission',
