@@ -6,16 +6,13 @@ import { type Route, route } from '../router.js';
 
 /**
  * The installed app's API (the dashboard as a PWA, see http/pwa.ts). Each needs an unlocked browser
- * on another device, like decisions, except `GET /push/key`.
+ * on another device, like decisions.
  *
  *   POST /chat               {project, text, images?} starts a dashboard conversation → {url} of its page;
  *                            project `auto` lets the picker choose (with `autoPick`); `images`: data
  *                            URLs of attached images (src/web/images.ts)
  *   POST /voice              a voice note (raw audio body, its type in content-type) → {text}
- *   GET  /push/key           {publicKey}: the server's VAPID key, for PushManager.subscribe
- *   POST /push/subscribe     {subscription} this browser's PushSubscription (toJSON)
- *   POST /push/unsubscribe   {endpoint}
- *   POST /push/test          one test notification to every subscribed browser → {sent, failed}
+ *   POST /notify/test        one test alert to `notify.channel` in Slack → {sent, failed}
  */
 
 /** Voice notes up to this size (a few minutes of compressed audio). */
@@ -39,11 +36,7 @@ export function audioFormat(contentType: string | undefined): string | undefined
 
 export function appRoutes(c: ServerContext): Route<unknown>[] {
   const { options } = c;
-  const { push, transcribe, startChat } = options;
-  const pushOn = () => {
-    if (!push) throw new HttpError(404, 'Notifications are off: set `push` in the host config');
-    return push;
-  };
+  const { notifier, transcribe, startChat } = options;
   return [
     ...(startChat
       ? [
@@ -74,29 +67,10 @@ export function appRoutes(c: ServerContext): Route<unknown>[] {
           }),
         ]
       : []),
-    route('GET /push/key', () => ({ publicKey: pushOn().publicKey })),
-    route('POST /push/subscribe', async ({ req }) => {
+    route('POST /notify/test', async ({ req }) => {
       c.human(req);
-      const p = pushOn();
-      const body = await readJson(req, 10_000);
-      if (!p.subscribe(body.subscription, req.headers['user-agent']))
-        throw new HttpError(400, 'That is not a push subscription');
-      return { ok: true };
-    }),
-    route('POST /push/unsubscribe', async ({ req }) => {
-      c.human(req);
-      const endpoint = str((await readJson(req, 10_000)).endpoint);
-      if (!endpoint) throw new HttpError(400, '"endpoint" is required');
-      return { ok: true, removed: pushOn().unsubscribe(endpoint) };
-    }),
-    route('POST /push/test', async ({ req }) => {
-      c.human(req);
-      return pushOn().send({
-        title: 'Test notification',
-        body: 'Notifications work on this device.',
-        url: '/inbox',
-        tag: 'test',
-      });
+      if (!notifier) throw new HttpError(404, 'Alerts are off: set `notify` in the host config');
+      return notifier.send({ title: 'Test alert', body: 'Alerts reach this Slack channel.', url: '/inbox' });
     }),
   ];
 }

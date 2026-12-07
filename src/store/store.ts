@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Harness } from '../config/schema.js';
@@ -600,7 +600,39 @@ const MIGRATIONS = [
   `ALTER TABLE sessions ADD COLUMN run_as TEXT;`,
   // A decision always continues the session that raised the card: no per-card session choice any more.
   `ALTER TABLE items DROP COLUMN session_mode;`,
+  // Alerts go to Slack (src/web/notify.ts): no Web Push browsers any more. push_sent stays: what was sent.
+  `DROP TABLE push_subscriptions;`,
+  // A slot cut short (usage limit, restart, crash) after it did some work continues its own session instead
+  // of running again from scratch; a decision on a running job's card waits here, not only in memory.
+  `ALTER TABLE job_claims ADD COLUMN thread_key TEXT;
+   ALTER TABLE job_claims ADD COLUMN worked INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE job_decisions (
+     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+     project     TEXT NOT NULL,
+     job_id      TEXT NOT NULL,
+     decision    TEXT NOT NULL,
+     received_at INTEGER NOT NULL,
+     started_at  INTEGER
+   );`,
 ];
+
+/** A scheduled slot's claim (`Store.slotClaim`). */
+export interface SlotClaim {
+  status: string;
+  claimedAt: number;
+  threadKey?: string;
+  worked: boolean;
+}
+
+/** A decision on a job's card waiting for (or being acted on by) that job's run. */
+export interface JobDecisionRow {
+  id: number;
+  project: string;
+  jobId: string;
+  decision: unknown;
+  receivedAt: number;
+  startedAt?: number;
+}
 
 /** A thread with a run the owner hasn't read: how many such runs, and the latest. */
 export interface UnreadThread {
@@ -615,14 +647,6 @@ export interface UnreadThread {
 
 /** How far back unread and Active look: older threads drop off both (and are deleted soon after). */
 export const UNREAD_DAYS = 30;
-
-/** A browser that asked for Web Push notifications (its PushSubscription). */
-export interface PushSubscriptionRow {
-  endpoint: string;
-  keys: { p256dh: string; auth: string };
-  userAgent?: string;
-  createdAt: number;
-}
 
 /** A saved login as stored (`secret` is sealed; see vault/crypto.ts). */
 /** A remote MCP server of a project (`mcp_servers`); `token` is sealed with the vault key. */
@@ -938,6 +962,9 @@ function vmHostRow(r: Record<string, unknown>): VmHostSample {
   return s;
 }
 
+/** Copies of the state database taken right before a migration (`<stateDir>/pre-migration`). */
+const PRE_MIGRATION_COPIES = 3;
+
 export class Store {
   private readonly db: DatabaseSync;
 
@@ -953,19 +980,23 @@ export class Store {
     // cut, or the send happens again. NORMAL would drop the last commits in WAL mode. Writes are a few a
     // minute, so the fsyncs cost little.
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
-    this.migrate();
+    this.migrate(file);
   }
 
-  private migrate(): void {
+  private migrate(file: string): void {
     const { user_version: version } = this.db.prepare('PRAGMA user_version').get() as {
       user_version: number;
     };
+    const copies = file === ':memory:' ? undefined : path.join(path.dirname(file), 'pre-migration');
     // A database from a newer build: its migrations are unknown here, and running on it would quietly
     // use the wrong schema.
     if (version > MIGRATIONS.length)
       throw new Error(
-        `The state database is at schema version ${version}, newer than this build knows (${MIGRATIONS.length}). Deploy the newer build, or restore a backup taken before it.`,
+        `The state database is at schema version ${version}, newer than this build knows (${MIGRATIONS.length}). Deploy the newer build, or restore the copy taken before it migrated${copies ? ` (${copies}/tara-v${MIGRATIONS.length}-*.db)` : ''}.`,
       );
+    // A rollback switches the code back, not the data, and the older code refuses the newer schema: a
+    // copy taken right before migrating is what it can go back to (the daily copy can be a day old).
+    if (copies && version > 0 && version < MIGRATIONS.length) this.copyBeforeMigrating(copies, version);
     for (let v = version; v < MIGRATIONS.length; v++) {
       this.db.exec('BEGIN');
       try {
@@ -977,6 +1008,20 @@ export class Store {
         throw err;
       }
     }
+  }
+
+  /** `VACUUM INTO <dir>/tara-v<version>-<time>.db`, keeping the newest `PRE_MIGRATION_COPIES`. */
+  private copyBeforeMigrating(dir: string, version: number): void {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stamp = new Date(this.now()).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+    const target = path.join(dir, `tara-v${version}-${stamp}.db`);
+    this.db.prepare('VACUUM INTO ?').run(target);
+    const old = readdirSync(dir)
+      .map((f) => ({ f, at: /^tara-v\d+-(\d{8}-\d{6})\.db$/.exec(f)?.[1] }))
+      .filter((c): c is { f: string; at: string } => c.at !== undefined)
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .slice(PRE_MIGRATION_COPIES);
+    for (const { f } of old) rmSync(path.join(dir, f), { force: true });
   }
 
   getSession(threadKey: string): SessionRow | undefined {
@@ -1625,12 +1670,71 @@ export class Store {
     return row.first_seen;
   }
 
-  /** A scheduled slot's claim status (`running`, `ok`, `skipped`, `aborted`…), or undefined if never claimed. */
-  slotClaim(jobKey: string, slot: number): { status: string; claimedAt: number } | undefined {
+  /**
+   * A scheduled slot's claim (`running`, `ok`, `skipped`, `aborted`…), or undefined if never claimed.
+   * `threadKey`: the thread its run posts in; `worked`: the run started work (a tool call or a step).
+   */
+  slotClaim(jobKey: string, slot: number): SlotClaim | undefined {
     const row = this.db
-      .prepare('SELECT status, claimed_at FROM job_claims WHERE job_key = ? AND slot = ?')
-      .get(jobKey, slot) as { status: string; claimed_at: number } | undefined;
-    return row && { status: row.status, claimedAt: row.claimed_at };
+      .prepare('SELECT status, claimed_at, thread_key, worked FROM job_claims WHERE job_key = ? AND slot = ?')
+      .get(jobKey, slot) as
+      | { status: string; claimed_at: number; thread_key: string | null; worked: number }
+      | undefined;
+    return (
+      row && {
+        status: row.status,
+        claimedAt: row.claimed_at,
+        threadKey: row.thread_key ?? undefined,
+        worked: row.worked === 1,
+      }
+    );
+  }
+
+  /** How far a slot's run got: its thread, and whether it started work. */
+  noteSlot(jobKey: string, slot: number, p: { threadKey?: string; worked?: boolean }): void {
+    if (p.threadKey)
+      this.db
+        .prepare('UPDATE job_claims SET thread_key = ? WHERE job_key = ? AND slot = ?')
+        .run(p.threadKey, jobKey, slot);
+    if (p.worked)
+      this.db.prepare('UPDATE job_claims SET worked = 1 WHERE job_key = ? AND slot = ?').run(jobKey, slot);
+  }
+
+  /** Keeps a decision for a job's run until that run has started on it, so a restart doesn't lose it. */
+  addJobDecision(project: string, jobId: string, decision: object): number {
+    const r = this.db
+      .prepare('INSERT INTO job_decisions (project, job_id, decision, received_at) VALUES (?, ?, ?, ?)')
+      .run(project, jobId, JSON.stringify(decision), this.now());
+    return Number(r.lastInsertRowid);
+  }
+
+  /** Its run has started (a restart now interrupts it, rather than leaving it undelivered). */
+  startJobDecision(id: number): void {
+    this.db.prepare('UPDATE job_decisions SET started_at = ? WHERE id = ?').run(this.now(), id);
+  }
+
+  removeJobDecision(id: number): void {
+    this.db.prepare('DELETE FROM job_decisions WHERE id = ?').run(id);
+  }
+
+  /** Decisions left from before a restart, oldest first. */
+  jobDecisions(): JobDecisionRow[] {
+    const rows = this.db.prepare('SELECT * FROM job_decisions ORDER BY id').all() as Array<{
+      id: number;
+      project: string;
+      job_id: string;
+      decision: string;
+      received_at: number;
+      started_at: number | null;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      project: r.project,
+      jobId: r.job_id,
+      decision: JSON.parse(r.decision) as unknown,
+      receivedAt: r.received_at,
+      startedAt: r.started_at ?? undefined,
+    }));
   }
 
   /** Every health check's confirmed state, by key. */
@@ -2047,6 +2151,17 @@ export class Store {
     return ids.map((id) => this.deferItem(id, this.now(), note)).filter((i): i is Item => Boolean(i));
   }
 
+  /** Running items of these kinds whose run had started (a card's own command when tara-agent stopped). */
+  startedRunning(kinds: string[]): Item[] {
+    if (!kinds.length) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM items WHERE status = 'running' AND run_started_at IS NOT NULL AND kind IN (${kinds.map(() => '?').join(', ')}) ORDER BY id`,
+      )
+      .all(...kinds) as Record<string, unknown>[];
+    return rows.map(toItem);
+  }
+
   /** Running items nobody reported (the run ended or tara-agent restarted): failed, never run again. */
   failRunning(reason: string, ids?: string[]): Item[] {
     if (ids && !ids.length) return [];
@@ -2347,36 +2462,7 @@ export class Store {
     return row ? webMessageRow(row) : undefined;
   }
 
-  savePushSubscription(sub: PushSubscriptionRow): void {
-    this.db
-      .prepare(
-        `INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, created_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent`,
-      )
-      .run(sub.endpoint, sub.keys.p256dh, sub.keys.auth, sub.userAgent ?? null, sub.createdAt);
-  }
-
-  deletePushSubscription(endpoint: string): boolean {
-    return this.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(endpoint).changes > 0;
-  }
-
-  pushSubscriptions(): PushSubscriptionRow[] {
-    const rows = this.db.prepare('SELECT * FROM push_subscriptions ORDER BY created_at').all() as Array<{
-      endpoint: string;
-      p256dh: string;
-      auth: string;
-      user_agent: string | null;
-      created_at: number;
-    }>;
-    return rows.map((r) => ({
-      endpoint: r.endpoint,
-      keys: { p256dh: r.p256dh, auth: r.auth },
-      ...(r.user_agent && { userAgent: r.user_agent }),
-      createdAt: r.created_at,
-    }));
-  }
-
-  /** Of these attention keys, the ones not pushed yet. */
+  /** Of these attention keys, the ones not sent yet (`push_sent`, src/web/notify.ts). */
   unpushed(keys: string[]): string[] {
     const seen = this.db.prepare('SELECT 1 FROM push_sent WHERE key = ?');
     return keys.filter((k) => !seen.get(k));
@@ -2400,18 +2486,18 @@ export class Store {
     return new Set(rows.map((r) => r.key));
   }
 
-  /** When a push key was sent, if it was. */
+  /** When an alert key was sent, if it was. */
   pushedAt(key: string): number | undefined {
     return (this.db.prepare('SELECT at FROM push_sent WHERE key = ?').get(key) as { at: number } | undefined)
       ?.at;
   }
 
-  /** Sets when a push key was sent (a repeating one, such as the unread digest). */
+  /** Sets when an alert key was sent (a repeating one, such as the unread digest). */
   setPushed(key: string, at: number): void {
     this.db.prepare('INSERT OR REPLACE INTO push_sent (key, at) VALUES (?, ?)').run(key, at);
   }
 
-  /** Forgets pushed keys older than `before`: an item still open by then is pushed once more. */
+  /** Forgets sent keys older than `before`: an item still open by then is sent once more. */
   prunePushed(before: number): number {
     return Number(this.db.prepare('DELETE FROM push_sent WHERE at < ?').run(before).changes);
   }

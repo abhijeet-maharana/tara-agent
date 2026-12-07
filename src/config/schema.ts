@@ -470,23 +470,26 @@ export const hostConfigSchema = z.object({
     })
     .default({ github: true, urgent: [] }),
   /**
-   * Web Push for the dashboard installed as an app (src/web/push.ts): a notification for each new
-   * `urgent` item of `/attention`, held during `http.quietHours`. Needs the dashboard over HTTPS
-   * (`http.tls`). The VAPID keys are made on first start, in `<stateDir>/vapid.json`. Unset: off.
+   * Alerts in Slack (src/web/notify.ts): a Slack app's bot posts to `channel`, its token (scope
+   * `chat:write`) in tara-agent's env as `TARA_SLACK_BOT_TOKEN` (a secret: never in this file, never given
+   * to a run). A message for each new `urgent` item of `/attention` and, with `waiting`, each new card to
+   * decide or job failure, held during `http.quietHours`. Unset: no alerts (the dashboard shows all).
    */
-  push: z
+  notify: z
     .object({
-      /** Who sends, for the push services (Apple's needs it): `mailto:you@example.com` or an `https:` URL. */
-      subject: z
-        .string()
-        .regex(/^(mailto:\S+@\S+|https:\/\/\S+)$/, 'Use mailto:<address> or an https:// URL'),
       /**
-       * Unread replies and job results (src/http/unread.ts), as one notification that replaces the last:
-       * `all` pushes a chat's reply soon after it is done (not when its page is open) and job results at
-       * most every `unreadEveryMinutes`; `chats` pushes replies only; `off` none. The app icon's count
-       * shows them either way.
+       * Where alerts go: a channel id (`C…`) or `#name` the bot is in, or a person's user id (`U…`) for a
+       * direct message from the bot, which notifies on the phone by default.
        */
-      unread: z.enum(['all', 'chats', 'off']).default('all'),
+      channel: z.string().regex(/^(#[\w-]+|[CGDU][A-Z0-9]{6,})$/, 'A channel id, #name or user id'),
+      /** Also new `waiting` items (cards to decide, a job that failed once), not only `urgent` ones. */
+      waiting: z.boolean().default(true),
+      /**
+       * Unread replies and job results (src/http/unread.ts), as one message: `all` sends a chat's reply
+       * soon after it is done (not when its page is open) and job results at most every
+       * `unreadEveryMinutes`; `chats` replies only; `off` none.
+       */
+      unread: z.enum(['all', 'chats', 'off']).default('chats'),
       unreadEveryMinutes: z.number().int().min(15).default(120),
     })
     .optional(),
@@ -593,7 +596,7 @@ export const projectConfigSchema = z.object({
     .object({
       /**
        * Where a reminder set with `notify` is also sent: POST {id, text}. E.g. the project's own endpoint
-       * that posts to a WhatsApp group. Without it, reminders come as push notifications (host `push`).
+       * that posts to a WhatsApp group. Without it, reminders come as Slack alerts (host `notify`).
        */
       hookUrl: z.string().url().optional(),
       /** What the hook sends to, as the Reminders page names it (e.g. "Ops WhatsApp"). Default "hook". */

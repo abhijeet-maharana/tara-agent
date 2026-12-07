@@ -38,7 +38,14 @@ export function cardContinuer(d: ContinuerDeps) {
     ].join('\n\n');
     try {
       if (item.channel && item.threadTs)
-        await d.handle({ channel: item.channel, threadTs: item.threadTs, ts: item.threadTs, user: by, text });
+        await d.handle({
+          channel: item.channel,
+          threadTs: item.threadTs,
+          ts: item.threadTs,
+          user: by,
+          text,
+          fullAccess: true,
+        });
       else await d.start(item.project, text);
     } catch (err) {
       d.log.error(`[${item.project}] item ${item.id}: could not continue: ${(err as Error).message}`);

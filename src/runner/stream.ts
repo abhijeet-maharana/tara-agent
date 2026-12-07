@@ -19,7 +19,8 @@ export interface RateLimit {
 }
 
 export type StreamEvent =
-  | { kind: 'init'; sessionId: string; model: string }
+  /** `failedMcp`: the MCP servers the CLI could not start (`mcp_servers[].status === 'failed'`). */
+  | { kind: 'init'; sessionId: string; model: string; failedMcp?: string[] }
   /** `parent` is set for calls made inside a sub-agent (Task/Agent tool). */
   | {
       kind: 'tool';
@@ -137,6 +138,15 @@ function parseRateLimit(info: unknown): RateLimit | undefined {
  * Turns `claude -p --output-format stream-json` events into StreamEvents.
  * One CLI event can hold several tool calls, so this returns a list.
  */
+/** The init event's MCP servers that failed to start, when any did. */
+function failedMcp(e: Record<string, unknown>): { failedMcp?: string[] } {
+  const failed = (Array.isArray(e.mcp_servers) ? e.mcp_servers : [])
+    .filter((m): m is Record<string, unknown> => isObject(m) && m.status === 'failed')
+    .map((m) => str(m.name))
+    .filter((n): n is string => Boolean(n));
+  return failed.length ? { failedMcp: failed } : {};
+}
+
 export function parseStreamLine(line: string): StreamEvent[] {
   let e: unknown;
   try {
@@ -149,9 +159,10 @@ export function parseStreamLine(line: string): StreamEvent[] {
 
   switch (e.type) {
     case 'system':
-      return e.subtype === 'init'
-        ? [{ kind: 'init', sessionId: str(e.session_id) ?? '', model: str(e.model) ?? '' }]
-        : [];
+      if (e.subtype !== 'init') return [];
+      return [
+        { kind: 'init', sessionId: str(e.session_id) ?? '', model: str(e.model) ?? '', ...failedMcp(e) },
+      ];
     case 'assistant': {
       const content = isObject(e.message) && Array.isArray(e.message.content) ? e.message.content : [];
       const usage = !parent && isObject(e.message) ? parseUsage(e.message.usage) : undefined;

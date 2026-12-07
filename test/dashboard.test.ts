@@ -786,7 +786,7 @@ describe('start page status', () => {
       canSay: true,
       chat: false,
       voice: false,
-      push: false,
+      alerts: false,
       now: NOW,
       waiting: { cards: 3, notices: 2 },
       attention: {
@@ -1861,7 +1861,7 @@ describe('page scripts', () => {
           canSay: true,
           chat: true,
           voice: true,
-          push: true,
+          alerts: true,
           home: status,
           waiting: { cards: 1, notices: 0 },
           now: NOW,

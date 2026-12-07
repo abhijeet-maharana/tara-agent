@@ -1,9 +1,24 @@
-import { existsSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Project } from '../src/config/schema.js';
-import { jobDataDir, scratchRoot, sessionScratch, sweepScratch } from '../src/runner/workspace.js';
+import {
+  jobDataDir,
+  ownTempDir,
+  scratchRoot,
+  sessionScratch,
+  sweepScratch,
+  sweepTemp,
+} from '../src/runner/workspace.js';
 
 function project(overrides: Partial<Project['config']> = {}): Project {
   return {
@@ -60,5 +75,55 @@ describe('workspace', () => {
     expect(existsSync(path.join(p.dir, '.scratch', 'loose.txt'))).toBe(true);
     // A project without a scratch folder yet is fine.
     expect(sweepScratch([project()], state, 3, now)).toBe(0);
+  });
+});
+
+describe('temp sweep', () => {
+  const old = (p: string) => utimesSync(p, new Date(Date.now() - 4 * DAY), new Date(Date.now() - 4 * DAY));
+
+  it('deletes old leftovers in its own temp folder, and only tara- ones elsewhere', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tara-tmp-'));
+    for (const name of ['tara-mcp-a', 'board-db-b', 'tara-prompt-new']) mkdirSync(path.join(dir, name));
+    writeFileSync(path.join(dir, 'tara-mcp-a', 'x.json'), '{}');
+    old(path.join(dir, 'tara-mcp-a'));
+    old(path.join(dir, 'board-db-b'));
+    const warn: string[] = [];
+    const sweep = (all: boolean) => sweepTemp({ dir, days: 3, users: [], all, warn: (m) => warn.push(m) });
+
+    expect(ownTempDir(dir)).toBe(false); // not sticky
+    expect(await sweep(false)).toBe(1);
+    expect(readdirSync(dir).sort()).toEqual(['board-db-b', 'tara-prompt-new']);
+    chmodSync(dir, 0o1770);
+    expect(ownTempDir(dir)).toBe(true);
+    expect(await sweep(true)).toBe(1);
+    expect(readdirSync(dir)).toEqual(['tara-prompt-new']); // still in use
+    expect(warn).toEqual([]);
+  });
+
+  it("deletes each run user's entries as that user, and goes on when one fails", async () => {
+    const calls: string[][] = [];
+    const warn: string[] = [];
+    const removed = await sweepTemp({
+      dir: '/var/tmp/agent',
+      days: 3,
+      users: ['runner', 'owner', 'runner'],
+      all: true,
+      warn: (m) => warn.push(m),
+      exec: async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (args.includes('owner')) throw new Error('sudo: a password is required\nmore');
+        return '/var/tmp/agent/a\n/var/tmp/agent/b\n';
+      },
+    });
+    expect(calls.map((c) => c.slice(0, 5).join(' '))).toEqual([
+      '/usr/bin/find /var/tmp/agent -mindepth 1 -maxdepth',
+      '/usr/bin/sudo -n -u runner --',
+      '/usr/bin/sudo -n -u owner --',
+    ]);
+    expect(calls[1]).toContain('-mmin');
+    expect(calls[1]).toContain('+4320');
+    expect(calls[0]).toContain(userInfo().username);
+    expect(removed).toBe(4);
+    expect(warn).toEqual(['Temp sweep as owner: sudo: a password is required']);
   });
 });

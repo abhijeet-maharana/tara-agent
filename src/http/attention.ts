@@ -34,7 +34,7 @@ export interface AttentionItem {
   detail?: string;
   url?: string;
   at?: number;
-  /** A health check that needs a look soon (amber), not broken: a softer card, never pushed. */
+  /** A health check that needs a look soon (amber), not broken: a softer card, never alerted. */
   warn?: boolean;
   /** A health check's own page (a site to sign in to, a service's dashboard). */
   link?: string;
@@ -73,15 +73,15 @@ export interface AttentionSources {
   approvals: () => Item[];
   /** Keys the owner skipped (a failing job, a red health check): left out until they change. */
   skipped?: () => Set<string>;
-  /** Permission prompts a run waits on: urgent (pushed), since the run is stopped until answered. */
+  /** Permission prompts a run waits on: urgent (alerted), since the run is stopped until answered. */
   permissions?: () => Array<{ project: string; title: string; at: number; url?: string }>;
   jobs: () => AttentionJob[];
   repos?: RepoReader[];
   pullRequests?: () => Promise<PullRequest[]>;
   urgent?: UrgentRule[];
   /**
-   * Health checks that need a person (`problemChecks`): red ones not `quiet` are urgent (pushed); amber
-   * ones (`status: 'warn'`) wait under Later, so they show on Approvals but are never pushed or counted.
+   * Health checks that need a person (`problemChecks`): red ones not `quiet` are urgent (alerted); amber
+   * ones (`status: 'warn'`) wait under Later, so they show on Approvals but are never alerted or counted.
    */
   health?: () => Array<{
     key: string;

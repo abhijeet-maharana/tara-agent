@@ -1,7 +1,4 @@
-import { mkdtempSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Project } from '../src/config/schema.js';
 import { ADMIN_COOKIE, adminCookieValue } from '../src/http/guards.js';
@@ -9,7 +6,7 @@ import { startHttpServer } from '../src/http/server.js';
 import { type UnreadItem, unreadItems } from '../src/http/unread.js';
 import type { Scheduler } from '../src/scheduler/scheduler.js';
 import { type RunRecord, Store } from '../src/store/store.js';
-import { Push, REPLY_SETTLE_MS, unreadPayload } from '../src/web/push.js';
+import { Notifier, REPLY_SETTLE_MS } from '../src/web/notify.js';
 
 const silent = { info() {}, warn() {}, error() {} };
 /** 12:00 UTC: outside the default quiet hours. */
@@ -139,11 +136,7 @@ describe('unread threads', () => {
   });
 });
 
-describe('unread push', () => {
-  const SUB = {
-    endpoint: 'https://push.example.com/send/abc',
-    keys: { p256dh: 'BPublicKeyOfTheBrowser', auth: 'authsecret' },
-  };
+describe('unread alerts', () => {
   const item = (over: Partial<UnreadItem>): UnreadItem => ({
     threadKey: 'web-shop:1.000001',
     href: '/t/web-shop/1.000001',
@@ -158,11 +151,12 @@ describe('unread push', () => {
   });
   const make = (mode: 'all' | 'chats' | 'off' = 'all') => {
     const state = { now: NOON, unread: [] as UnreadItem[] };
-    const sent: Array<Record<string, unknown>> = [];
-    const push = new Push({
+    const sent: string[] = [];
+    const notifier = new Notifier({
       store: new Store(':memory:'),
-      stateDir: mkdtempSync(path.join(tmpdir(), 'tara-push-')),
-      subject: 'mailto:owner@example.com',
+      token: 'xoxb-test',
+      channel: 'U0OWNER01',
+      dashboardUrl: 'https://desk.example.ts.net',
       attention: async () => ({ items: [], notes: [] }),
       timeZone: 'UTC',
       log: silent,
@@ -170,14 +164,13 @@ describe('unread push', () => {
       unread: () => state.unread,
       unreadMode: mode,
       unreadEveryMinutes: 120,
-      send: async (_s, payload) => void sent.push(JSON.parse(payload)),
+      post: async (_token, body) => void sent.push(body.text),
     });
-    push.subscribe(SUB);
-    return { state, sent, push };
+    return { state, sent, notifier };
   };
 
-  it('pushes a reply once it has settled, as one notification that replaces the last', async () => {
-    const { state, sent, push } = make();
+  it('sends a reply once it has settled, with a link to it', async () => {
+    const { state, sent, notifier } = make();
     const reply = item({
       threadKey: 'web-shop:2.000001',
       href: '/t/web-shop/2.000001',
@@ -188,48 +181,44 @@ describe('unread push', () => {
       at: NOON - 10_000,
     });
     state.unread = [reply];
-    expect(await push.tick()).toBe(0); // its page may be open
+    expect(await notifier.tick()).toBe(0); // its page may be open
     state.now = NOON + REPLY_SETTLE_MS;
-    expect(await push.tick()).toBe(1);
+    expect(await notifier.tick()).toBe(1);
     expect(sent).toEqual([
-      {
-        title: 'Reply ready: Sales',
-        body: 'Sales are up',
-        url: '/t/web-shop/2.000001',
-        tag: 'unread',
-        count: 0, // the Active count: this store has no runs
-      },
+      '*Reply ready: Sales*\nSales are up\n<https://desk.example.ts.net/t/web-shop/2.000001|Open>',
     ]);
-    expect(await push.tick()).toBe(0); // not again
+    expect(await notifier.tick()).toBe(0); // not again
   });
 
-  it('pushes job results at most every unreadEveryMinutes, listing all that is unread', async () => {
-    const { state, sent, push } = make();
+  it('sends job results at most every unreadEveryMinutes, listing all that is unread', async () => {
+    const { state, sent, notifier } = make();
     state.unread = [item({})];
-    expect(await push.tick()).toBe(1);
-    expect(sent[0]).toMatchObject({ title: '1 unread', tag: 'unread', count: 0 });
+    expect(await notifier.tick()).toBe(1);
+    expect(sent[0]).toMatch(/^\*1 unread\*/);
     state.now = NOON + 30 * MIN;
     state.unread = [item({ threadKey: 'web-shop:5.000001', title: 'Backup', at: NOON + 20 * MIN }), item({})];
-    expect(await push.tick()).toBe(0); // held: the last went out 30 min ago
+    expect(await notifier.tick()).toBe(0); // held: the last went out 30 min ago
     state.now = NOON + 121 * MIN;
-    expect(await push.tick()).toBe(1);
-    expect(sent[1]).toMatchObject({ title: '2 unread', body: '• Backup: Done\n• Order sync: Done' });
+    expect(await notifier.tick()).toBe(1);
+    expect(sent[1]).toContain('• <https://desk.example.ts.net/t/web-shop/1.000001|Order sync>: Done');
   });
 
-  it('pushes replies only in chats mode, and nothing when off', async () => {
+  it('sends replies only in chats mode, and nothing when off', async () => {
     const chats = make('chats');
     chats.state.unread = [item({})];
-    expect(await chats.push.tick()).toBe(0);
+    expect(await chats.notifier.tick()).toBe(0);
     const off = make('off');
     off.state.unread = [item({ chat: true })];
-    expect(await off.push.tick()).toBe(0);
+    expect(await off.notifier.tick()).toBe(0);
   });
 
   it('leads with new replies and counts the rest', () => {
+    const { notifier } = make();
     const reply = item({ title: 'Sales', chat: true, headline: 'Sales are up' });
-    expect(unreadPayload([reply], [reply, item({})], 3)).toMatchObject({
+    expect(notifier.unreadNotice([reply], [reply, item({})], 3)).toEqual({
       title: 'Reply ready: Sales',
-      body: 'Sales are up\n+2 more unread',
+      body: 'Sales are up',
+      list: '+2 more unread',
       url: '/sessions',
     });
   });

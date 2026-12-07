@@ -87,4 +87,4 @@ In each project repo, `.tara/deploy.json`:
 
 ## Database changes
 
-A rollback switches the code back, not the data. When a release migrates a database and is then rolled back, the older code may refuse the newer schema (tara-agent says so at start). Restore the copy taken before the deploy ([backups.md](backups.md)) or deploy a fix forward.
+A rollback switches the code back, not the data. When a release migrates a database and is then rolled back, the older code refuses the newer schema (tara-agent says so at start, with the path of the copy). Right before it migrates, tara-agent copies its database to `<stateDir>/pre-migration/tara-v<old version>-<time>.db` (`VACUUM INTO`, the newest three kept). To go back: stop tara-agent, put that copy in place of `tara.db` (and remove `tara.db-wal` and `tara.db-shm`), then start the older release. Or deploy a fix forward.

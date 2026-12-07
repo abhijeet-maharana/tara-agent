@@ -29,6 +29,15 @@ export const adminCookieValue = (adminToken: string) =>
   `v1.${createHmac('sha256', adminToken).update('tara-admin-cookie').digest('base64url')}`;
 export const ADMIN_COOKIE_ATTRS = 'HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000';
 
+/**
+ * What the dashboard cookie holds: a key derived from TARA_HTTP_TOKEN, never the token, for the same
+ * reason as `adminCookieValue`: a browser sends it to every port on the host, so a server a run starts
+ * there could read it, and the token itself would open the whole API (`Authorization: Bearer`).
+ */
+export const tokenCookieValue = (token: string) =>
+  `v1.${createHmac('sha256', token).update('tara-token-cookie').digest('base64url')}`;
+export const TOKEN_COOKIE_ATTRS = 'HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000';
+
 /** Addresses of this machine: a request from one of them could be the agent itself. */
 export function localAddress(address: string | undefined): boolean {
   const a = (address ?? '').replace(/^::ffff:/, '');

@@ -320,10 +320,33 @@ export class QueueWorker {
           ),
         );
       } catch (err) {
-        this.finished(store.finishItem(item.id, 'failed', (err as Error).message));
+        // Refused or not found: the request never reached the server, so nothing went out. A timeout or a
+        // dropped connection may come after the server acted on it: a person settles it, never sent again.
+        const message = (err as Error).message;
+        if (neverSent(err)) this.finished(store.finishItem(item.id, 'failed', message));
+        else
+          for (const settled of store.markUncertain(
+            `${url} did not answer (${errorCode(err) ?? message}): it may or may not have gone out. Check, then say which on the Approvals page.`,
+            [item.id],
+          ))
+            this.finished(settled);
       }
     }
   }
+}
+
+/** A connection error's code (`ECONNREFUSED`, `UND_ERR_SOCKET`…) or a timeout's name. */
+function errorCode(err: unknown): string | undefined {
+  const e = err as { name?: string; code?: unknown; cause?: { code?: string } };
+  if (e.name === 'TimeoutError') return 'timeout';
+  return e.cause?.code ?? (typeof e.code === 'string' ? e.code : undefined);
+}
+
+/** A fetch error that means the request never reached the executor. */
+function neverSent(err: unknown): boolean {
+  return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH'].includes(
+    errorCode(err) ?? '',
+  );
 }
 
 /** What an executor gets for one item: what was approved, and the seal proving it. */

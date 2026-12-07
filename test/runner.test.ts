@@ -1,10 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildClaudeArgs, rewindFilesArgs } from '../src/runner/args.js';
-import { asUser, resolveRunAs } from '../src/runner/as-user.js';
+import { asUser, readableBy, resolveRunAs } from '../src/runner/as-user.js';
 import { buildChildEnv } from '../src/runner/env.js';
 import { type RunOptions, runClaude } from '../src/runner/run.js';
 import { describeTool, parseStreamLine, type StreamEvent } from '../src/runner/stream.js';
@@ -251,6 +252,26 @@ describe('buildChildEnv', () => {
   });
 });
 
+describe('readableBy', () => {
+  it('gives a run file to one user only: mode 600 and an ACL entry, never the shared group', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tara-acl-'));
+    const file = path.join(dir, 'mcp.json');
+    writeFileSync(file, '{}', { mode: 0o600 });
+    const me = resolveRunAs(userInfo().username);
+    readableBy(dir, me, true);
+    readableBy(file, me);
+    const acl = execFileSync('ls', ['-le', file], { encoding: 'utf8' });
+    if (process.platform === 'darwin') {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      expect(acl).toContain(`user:${me.user} allow read`);
+    } else {
+      // setfacl, or the group when ACLs aren't there.
+      expect([0o600, 0o640]).toContain(statSync(file).mode & 0o777);
+    }
+  });
+});
+
 describe('runClaude', () => {
   const run = (mode: string, extra: Partial<RunOptions> = {}) => {
     const events: StreamEvent[] = [];
@@ -266,6 +287,24 @@ describe('runClaude', () => {
     });
     return { outcome, events };
   };
+
+  it("stops a run at once when tara's MCP server failed to start, and says why", async () => {
+    const started = Date.now();
+    const { outcome, events } = run('mcp-failed');
+    const o = await outcome;
+    expect(o.status).toBe('error');
+    expect(o.error).toMatch(/tara's MCP server failed to start/);
+    expect(o.toolCalls).toBe(0);
+    // Stopped at the init event, not at the 10 s timeout.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(events[0]).toMatchObject({ kind: 'init', failedMcp: ['tara'] });
+  });
+
+  it("goes on when only a project's own MCP server failed", async () => {
+    const { outcome, events } = run('other-mcp-failed');
+    expect(await outcome).toMatchObject({ status: 'ok', text: 'done' });
+    expect(events[0]).toMatchObject({ kind: 'init', failedMcp: ['shop'] });
+  });
 
   it('returns the final text, session and usage on success', async () => {
     const { outcome, events } = run('ok');
@@ -361,6 +400,11 @@ describe('runClaude', () => {
     const o = await run('limit').outcome;
     expect(o.status).toBe('limit');
     expect(o.rateLimit?.resetsAt).toBe(1792924200);
+  });
+
+  it('counts a turn that finished as ok, even when the limit event said rejected', async () => {
+    const o = await run('limit-finished').outcome;
+    expect(o).toMatchObject({ status: 'ok', text: 'Done' });
   });
 
   it('reports a run stopped at its budget as over-budget', async () => {

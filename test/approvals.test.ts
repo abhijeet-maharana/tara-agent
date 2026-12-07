@@ -760,6 +760,41 @@ describe('queue worker', () => {
     for (const p of posted) expect(verifySeal(p.item, KEY)).toBe(true);
   });
 
+  it('marks a URL send that timed out uncertain, and one the server refused failed', async () => {
+    let now = Date.parse('2026-10-26T18:00:00Z');
+    const errors = [
+      Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }),
+      new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+    ];
+    const fetchFake = (async () => {
+      throw errors.shift();
+    }) as unknown as typeof fetch;
+    const { project, store, approvals } = setup({ now: () => now });
+    const worker = new QueueWorker({
+      projects: [project],
+      store,
+      log: silent,
+      timeZone: 'UTC',
+      now: () => now,
+      fetch: fetchFake,
+      jobs: { runQueue: async () => 'ok', enabled: () => true },
+    });
+    for (const title of ['Refused', 'Timed out']) {
+      const i = await approvals.propose(project, { kind: 'reel', title, queue: 'content' });
+      await approvals.decide(i.id, { option: 'Approve', by: 'U1' });
+    }
+    for (const iso of ['2026-10-26T18:00:00Z', '2026-10-26T18:31:00Z', '2026-10-28T18:31:00Z']) {
+      now = Date.parse(iso);
+      await worker.tick();
+      await worker.idle();
+    }
+    expect(store.items({ statuses: ['failed'] }).map((i) => i.title)).toEqual(['Refused']);
+    expect(store.items({ statuses: ['uncertain'] })[0]).toMatchObject({
+      title: 'Timed out',
+      result: expect.stringContaining('did not answer (timeout): it may or may not have gone out'),
+    });
+  });
+
   it('hands a slot with nothing due to the queue that fills it, and only then', async () => {
     let now = Date.parse('2026-10-26T18:00:00Z'); // Monday before the 18:30 slot
     const posted: string[] = [];

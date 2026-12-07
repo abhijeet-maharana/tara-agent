@@ -4,7 +4,7 @@ import { FAILED, headline } from './dashboard.js';
 /**
  * Unread: every chat reply and job result counts as unread until the owner opens its session (a session
  * page marks its own thread read while it is open, `POST /read`). The Sessions page tags those rows
- * "unread"; Web Push (src/web/push.ts) notifies them. Unread is separate from Done: the Active tab lists
+ * "unread"; Slack alerts (src/web/notify.ts) tell of them. Unread is separate from Done: the Active tab lists
  * every thread not marked done (`thread_done`, `POST /done`), read or not.
  */
 
@@ -40,7 +40,7 @@ export const threadHref = (threadKey: string) => {
   return `/t/${encodeURIComponent(threadKey.slice(0, at))}/${encodeURIComponent(threadKey.slice(at + 1))}`;
 };
 
-/** The unread threads as the push shows them, newest first. */
+/** The unread threads as the alerts list them, newest first. */
 export function unreadItems(store: Store, names: UnreadNames, threads?: UnreadThread[]): UnreadItem[] {
   return (threads ?? store.unreadThreads()).map((t) => {
     const run = t.lastRun;

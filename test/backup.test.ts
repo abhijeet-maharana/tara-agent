@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -45,5 +45,41 @@ describe('state database safety', () => {
     db.exec(`PRAGMA user_version = ${v + 1}`);
     db.close();
     expect(() => new Store(file)).toThrow(/newer than this build knows/);
+  });
+
+  it('copies the database before it migrates, keeping the newest three', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tara-premig-'));
+    const file = path.join(dir, 'tara.db');
+    const copies = path.join(dir, 'pre-migration');
+    new Store(file).close();
+    // A fresh database has nothing to keep: no copy.
+    expect(existsSync(copies)).toBe(false);
+    let t = Date.UTC(2026, 0, 1, 12, 0, 0);
+    const downgrade = () => {
+      const db = new DatabaseSync(file);
+      const { user_version: v } = db.prepare('PRAGMA user_version').get() as { user_version: number };
+      // The newest migration is undone, so opening the file runs it again.
+      db.exec(
+        `DROP TABLE job_decisions; ALTER TABLE job_claims DROP COLUMN thread_key; ALTER TABLE job_claims DROP COLUMN worked; PRAGMA user_version = ${v - 1}`,
+      );
+      db.close();
+      return v - 1;
+    };
+    for (let i = 0; i < 4; i++) {
+      const from = downgrade();
+      t += 60_000;
+      new Store(file, () => t).close();
+      const copy = path.join(copies, `tara-v${from}-20260101-12${String(i + 1).padStart(2, '0')}00.db`);
+      expect(existsSync(copy)).toBe(true);
+      const old = new DatabaseSync(copy);
+      expect(old.prepare('PRAGMA user_version').get()).toEqual({ user_version: from });
+      old.close();
+    }
+    // The oldest went: the newest three stay.
+    expect(
+      readdirSync(copies)
+        .sort()
+        .map((f) => f.slice(-9, -3)),
+    ).toEqual(['120200', '120300', '120400']);
   });
 });

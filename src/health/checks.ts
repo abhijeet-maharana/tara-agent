@@ -58,6 +58,10 @@ export interface AgentDeps {
   vmHost?: () => VmHostSample | undefined;
   /** The runs' Claude login (src/health/claude-login.ts); undefined = nothing to watch. */
   claudeLogin?: () => Promise<ClaudeLogin | undefined>;
+  /** Slack alerts (host `notify`): why they can't go out, or when the last one did. */
+  alerts?: () => { error?: string; lastAt?: number };
+  /** Whether each run user can read its run files (`probeRunFiles`): the problems, none when fine. */
+  runFiles?: () => Promise<string[]>;
   /** Projects left out at start because their config didn't load. */
   skippedProjects?: () => Array<{ dir: string; message: string }>;
   /** Writes to the state database: undefined when it works, else the error (a read-only disk, damage). */
@@ -202,6 +206,33 @@ export async function agentChecks(d: AgentDeps): Promise<Check[]> {
       `Left out at start (fix the config, then restart): ${skipped.map((p) => `${p.dir}: ${firstLine(p.message)}`).join(' · ')}`,
     );
 
+  if (d.runFiles) {
+    const problems = await d.runFiles();
+    add(
+      'run-files',
+      'Run files',
+      problems.length ? 'bad' : 'ok',
+      problems.length
+        ? `Runs will fail with EACCES: ${problems.join(' · ')}. Check TMPDIR and the run user's group.`
+        : 'Each run user can read its prompt and MCP config',
+    );
+  }
+
+  const alerts = d.alerts?.();
+  if (alerts)
+    add(
+      'alerts',
+      'Slack alerts',
+      alerts.error ? 'bad' : 'ok',
+      alerts.error
+        ? `What needs you doesn't reach Slack: ${firstLine(alerts.error)}`
+        : alerts.lastAt
+          ? `Last alert went out ${ago(at - alerts.lastAt)} ago`
+          : 'Set up; nothing sent since the start',
+      // Red can't be sent to Slack: it shows here and on the Inbox only.
+      { quiet: true },
+    );
+
   const dbError = d.dbWrite?.();
   if (dbError !== undefined)
     add(
@@ -278,7 +309,7 @@ export async function agentChecks(d: AgentDeps): Promise<Check[]> {
   else add('usage', 'Usage limit', 'ok', 'No limit reported lately');
 
   // Claude login: it renews itself until a hard end about 30 days after logging in, then every run fails.
-  // Red pushes a notification (src/http/attention.ts): every run fails until it is fixed.
+  // Red sends an alert (src/http/attention.ts, src/web/notify.ts): every run fails until it is fixed.
   const login = await d.claudeLogin?.();
   if (login) {
     const user = login.user ?? 'the run user';
@@ -436,7 +467,7 @@ export function jobChecks(d: JobsDeps): Check[] {
       name: 'Jobs file',
       status: 'bad',
       detail: `.tara/jobs.json didn't load (the previous jobs keep running): ${firstLine(fileError.message, 300)}`,
-      quiet: true, // in the logs and on the dashboard; not pushed
+      quiet: true, // in the logs and on the dashboard; no alert
     });
 
   let failing = 0;
@@ -492,6 +523,8 @@ export function jobChecks(d: JobsDeps): Check[] {
       if (!madeUp) add('warn', `The ${when} run was stopped by a restart`, true);
     } else if (claim.status === 'held')
       add('warn', `Held at ${when}: usage limit reached; it runs once the limit resets`, true);
+    else if (claim.status === 'interrupted')
+      add('warn', `The ${when} run stopped partway and couldn't continue; not run again (see its thread)`);
   }
 
   const long = d.skills?.() ?? [];
@@ -505,7 +538,7 @@ export function jobChecks(d: JobsDeps): Check[] {
       name: 'Skill size',
       status: 'warn',
       detail: `${long.length} ${long.length === 1 ? 'skill is' : 'skills are'} over ${k(SKILL_MAX_CHARS)} characters, and every run reads all of it: ${shown.join(', ')}${long.length > 5 ? `, +${long.length - 5} more` : ''}. Tidy it: rules in place, detail in references/`,
-      quiet: true, // a slow problem: the page shows it, no push
+      quiet: true, // a slow problem: the page shows it, no alert
     });
   }
 

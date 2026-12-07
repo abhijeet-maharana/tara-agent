@@ -30,7 +30,7 @@ describe('quotes', () => {
 
   it('shows the quote on the Inbox, escaped, and nothing without one', () => {
     const ctx: DashboardContext = { projects: [], timeZone: 'UTC', agentName: 'tara' };
-    const data = { runs: [], projects: [], canSay: false, chat: false, voice: false, push: false, now: 0 };
+    const data = { runs: [], projects: [], canSay: false, chat: false, voice: false, alerts: false, now: 0 };
     expect(inboxPage(ctx, { ...data, quote: 'Do it <now>' })).toContain(
       '<span class="quote-text">Do it &lt;now&gt;</span>',
     );

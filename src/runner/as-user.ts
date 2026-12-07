@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { chmodSync, chownSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
@@ -45,6 +46,32 @@ export function resolveRunAs(user: string): RunAs {
   }
   if (!home || gid === undefined) throw new Error(`claude.runAs: no user "${user}"`);
   return { user, home, gid: Number(gid) };
+}
+
+/**
+ * Lets `runAs` (and tara-agent, the owner) read a run file, or list and enter a run folder, and nobody
+ * else: mode 600 / 700 plus an ACL entry for that one user. Run files hold the run's token (its MCP
+ * config) and prompt; through the shared group instead, a job running as one user could read the files
+ * of a chat running as another and act in that chat with its token. Where ACLs don't work (no `setfacl`,
+ * a filesystem without them) it falls back to the run user's group.
+ */
+export function readableBy(target: string, runAs: RunAs, folder = false): void {
+  chmodSync(target, folder ? 0o700 : 0o600);
+  try {
+    if (process.platform === 'darwin')
+      execFileSync(
+        '/bin/chmod',
+        ['+a', `user:${runAs.user} allow ${folder ? 'list,search' : 'read'}`, target],
+        {
+          stdio: 'ignore',
+        },
+      );
+    else
+      execFileSync('setfacl', ['-m', `u:${runAs.user}:${folder ? 'rx' : 'r'}`, target], { stdio: 'ignore' });
+  } catch {
+    chownSync(target, process.getuid?.() ?? -1, runAs.gid);
+    chmodSync(target, folder ? 0o750 : 0o640);
+  }
 }
 
 /**

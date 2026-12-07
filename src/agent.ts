@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import type { Server } from 'node:http';
-import { homedir, hostname } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { Approvals } from './approvals/approvals.js';
 import { Bridge } from './bridge/bridge.js';
@@ -31,11 +31,11 @@ import { Privileged } from './privileged/privileged.js';
 import { Reminders } from './reminders/reminders.js';
 import { Activity } from './runner/activity.js';
 import { runAgy } from './runner/agy.js';
-import { copySession, resolveChatRunAs, resolveRunAs } from './runner/as-user.js';
+import { copySession, type RunAs, resolveChatRunAs, resolveRunAs } from './runner/as-user.js';
 import { readBackground } from './runner/background.js';
 import { Conversations, TabSweeper } from './runner/browser-tabs.js';
-import { type Runner, runClaude } from './runner/run.js';
-import { scratchPath, sweepScratch } from './runner/workspace.js';
+import { probeRunFiles, type Runner, runClaude } from './runner/run.js';
+import { ownTempDir, scratchPath, sweepScratch, sweepTemp } from './runner/workspace.js';
 import { gateRunner } from './scheduler/gate.js';
 import { QueueWorker } from './scheduler/queues.js';
 import { openRunThread } from './scheduler/run-trigger.js';
@@ -52,7 +52,7 @@ import { isWebChannel, WebChat, webChannel } from './web/chat.js';
 import { CONTINUE_LABEL, cardContinuer } from './web/continue-in.js';
 import { imageStore } from './web/images.js';
 import { chatNamer } from './web/namer.js';
-import { Push } from './web/push.js';
+import { Notifier } from './web/notify.js';
 import { chatStarter } from './web/start-chat.js';
 import { transcribeAudio } from './web/voice.js';
 
@@ -309,7 +309,8 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       log,
       projects,
       timeZone: host.timezone,
-      shareGid: runAs?.gid,
+      runAs,
+      chatUser,
     });
   } else {
     log.warn('http is disabled: approval buttons, permission prompts and send_file are off');
@@ -349,7 +350,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     projects,
     timeZone: host.timezone,
     log,
-    notify: (payload) => push?.send(payload) ?? Promise.resolve(),
+    notify: (notice) => notifier?.send(notice) ?? Promise.resolve(),
     threadPath,
     startRun: (msg) => (manager as SessionManager).handle(msg),
     catchUpMs: host.catchUpHours * 3_600_000,
@@ -381,7 +382,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   };
   const readers = codeReaders(host, projects);
   const pullRequests = host.attention.github ? githubPullRequests() : undefined;
-  const attentionSources = {
+  const attentionSources: AttentionSources = {
     approvals: () => store.items({ statuses: ['pending', 'uncertain'], limit: 500 }),
     permissions: () => bridge?.pendingPermissions() ?? [],
     jobs: () =>
@@ -405,28 +406,30 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         quiet: c.quiet,
         link: c.link,
       })),
-  } satisfies AttentionSources;
+  };
   const attention = () => gatherAttention(attentionSources);
-  // Push for urgent items and what is unread (src/web/push.ts). Git and GitHub items are never urgent, so they aren't read.
-  const push =
-    host.push && host.http.enabled
-      ? new Push({
-          store,
-          stateDir: host.stateDir as string,
-          subject: host.push.subject,
-          attention: () => gatherAttention({ ...attentionSources, repos: [], pullRequests: undefined }),
-          projectTitle: (name) => projects.find((p) => p.config.name === name)?.config.title ?? name,
-          timeZone: host.timezone,
-          quietHours: host.http.quietHours,
-          unread: () =>
-            unreadItems(store, {
-              job: (project, jobId) => scheduler.list(project).find((j) => j.id === jobId)?.name,
-            }),
-          unreadMode: host.push.unread,
-          unreadEveryMinutes: host.push.unreadEveryMinutes,
-          log,
-        })
-      : undefined;
+  // Slack alerts for what needs you and what is unread (src/web/notify.ts). Git and GitHub items are left
+  // out, so they aren't read.
+  const notifier: Notifier | undefined = host.notify
+    ? new Notifier({
+        store,
+        token: env.TARA_SLACK_BOT_TOKEN || undefined,
+        channel: host.notify.channel,
+        dashboardUrl,
+        waiting: host.notify.waiting,
+        attention: () => gatherAttention({ ...attentionSources, repos: [], pullRequests: undefined }),
+        projectTitle: (name) => projects.find((p) => p.config.name === name)?.config.title ?? name,
+        timeZone: host.timezone,
+        quietHours: host.http.quietHours,
+        unread: () =>
+          unreadItems(store, {
+            job: (project, jobId) => scheduler.list(project).find((j) => j.id === jobId)?.name,
+          }),
+        unreadMode: host.notify.unread,
+        unreadEveryMinutes: host.notify.unreadEveryMinutes,
+        log,
+      })
+    : undefined;
   const voice = host.voice && { ...host.voice, apiKey: env.TARA_VOICE_API_KEY || undefined };
   const picker = host.picker && { ...host.picker, apiKey: env.TARA_PICKER_API_KEY || undefined };
   // Chats get a short name from the same small model once their first reply is in (src/web/namer.ts).
@@ -471,6 +474,12 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
                 probeBrowser,
                 vmHost: () => store.lastVmHostSample(),
                 claudeLogin,
+                alerts: notifier && (() => notifier.status()),
+                runFiles: async () => {
+                  const users = [runAs, chatUser].filter((u): u is RunAs => Boolean(u));
+                  const problems = await Promise.all(users.map(probeRunFiles));
+                  return problems.filter((p): p is string => Boolean(p));
+                },
                 skippedProjects: () => skipped,
                 dbWrite: () => store.checkWrite(),
                 pinDrift: () =>
@@ -535,9 +544,16 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
           set: (on) => {
             scheduler.draining = on;
             queues.draining = on;
+            if (manager) manager.draining = on;
             log.info(on ? 'Draining for a restart: no new scheduled or queue runs' : 'Drain ended');
           },
-          state: () => ({ draining: scheduler.draining, liveRuns, queueBatches: queues.busy }),
+          state: () => ({
+            draining: scheduler.draining,
+            liveRuns,
+            queueBatches: queues.busy,
+            // A card's command, or a decision waiting for its job: a restart now would lose its result.
+            handing: approvals.commandsBusy + scheduler.decisionsPending,
+          }),
         },
         // The name the dashboard is opened by is always a good Host.
         hosts: [
@@ -572,7 +588,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
           return p ? readBackground(scratchPath(p, host.stateDir as string, label, scratchId)) : [];
         },
         attention,
-        push,
+        notifier,
         transcribe: voice && ((audio, format) => transcribeAudio(audio, format, voice)),
         startChat: chats.start,
         images,
@@ -604,13 +620,23 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
       })
     : undefined;
   scheduler.start();
+  // Before the queue worker, which would take a card's cut command for an unsent queue item.
+  approvals.recover();
   queues.start();
+  void scheduler
+    .recoverDecisions()
+    .catch((err: Error) => log.error(`recovering job decisions: ${err.message}`));
   reminders.start();
   // Chat messages a crash left unanswered: answered now, or their thread is told (SessionManager.recover).
   void manager.recover().catch((err: Error) => log.error(`recovering chat messages: ${err.message}`));
-  if (push) {
-    log.info(`Push: ${push.count} subscribed browser(s); urgent items, unread: ${host.push?.unread}`);
-    every(() => void push.tick().catch((err: Error) => log.warn(`push: ${err.message}`)), 60_000);
+  if (notifier) {
+    const { error } = notifier.status();
+    if (error) log.warn(`Slack alerts are off: ${error}`);
+    else
+      log.info(
+        `Slack alerts: urgent items${host.notify?.waiting ? ', waiting items' : ''}, unread: ${host.notify?.unread}`,
+      );
+    every(() => void notifier.tick().catch((err: Error) => log.warn(`Slack alerts: ${err.message}`)), 60_000);
   }
   // The machine every 5 minutes, for the Trends view's charts.
   const sample = () => {
@@ -639,6 +665,20 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   };
   sweep();
   every(sweep, 3_600_000);
+  // The temp folder runs share: what crashed runs, restarts and tests left there, after `scratchDays`.
+  const tempDir = tmpdir();
+  const sweepTmp = () =>
+    void sweepTemp({
+      dir: tempDir,
+      days: host.scratchDays,
+      users: [runAs?.user, chatUser?.user].filter((u): u is string => !!u),
+      all: ownTempDir(tempDir),
+      warn: (m) => log.warn(m),
+    }).then((removed) => {
+      if (removed) log.info(`Deleted ${removed} old ${removed === 1 ? 'entry' : 'entries'} in ${tempDir}`);
+    });
+  sweepTmp();
+  every(sweepTmp, 3_600_000);
 
   // Run history and slot claims older than `retentionDays`, once at start and then daily.
   const prune = () => {

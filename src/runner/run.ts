@@ -1,6 +1,6 @@
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, chownSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type { Harness, RunMcpServer } from '../config/schema.js';
 import { projectBrowser } from '../http/browser-usage.js';
 import { nodeBin } from '../util/node-bin.js';
-import { asUser, type RunAs, signalGroup } from './as-user.js';
+import { asUser, type RunAs, readableBy, signalGroup } from './as-user.js';
 import { parseStreamLine, type RateLimit, type StreamEvent, type TokenUsage } from './stream.js';
 
 export interface RunOptions {
@@ -89,18 +89,40 @@ const EXIT_GRACE_MS = 10_000;
 const STDERR_TAIL = 4_000;
 const LIMIT_TEXT = /usage limit|rate limit|out of extra usage/i;
 
-/** Writes the system prompt where only this process and the run's user can read it; removed after the run. */
+/** Writes the system prompt where only this process and the run's user can read it (`readableBy`); removed after the run. */
 function systemPromptFile(text: string, runAs: RunAs | undefined): { file: string; dispose: () => void } {
   const dir = mkdtempSync(path.join(tmpdir(), 'tara-prompt-'));
   const file = path.join(dir, 'system-prompt.md');
   writeFileSync(file, text, { mode: 0o600 });
   if (runAs) {
-    chownSync(dir, process.getuid?.() ?? -1, runAs.gid);
-    chownSync(file, process.getuid?.() ?? -1, runAs.gid);
-    chmodSync(dir, 0o750);
-    chmodSync(file, 0o640);
+    readableBy(dir, runAs, true);
+    readableBy(file, runAs);
   }
   return { file, dispose: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/**
+ * Whether `runAs` can read a run's files (system prompt, MCP config) as tara-agent writes them: a probe
+ * file made the same way, read through sudo as that user. Undefined when it can, else why not. Without
+ * this, a wrong TMPDIR or group showed only as every run failing with EACCES on its prompt file.
+ */
+export async function probeRunFiles(runAs: RunAs): Promise<string | undefined> {
+  let probe: { file: string; dispose: () => void } | undefined;
+  try {
+    probe = systemPromptFile('probe', runAs);
+    const file = probe.file;
+    return await new Promise((resolve) =>
+      execFile('sudo', ['-n', '-u', runAs.user, '/bin/test', '-r', file], (err) =>
+        resolve(
+          err ? `${runAs.user} can't read run files in ${path.dirname(path.dirname(file))}` : undefined,
+        ),
+      ),
+    );
+  } catch (err) {
+    return `can't write run files for ${runAs.user}: ${(err as Error).message}`;
+  } finally {
+    probe?.dispose();
+  }
 }
 
 /** Adds flags before `--allowedTools`, which is variadic and must stay last. */
@@ -123,10 +145,8 @@ function withMcpServers(
   const file = path.join(dir, 'mcp.json');
   writeFileSync(file, JSON.stringify({ mcpServers: servers }), { mode: 0o600 });
   if (runAs) {
-    chownSync(dir, process.getuid?.() ?? -1, runAs.gid);
-    chownSync(file, process.getuid?.() ?? -1, runAs.gid);
-    chmodSync(dir, 0o750);
-    chmodSync(file, 0o640);
+    readableBy(dir, runAs, true);
+    readableBy(file, runAs);
   }
   const at = args.indexOf('--mcp-config');
   const next =
@@ -264,6 +284,11 @@ export function ownTabsSettings(cwd: string): string | undefined {
   });
 }
 
+/** The name of tara's own MCP server in a run's MCP config (`Bridge.open`). */
+export const TARA_MCP = 'tara';
+export const TARA_MCP_FAILED =
+  "tara's MCP server failed to start, so this run could not ask you anything (cards, questions, permission prompts) and was stopped before it did anything. Usually the run user can't start `node` or read the run's MCP config: see tara-agent's log.";
+
 export const runClaude: Runner = async (options) => {
   const started = Date.now();
   let result: Extract<StreamEvent, { kind: 'result' }> | undefined;
@@ -271,6 +296,13 @@ export const runClaude: Runner = async (options) => {
   let rateLimit: RateLimit | undefined;
   let contextTokens: number | undefined;
   let toolCalls = 0;
+  /**
+   * tara's own MCP server (the bridge's `tara`) failed to start: without it the run can't ask a person
+   * (cards, questions, permission prompts), so it must not go on and act unasked. Stopped at once,
+   * before any tool call, with a reason that says where to look.
+   */
+  let taraMissing = false;
+  const stopOnMissingTara = new AbortController();
 
   const prompt = options.systemPrompt ? systemPromptFile(options.systemPrompt, options.runAs) : undefined;
   const servers =
@@ -289,10 +321,18 @@ export const runClaude: Runner = async (options) => {
     CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: '1',
     ...(tabHooks && { TARA_RUN_NONCE: randomUUID() }),
   };
-  const exit = await spawnCli({ ...options, env }, args, options.prompt, (line) => {
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, stopOnMissingTara.signal])
+    : stopOnMissingTara.signal;
+  const exit = await spawnCli({ ...options, env, signal }, args, options.prompt, (line) => {
     for (const event of parseStreamLine(line)) {
-      if (event.kind === 'init') init = event;
-      else if (event.kind === 'tool') toolCalls++;
+      if (event.kind === 'init') {
+        init = event;
+        if (event.failedMcp?.includes(TARA_MCP) && toolCalls === 0) {
+          taraMissing = true;
+          stopOnMissingTara.abort();
+        }
+      } else if (event.kind === 'tool') toolCalls++;
       else if (event.kind === 'rate_limit') rateLimit = event.rateLimit;
       else if (event.kind === 'context') contextTokens = event.tokens;
       else if (event.kind === 'result') result = event;
@@ -325,9 +365,17 @@ export const runClaude: Runner = async (options) => {
       (exit.spawnError as NodeJS.ErrnoException).code === 'ENOENT'
         ? `Claude Code CLI not found ("${options.bin}"). Install it and log in as this user.`
         : exit.spawnError.message;
+  } else if (taraMissing && !options.signal?.aborted) {
+    status = 'error';
+    error = TARA_MCP_FAILED;
   } else if (exit.stopReason) {
     status = exit.stopReason;
-  } else if (rateLimit?.status === 'rejected' || (result?.isError && LIMIT_TEXT.test(result.text))) {
+  } else if (
+    // A turn that finished cleanly is done, whatever the limit event said (with extra usage on, the CLI can
+    // report `rejected` and still finish): as `limit` it would hold every job and run this one again.
+    (rateLimit?.status === 'rejected' && !(exit.code === 0 && result && !result.isError)) ||
+    (result?.isError && LIMIT_TEXT.test(result.text))
+  ) {
     status = 'limit';
     error = result?.text || 'Claude usage limit reached';
   } else if (result?.subtype === 'error_max_budget_usd') {

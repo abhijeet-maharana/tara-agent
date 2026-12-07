@@ -1,10 +1,7 @@
-import { mkdtempSync, statSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Project } from '../src/config/schema.js';
-import type { Attention, AttentionItem } from '../src/http/attention.js';
+import type { AttentionItem } from '../src/http/attention.js';
 import { ADMIN_COOKIE, adminCookieValue } from '../src/http/guards.js';
 import { runLabel } from '../src/http/inbox.js';
 import { iconPng, manifest } from '../src/http/pwa.js';
@@ -13,13 +10,9 @@ import { type HttpOptions, startHttpServer } from '../src/http/server.js';
 import { Activity } from '../src/runner/activity.js';
 import type { Scheduler } from '../src/scheduler/scheduler.js';
 import { Store, type StoredRun } from '../src/store/store.js';
-import { Push, type PushSend, parseSubscription, payloadFor, vapidKeys } from '../src/web/push.js';
+import { Notifier } from '../src/web/notify.js';
 
 const silent = { info() {}, warn() {}, error() {} };
-const SUB = {
-  endpoint: 'https://push.example.com/send/abc',
-  keys: { p256dh: 'BPublicKeyOfTheBrowser', auth: 'authsecret' },
-};
 const item = (over: Partial<AttentionItem>): AttentionItem => ({
   key: 'job-failing:shop/sync:1',
   tier: 'urgent',
@@ -27,115 +20,6 @@ const item = (over: Partial<AttentionItem>): AttentionItem => ({
   project: 'shop',
   title: 'Sync failed',
   ...over,
-});
-const stateDir = () => mkdtempSync(path.join(tmpdir(), 'tara-push-'));
-/** 12:00 UTC: outside the default quiet hours. */
-const NOON = Date.parse('2026-12-05T12:00:00Z');
-
-describe('push', () => {
-  const make = (items: AttentionItem[], over: { now?: number; send?: PushSend } = {}) => {
-    const store = new Store(':memory:');
-    const sent: Array<{ endpoint: string; body: Record<string, unknown> }> = [];
-    const attention: Attention = { items, notes: [] };
-    const push = new Push({
-      store,
-      stateDir: stateDir(),
-      subject: 'mailto:owner@example.com',
-      attention: async () => attention,
-      timeZone: 'UTC',
-      log: silent,
-      now: () => over.now ?? NOON,
-      send:
-        over.send ??
-        (async (sub, payload) => {
-          sent.push({ endpoint: sub.endpoint, body: JSON.parse(payload) });
-        }),
-    });
-    return { store, push, sent, attention };
-  };
-
-  it('keeps one VAPID key pair in the state folder, readable by its owner only', () => {
-    const dir = stateDir();
-    const keys = vapidKeys(dir);
-    expect(keys.publicKey).toMatch(/^[\w-]{80,}$/);
-    expect(vapidKeys(dir)).toEqual(keys);
-    expect(statSync(path.join(dir, 'vapid.json')).mode & 0o777).toBe(0o600);
-  });
-
-  it('takes only https subscriptions with both keys', () => {
-    expect(parseSubscription(SUB)).toEqual(SUB);
-    expect(parseSubscription({ ...SUB, endpoint: 'http://push.example.com/x' })).toBeUndefined();
-    expect(parseSubscription({ endpoint: SUB.endpoint, keys: { p256dh: 'x' } })).toBeUndefined();
-    expect(parseSubscription('nope')).toBeUndefined();
-  });
-
-  it('pushes each new urgent item once, and nothing that is only waiting', async () => {
-    const { push, sent, attention } = make([
-      item({}),
-      item({ key: 'approval:1', tier: 'waiting', title: 'Card' }),
-    ]);
-    expect(await push.tick()).toBe(0); // nobody subscribed
-    push.subscribe(SUB, 'iPhone');
-    expect(await push.tick()).toBe(1);
-    expect(sent).toEqual([
-      {
-        endpoint: SUB.endpoint,
-        body: { title: 'Sync failed', body: 'shop', url: '/approvals', tag: 'job-failing:shop/sync:1' },
-      },
-    ]);
-    expect(await push.tick()).toBe(0);
-    // Failing again is a new key: pushed again.
-    attention.items.push(item({ key: 'job-failing:shop/sync:2', title: 'Sync failed 2 times in a row' }));
-    expect(await push.tick()).toBe(1);
-    expect(sent).toHaveLength(2);
-  });
-
-  it('holds urgent items in quiet hours and sends those still open after, as one', async () => {
-    let now = Date.parse('2026-12-05T23:30:00Z');
-    const store = new Store(':memory:');
-    const sent: string[] = [];
-    const push = new Push({
-      store,
-      stateDir: stateDir(),
-      subject: 'mailto:owner@example.com',
-      attention: async () => ({ items: [item({}), item({ key: 'k2', title: 'Backup failed' })], notes: [] }),
-      timeZone: 'UTC',
-      log: silent,
-      now: () => now,
-      send: async (_s, payload) => void sent.push(payload),
-    });
-    push.subscribe(SUB);
-    expect(await push.tick()).toBe(0);
-    expect(sent).toEqual([]);
-    now = Date.parse('2026-12-06T07:01:00Z');
-    expect(await push.tick()).toBe(2);
-    expect(JSON.parse(sent[0] as string)).toMatchObject({ title: '2 urgent items', url: '/approvals' });
-  });
-
-  it('drops subscriptions the push service says are gone, and retries when nothing got through', async () => {
-    let status = 500;
-    const { push, store } = make([item({})], {
-      send: async () => {
-        throw Object.assign(new Error('nope'), { statusCode: status });
-      },
-    });
-    push.subscribe(SUB);
-    expect(await push.tick()).toBe(0);
-    expect(store.unpushed(['job-failing:shop/sync:1'])).toHaveLength(1); // tried again next tick
-    status = 410;
-    expect(await push.send({ title: 'x' })).toEqual({ sent: 0, failed: 0 });
-    expect(push.count).toBe(0);
-  });
-
-  it('says one item in full and many as a list', () => {
-    expect(payloadFor([item({ detail: 'login expired', url: '/health' })], () => 'Shop')).toEqual({
-      title: 'Sync failed',
-      body: 'Shop: login expired',
-      url: '/health',
-      tag: 'job-failing:shop/sync:1',
-    });
-    expect(payloadFor([item({}), item({ key: 'b', title: 'B' })]).body).toBe('• Sync failed\n• B');
-  });
 });
 
 describe('installed app files', () => {
@@ -485,28 +369,26 @@ describe('app routes', () => {
     expect(got).toEqual([[64, 'm4a']]);
   });
 
-  it('subscribes a browser for push', async () => {
-    const store = new Store(':memory:');
-    const push = new Push({
-      store,
-      stateDir: stateDir(),
-      subject: 'mailto:owner@example.com',
+  it('sends a test alert to Slack from an unlocked browser', async () => {
+    const posted: string[] = [];
+    const notifier = new Notifier({
+      store: new Store(':memory:'),
+      token: 'xoxb-test',
+      channel: 'U0OWNER01',
+      dashboardUrl: 'https://desk.example.ts.net',
       attention: async () => ({ items: [], notes: [] }),
       timeZone: 'UTC',
       log: silent,
-      send: async () => {},
+      post: async (_token, body) => void posted.push(body.text),
     });
-    const { base } = await start({ push });
-    const key = (await (
-      await fetch(`${base}/push/key`, { headers: { cookie: 'tara_token=tok' } })
-    ).json()) as { publicKey: string };
-    expect(key.publicKey).toBe(push.publicKey);
-    const sub = (body: unknown) =>
-      fetch(`${base}/push/subscribe`, { method: 'POST', headers: unlocked, body: JSON.stringify(body) });
-    expect((await sub({ subscription: { endpoint: 'x' } })).status).toBe(400);
-    expect((await sub({ subscription: SUB })).status).toBe(200);
-    expect(push.count).toBe(1);
-    const test = await fetch(`${base}/push/test`, { method: 'POST', headers: unlocked });
+    const { base } = await start({ notifier });
+    expect(
+      (await fetch(`${base}/notify/test`, { method: 'POST', headers: { cookie: 'tara_token=tok' } })).status,
+    ).toBe(403);
+    const test = await fetch(`${base}/notify/test`, { method: 'POST', headers: unlocked });
     expect(await test.json()).toEqual({ sent: 1, failed: 0 });
+    expect(posted).toEqual([
+      '*Test alert*\nAlerts reach this Slack channel.\n<https://desk.example.ts.net/inbox|Open>',
+    ]);
   });
 });

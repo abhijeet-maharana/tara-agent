@@ -35,9 +35,8 @@ function offlinePage(agentName: string): string {
 }
 
 /**
- * The service worker: shows pushed notifications (src/web/push.ts) and opens their page on a tap, puts
- * the Sessions page's Active count on the app icon, and
- * shows the offline page when a page can't load. Nothing is cached: every page is read fresh.
+ * The service worker: shows the offline page when a page can't load. Nothing is cached: every page is
+ * read fresh. (Alerts go to Slack, src/web/notify.ts.)
  */
 export function serviceWorker(agentName: string): string {
   return `const NAME = ${JSON.stringify(agentName)};
@@ -47,32 +46,6 @@ self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', (e) => {
   if (e.request.mode !== 'navigate') return;
   e.respondWith(fetch(e.request).catch(() => new Response(OFFLINE, { headers: { 'content-type': 'text/html; charset=utf-8' } })));
-});
-self.addEventListener('push', (e) => {
-  let d = {};
-  try { d = e.data ? e.data.json() : {}; } catch { d = { title: e.data && e.data.text() }; }
-  // The Active count goes on the app icon.
-  if (typeof d.count === 'number') try { self.navigator.setAppBadge?.(d.count); } catch {}
-  // Every push must show a notification (Safari ends the subscription otherwise).
-  e.waitUntil(self.registration.showNotification(d.title || NAME, {
-    body: d.body || '',
-    tag: d.tag,
-    renotify: Boolean(d.tag),
-    icon: '/icons/icon-192.png',
-    badge: '/icons/icon-192.png',
-    data: { url: d.url || '/inbox' },
-  }));
-});
-self.addEventListener('notificationclick', (e) => {
-  e.notification.close();
-  const url = new URL((e.notification.data && e.notification.data.url) || '/inbox', self.location.origin).href;
-  e.waitUntil((async () => {
-    const own = url.startsWith(self.location.origin);
-    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const win = own && wins.find((w) => w.url.startsWith(self.location.origin));
-    if (win) { await win.focus(); return win.navigate(url); }
-    return self.clients.openWindow(url);
-  })());
 });
 `;
 }

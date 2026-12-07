@@ -1,5 +1,8 @@
+import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { Project } from '../config/schema.js';
 
 /**
@@ -80,6 +83,75 @@ export function sweepScratch(projects: Project[], stateDir: string, days: number
       } catch {
         // missing marker or a file that couldn't be removed: try again next sweep
       }
+    }
+  }
+  return removed;
+}
+
+/** Runs a command and gives its stdout. */
+export type Exec = (cmd: string, args: string[]) => Promise<string>;
+
+const execText: Exec = async (cmd, args) =>
+  (await promisify(execFile)(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })).stdout;
+
+/**
+ * Whether tara-agent's temp folder is its own (owned by this user, sticky like /tmp so each user deletes
+ * only its own entries): the folder deploy/split-users.sh makes for the service and its runs. There every
+ * leftover is swept; in any other temp folder (a laptop's, or /tmp) only the `tara-` ones.
+ */
+export function ownTempDir(dir: string): boolean {
+  try {
+    const st = statSync(dir);
+    return st.uid === process.getuid?.() && (st.mode & 0o1000) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deletes what sits in the temp folder (TMPDIR, which runs inherit) untouched for `days`: folders a run
+ * that crashed, a restart or a repo's tests left there. Only top-level entries, by their own time. Each
+ * user deletes its own entries, the run users through sudo (`users`, as for runs). Returns how many it
+ * deleted. Never throws: a user it can't act as is logged and tried again next sweep.
+ */
+export async function sweepTemp(opts: {
+  dir: string;
+  days: number;
+  /** Run users besides this one (`claude.runAs`, `claude.chatRunAs`). */
+  users: string[];
+  /** Sweep everything there, not only `tara-` entries (see `ownTempDir`). */
+  all: boolean;
+  warn: (message: string) => void;
+  exec?: Exec;
+}): Promise<number> {
+  const exec = opts.exec ?? execText;
+  const self = userInfo().username;
+  let removed = 0;
+  for (const user of new Set([self, ...opts.users])) {
+    const find = [
+      '/usr/bin/find',
+      opts.dir,
+      '-mindepth',
+      '1',
+      '-maxdepth',
+      '1',
+      '-user',
+      user,
+      ...(opts.all ? [] : ['-name', 'tara-*']),
+      '-mmin',
+      `+${Math.round(opts.days * 1440)}`,
+      '-print',
+      '-exec',
+      '/bin/rm',
+      '-rf',
+      '{}',
+      '+',
+    ];
+    const [cmd, ...args] = user === self ? find : ['/usr/bin/sudo', '-n', '-u', user, '--', ...find];
+    try {
+      removed += (await exec(cmd as string, args)).split('\n').filter(Boolean).length;
+    } catch (err) {
+      opts.warn(`Temp sweep as ${user}: ${(err as Error).message.split('\n')[0]}`);
     }
   }
   return removed;

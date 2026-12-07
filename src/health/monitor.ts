@@ -18,7 +18,7 @@ export interface Check {
   /** One plain line: what is wrong, or what was seen when fine. */
   detail: string;
   link?: string;
-  /** Shown on the pages only, never pushed (a slow problem, or one told elsewhere, e.g. a failed job). */
+  /** Shown on the pages only, never alerted (a slow problem, or one told elsewhere, e.g. a failed job). */
   quiet?: boolean;
 }
 
@@ -71,7 +71,7 @@ const RANK: Record<HealthStatus, number> = { bad: 0, warn: 1, ok: 2 };
 
 /**
  * The checks that become cards on Approvals → Problems: confirmed red ones (urgent unless `quiet`) and
- * amber ones (never pushed). A job's failing streak is left out: the job's own card says it.
+ * amber ones (never alerted). A job's failing streak is left out: the job's own card says it.
  */
 export const problemChecks = (checks: CheckView[]) =>
   checks.filter((c) => c.status !== 'ok' && !c.unconfirmed && !/^jobs:[^:]+:failing:/.test(c.key));
@@ -136,7 +136,7 @@ export function parseProjectChecks(body: unknown, sourceId: string, project: str
  * Runs every source on an interval and keeps the latest answers for the page. A check counts as red
  * only after `confirmAfter` red checks in a row; that change, and its recovery, are stored (the history
  * on the page). The confirmed state lives in the database, so a restart keeps it. A confirmed red check
- * is on the Inbox (src/http/attention.ts), pushed unless `quiet`.
+ * is on the Inbox (src/http/attention.ts), alerted unless `quiet`.
  */
 export class HealthMonitor {
   private latest: HealthSnapshot | undefined;

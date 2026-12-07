@@ -32,7 +32,7 @@ tara-agent runs on your own server around the clock. It runs scheduled jobs, ans
 - **Many projects, one agent.** Every project keeps its own repo, instructions, skills and tools.
 
 **See everything**
-- **Web dashboard.** What's running, what needs you, failing jobs, the day's schedule, full transcripts of every run, and your repos' uncommitted changes. Installs as an app on your phone, with an inbox, push for urgent items only and voice notes in chat.
+- **Web dashboard.** What's running, what needs you, failing jobs, the day's schedule, full transcripts of every run, and your repos' uncommitted changes. Installs as an app on your phone, with an inbox and voice notes in chat; what needs you comes as a Slack alert.
 - **`tara-agent doctor`.** One command checks the config, every job's skill, required services, shared skills and the running agent's health checks.
 - **Project services and data.** `packages/kit` gives a project's own server its SQLite database with migrations, a data API (shown on the dashboard's **Data** tab and used by agents' data tools), a tara-agent client and HTTP access rules.
 - **Deploys, backups, host checks.** `deploy/` holds release folders with automatic rollback, encrypted off-site backups with a monthly restore test, and a heartbeat and cleanup for the host.
@@ -60,7 +60,7 @@ There are bigger and more polished projects. Pick tara-agent when you want **app
 3. Claude's progress streams into the thread as a task list, followed by the answer.
 4. Scheduled jobs use the same path: on their cron time, tara-agent opens a `Run <job>` thread on the dashboard and runs the job's script and prompt there. Replying on its page continues the job's session.
 5. Everything (sessions, runs, approvals) is stored in a local SQLite file. The dashboard and local API read from it.
-6. Only urgent things (a red health check, a run waiting on a permission prompt, a job that keeps failing, a reminder) are pushed to your phone.
+6. What needs you (a card to decide, a red health check, a run waiting on a permission prompt, a failing job, a reminder) comes as a message in a Slack channel of yours, with a link to it.
 
 Anything that goes out to other people (an email, a post, a reply) waits as a card until you approve it:
 
@@ -90,7 +90,7 @@ About 10 minutes from clone to a reply in the dashboard:
 3. **Secrets:** put `TARA_HTTP_TOKEN` (opens the dashboard) and `TARA_ADMIN_TOKEN` (unlocks a browser for decisions and chat) in `~/.config/tara-agent/env` (see [`.env.example`](.env.example)). Any long random string works: `openssl rand -hex 24`.
 4. **Each project:** add `<repo>/.tara/config.json` with at least a `name` (see [`examples/project`](examples/project/.tara)). `node dist/index.js validate` checks the config.
 5. **Run:** `set -a; . ~/.config/tara-agent/env; set +a; node dist/index.js`. The service units below load the env file for you; a plain `node` start does not.
-6. **Open the dashboard on your phone:** `http://<machine-ip>:4100/?token=<TARA_HTTP_TOKEN>`, then unlock it on `/unlock` with `TARA_ADMIN_TOKEN`. Installing it as an app and push notifications need HTTPS ([Installed app](docs/configuration.md#installed-app)), for example `https://desk.example.ts.net` with `tailscale cert`.
+6. **Open the dashboard on your phone:** `http://<machine-ip>:4100/?token=<TARA_HTTP_TOKEN>`, then unlock it on `/unlock` with `TARA_ADMIN_TOKEN`. Installing it as an app needs HTTPS ([Installed app](docs/configuration.md#installed-app)), for example `https://desk.example.ts.net` with `tailscale cert`.
 
 Write a message in the Inbox chat box. Claude replies on the conversation's page.
 
@@ -162,7 +162,7 @@ Each goes to `/Library/LaunchDaemons/<label>.plist` (root:wheel 644) and logs to
 - **No secrets in a plist** (every user can read them). A service starts through `tara-env-exec`, which loads its env file and then runs it.
 - **PATH** in each plist includes `/opt/homebrew/bin`: launchd's own doesn't.
 - **Temp folder:** the agent's default temp (`/var/folders/…`) is private to it, but each run's prompt and MCP files must be readable by the run user. So `tara-agent.plist` sets `TMPDIR=/var/tmp/tara-agent`, which `split-users.sh` makes (agent user, run user's group, mode 1770): the twin of systemd's `PrivateTmp`.
-- **Claude login:** on macOS it lives in the user's keychain, which a service user can't open. Make a year-long token as the run user (`sudo -u tara -i claude setup-token`), write it to a file only the agent user reads (`sudo sh -c 'umask 077; cat >/etc/tara-agent/claude-oauth-token; chown root:_tara-agent /etc/tara-agent/claude-oauth-token; chmod 640 /etc/tara-agent/claude-oauth-token'`, paste, Enter, Ctrl-D; macOS `install` can't read `/dev/stdin`) and set `TARA_CLAUDE_OAUTH_TOKEN_FILE=/etc/tara-agent/claude-oauth-token` in `/etc/tara-agent.env`. tara-agent reads the file and writes the token to each run's fd 3 through a pipe (the CLI reads no token from an open file), never in its environment or command line; the file's date is the token's start, and the Health page warns from 30 days before it ends (an urgent push once that check turns red). Check it with a real run (a chat or a job's Run now), the path that must work.
+- **Claude login:** on macOS it lives in the user's keychain, which a service user can't open. Make a year-long token as the run user (`sudo -u tara -i claude setup-token`), write it to a file only the agent user reads (`sudo sh -c 'umask 077; cat >/etc/tara-agent/claude-oauth-token; chown root:_tara-agent /etc/tara-agent/claude-oauth-token; chmod 640 /etc/tara-agent/claude-oauth-token'`, paste, Enter, Ctrl-D; macOS `install` can't read `/dev/stdin`) and set `TARA_CLAUDE_OAUTH_TOKEN_FILE=/etc/tara-agent/claude-oauth-token` in `/etc/tara-agent.env`. tara-agent reads the file and writes the token to each run's fd 3 through a pipe (the CLI reads no token from an open file), never in its environment or command line; the file's date is the token's start, and the Health page warns from 30 days before it ends (an urgent alert once that check turns red). Check it with a real run (a chat or a job's Run now), the path that must work.
 - **First install:** `split-users.sh` installs the plist pointing at `/opt/tara-agent/current` (`RELEASE`), then the first `tara-deploy tara-agent` makes that release and loads the job ([docs/deploy.md](docs/deploy.md)).
 - **Project services:** `sudo deploy/add-service-user.sh <user> <home> [<log label>...]` makes each service's hidden role account, its private `TMPDIR` (`<home>/tmp`) and its rotated log files.
 - **Logs view:** `health.logUnits` are launchd labels on macOS, read from `health.logDir` (default `/Library/Logs/tara-agent`). Each service starts its entry file with `import '@tara-agent/kit/log-time'` so its lines carry a time.
@@ -179,7 +179,7 @@ No commands to remember: just write in the Inbox chat box, or tap 🎤 for a voi
 | `stop` (or `cancel`) | Stops whatever is running in the thread, a chat turn or a job. Only the word on its own; "stop the ads" is a normal message. The page's **Stop** does the same |
 | `run <job name>` | Runs a job now. In the Inbox it gets its own `Run` thread; as a reply on a session page, the run posts its result there. A job id or a skill the job uses works too (`run google-analytics`); several matches get buttons. A job of another project gets a **Run in &lt;project&gt;** button |
 | "Which jobs run today?" | Claude answers with its `list_jobs` tool |
-| "Remind me on the 19th of every month to file GSTR-3B" | Claude sets it with `set_reminder`; on time tara-agent opens a `Run Reminder` thread and pushes it to your phone, with no Claude run. "What reminders do I have?" and "cancel that one" work too |
+| "Remind me on the 19th of every month to file GSTR-3B" | Claude sets it with `set_reminder`; on time tara-agent opens a `Run Reminder` thread and sends it to Slack, with no Claude run. "What reminders do I have?" and "cancel that one" work too |
 
 ## Dashboard
 

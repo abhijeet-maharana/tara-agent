@@ -37,6 +37,33 @@ process.stdin.on('end', () => {
     case 'hang':
       setInterval(() => {}, 1000);
       return;
+    case 'mcp-failed':
+      // tara's MCP server failed to start (another one did); then it would work for a while.
+      out({
+        type: 'system',
+        subtype: 'init',
+        session_id: sid,
+        model: 'm',
+        mcp_servers: [
+          { name: 'tara', status: 'failed' },
+          { name: 'shop', status: 'connected' },
+        ],
+      });
+      setInterval(() => {}, 1000);
+      return;
+    case 'other-mcp-failed':
+      out({
+        type: 'system',
+        subtype: 'init',
+        session_id: sid,
+        model: 'm',
+        mcp_servers: [
+          { name: 'tara', status: 'connected' },
+          { name: 'shop', status: 'failed' },
+        ],
+      });
+      process.stdout.write(readFileSync(fixture, 'utf8').split('\n').slice(1).join('\n'));
+      break;
     case 'orphan': {
       // Finishes its turn but leaves a child (like a browser or an MCP server) holding stdout open.
       const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
@@ -67,6 +94,22 @@ process.stdin.on('end', () => {
         permission_denials: [],
       });
       process.exitCode = 1;
+      break;
+    case 'limit-finished':
+      // Over the limit with extra usage on: the CLI reports `rejected` and still finishes the turn.
+      out({ type: 'system', subtype: 'init', session_id: sid, model: 'm' });
+      out({
+        type: 'rate_limit_event',
+        rate_limit_info: { status: 'rejected', resetsAt: 1792924200, rateLimitType: 'five_hour' },
+      });
+      out({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'Done',
+        session_id: sid,
+        permission_denials: [],
+      });
       break;
     case 'budget':
       // What the real CLI prints when --max-budget-usd stops a run (claude 2.1.331).

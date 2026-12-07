@@ -444,6 +444,16 @@ describe('agentChecks', () => {
     });
   });
 
+  it('says when a run user cannot read its run files', async () => {
+    const bad = byName(
+      await agentChecks(deps({ runFiles: async () => ["tara can't read run files in /tmp"] })),
+    );
+    expect(bad['Run files']?.[0]).toBe('bad');
+    expect(bad['Run files']?.[1]).toContain("tara can't read run files in /tmp");
+    const ok = byName(await agentChecks(deps({ runFiles: async () => [] })));
+    expect(ok['Run files']).toEqual(['ok', 'Each run user can read its prompt and MCP config']);
+  });
+
   it('reports projects left out at start and the daily database copy', async () => {
     const c = byName(
       await agentChecks(

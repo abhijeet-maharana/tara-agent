@@ -19,7 +19,7 @@ import type { McpServers } from '../vault/mcp-servers.js';
 import { type Vault, VaultError } from '../vault/vault.js';
 import type { WebChat } from '../web/chat.js';
 import type { ImageStore, ImageUpload } from '../web/images.js';
-import type { Push } from '../web/push.js';
+import type { Notifier } from '../web/notify.js';
 import { allowList } from './access.js';
 import { unlockPage } from './approvals.js';
 import type { Attention } from './attention.js';
@@ -36,6 +36,8 @@ import {
   localAddress,
   sameSecret,
   TOKEN_COOKIE,
+  TOKEN_COOKIE_ATTRS,
+  tokenCookieValue,
 } from './guards.js';
 import { HttpError, pathParts, readBody, redirect, sendHtml, sendJson, sendText } from './io.js';
 import { locationReporter, passThrough } from './proxy.js';
@@ -71,7 +73,8 @@ export interface HttpOptions {
   /** Draining before a restart (`POST /drain`), and what still runs, for `/health`'s `idle`. */
   drain?: {
     set(on: boolean): void;
-    state(): { draining: boolean; liveRuns: number; queueBatches: number };
+    /** `handing`: cards' commands running and decisions waiting for their job. */
+    state(): { draining: boolean; liveRuns: number; queueBatches: number; handing?: number };
   };
   /**
    * Requests for paths tara-agent doesn't serve are passed through to this URL, e.g. the service that
@@ -141,8 +144,8 @@ export interface HttpOptions {
   observe?: Pick<Observability, 'trends' | 'logs' | 'metrics'>;
   /** The shared Chromes (host `browsers`): the Browsers page shows them and what each project needs. */
   browsers?: HostConfig['browsers'];
-  /** Web Push for the installed app (src/web/push.ts): `/push/*`. */
-  push?: Pick<Push, 'publicKey' | 'subscribe' | 'unsubscribe' | 'send'>;
+  /** Slack alerts (src/web/notify.ts): `POST /notify/test`. */
+  notifier?: Pick<Notifier, 'send'>;
   /** Speech-to-text for the chat boxes' mic (`POST /voice`); `format` is a file extension such as m4a. */
   transcribe?: (audio: Buffer, format: string) => Promise<string | undefined>;
   /** Starts a dashboard conversation in a project as its owner (`POST /chat`, the Inbox's chat box). */
@@ -178,7 +181,7 @@ export interface HttpOptions {
  */
 /** Paths tara-agent serves itself; with a fallback, everything else is passed through. */
 const OWN_PATH =
-  /^\/(?:$|(?:health|metrics|reload|drain|attention|jobs|runs|sessions|threads|schedule|approvals|queue|items|reminders|vault|unlock|code|internal|p|app|glance|inbox|chat|voice|push|icons|sw\.js|manifest\.webmanifest)(?:\/|$))/;
+  /^\/(?:$|(?:health|metrics|reload|drain|attention|jobs|runs|sessions|threads|schedule|approvals|queue|items|reminders|vault|unlock|code|internal|p|app|glance|inbox|chat|voice|notify|icons|sw\.js|manifest\.webmanifest)(?:\/|$))/;
 
 // Kept importable from here (tests and older callers).
 export { adminCookieValue, crossSite, trustedHost } from './guards.js';
@@ -253,9 +256,14 @@ export async function startHttpServer(options: HttpOptions): Promise<Server> {
   /** Bearer header, or (for browsers) the cookie set by opening any page once with `?token=…`. */
   const tokenHolder = (req: IncomingMessage) => {
     if (!options.token) return true;
-    if (req.headers.authorization === `Bearer ${options.token}`) return true;
-    const held = (req.headers.cookie ?? '').split(/;\s*/).find((x) => x.startsWith(`${TOKEN_COOKIE}=`));
-    return held?.slice(TOKEN_COOKIE.length + 1) === options.token;
+    const bearer = req.headers.authorization;
+    if (bearer?.startsWith('Bearer ') && sameSecret(bearer.slice(7), options.token)) return true;
+    const held = cookie(req, TOKEN_COOKIE);
+    // The raw token: a browser signed in before the derived key, upgraded on this request (below).
+    return (
+      held !== undefined &&
+      (sameSecret(held, tokenCookieValue(options.token)) || sameSecret(held, options.token))
+    );
   };
   const NEEDS_TOKEN = 'Open the dashboard once with ?token=<TARA_HTTP_TOKEN> added to the address.';
 
@@ -504,16 +512,20 @@ export async function startHttpServer(options: HttpOptions): Promise<Server> {
     const internalPath = url.pathname.startsWith('/internal/');
     // A browser still holding the raw admin token in its cookie gets the derived key instead.
     const adminCookie = cookie(req, ADMIN_COOKIE);
+    const cookies: string[] = [];
     if (options.adminToken && adminCookie && sameSecret(adminCookie, options.adminToken))
-      res.setHeader(
-        'set-cookie',
-        `${ADMIN_COOKIE}=${adminCookieValue(options.adminToken)}; ${ADMIN_COOKIE_ATTRS}`,
-      );
-    if (options.token && !internalPath && url.searchParams.get('token') === options.token) {
+      cookies.push(`${ADMIN_COOKIE}=${adminCookieValue(options.adminToken)}; ${ADMIN_COOKIE_ATTRS}`);
+    // Likewise a browser holding the raw dashboard token.
+    const tokenCookie = cookie(req, TOKEN_COOKIE);
+    if (options.token && tokenCookie && sameSecret(tokenCookie, options.token))
+      cookies.push(`${TOKEN_COOKIE}=${tokenCookieValue(options.token)}; ${TOKEN_COOKIE_ATTRS}`);
+    if (cookies.length) res.setHeader('set-cookie', cookies);
+    const given = url.searchParams.get('token');
+    if (options.token && !internalPath && given !== null && sameSecret(given, options.token)) {
       url.searchParams.delete('token');
       res.writeHead(303, {
         location: url.pathname + url.search,
-        'set-cookie': `${TOKEN_COOKIE}=${options.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`,
+        'set-cookie': `${TOKEN_COOKIE}=${tokenCookieValue(options.token)}; ${TOKEN_COOKIE_ATTRS}`,
       });
       res.end();
       return;

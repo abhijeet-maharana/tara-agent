@@ -228,13 +228,23 @@ describe('request_privileged', () => {
       'No action "reboot"',
     );
     await expect(bridge.requestPrivileged(t, { reason: 'r' })).rejects.toThrow('either an "action" or');
+    // A run calling /internal directly can't push the command out of the card's view with a long reason.
+    await expect(
+      bridge.requestPrivileged(t, { command: 'id', reason: `${'x'.repeat(2_001)}` }),
+    ).rejects.toThrow('"reason" is longer than 2000 characters');
+    await expect(bridge.requestPrivileged(t, { command: 'x'.repeat(2_001), reason: 'r' })).rejects.toThrow(
+      '"command" is longer than 2000 characters',
+    );
 
     const manual = await bridge.requestPrivileged(t, {
       command: 'sudo apt install ffmpeg',
       reason: 'ffmpeg is missing',
     });
     expect(manual).toEqual({ id: 'id2', options: ['I ran it, continue', 'Reject'] });
-    expect(store.getItem('id2')?.body).toContain('```\nsudo apt install ffmpeg\n```');
+    // The command comes first, before the run's own words.
+    expect(store.getItem('id2')?.body).toMatch(
+      /^Please run this on the machine, then continue:\n```\nsudo apt install ffmpeg\n```\n\nffmpeg is missing$/,
+    );
     await approvals.decide('id2', { option: 'I ran it, continue', by: 'U1' });
     expect(store.getItem('id2')?.status).toBe('done');
     expect(chats[1]?.text).toContain('I ran it, continue');
@@ -269,6 +279,36 @@ describe('request_privileged', () => {
     });
     expect(chats[0]?.text).toContain('USER DECISION on "Run as owner: brew install ffmpeg": Run as owner');
     expect(chats[0]?.text).toContain('Ran `brew install ffmpeg` as owner: exit 0.');
+  });
+
+  it('a command cut by a restart is failed, never run again, and its run hears the result is unknown', async () => {
+    const { bridge, store, approvals, privileged, chats, token } = await setup({ commandUser: true });
+    let finish: () => void = () => {};
+    (privileged as CommandHelper).runCommand = (command: string) =>
+      new Promise((resolve) => {
+        finish = () => resolve({ ok: true, exitCode: 0, command, output: 'done' });
+      });
+    await bridge.requestPrivileged(token(), { command: 'make deploy', reason: 'ship it' });
+    const deciding = approvals.decide('id1', { option: 'Run as owner', by: 'U1' });
+    await new Promise((r) => setImmediate(r));
+    // Running: started, and a restart must wait for it.
+    expect(store.getItem('id1')?.status).toBe('running');
+    expect(approvals.commandsBusy).toBe(1);
+
+    // The process dies here; the next one finds it at start.
+    expect(approvals.recover().map((i) => i.id)).toEqual(['id1']);
+    expect(store.getItem('id1')).toMatchObject({
+      status: 'failed',
+      result: expect.stringContaining('tara-agent restarted while this ran'),
+    });
+    await approvals.settled();
+    expect(chats[0]?.text).toContain('USER DECISION on "Run as owner: make deploy": Run as owner');
+    expect(chats[0]?.text).toContain('its result is unknown');
+    // Not a queue item: the queue worker's restart pass finds nothing to put back or mark uncertain.
+    expect(store.restoreUnstarted('x')).toEqual([]);
+    finish();
+    await deciding;
+    expect(approvals.commandsBusy).toBe(0);
   });
 
   it('a failed command says so; I ran it and Reject run nothing', async () => {

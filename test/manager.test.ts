@@ -177,6 +177,42 @@ describe('SessionManager', () => {
     expect(calls[2]).toMatchObject({ user: 'owner' });
   });
 
+  it("keeps a job's thread with the run user when a person replies, until they choose full access", async () => {
+    const moved: string[] = [];
+    const { calls, store, manager } = setup({
+      chatUser: { user: 'owner', move: async (_cwd, id) => void moved.push(id) },
+    });
+    // A job ran in this thread: its session may hold text from pages anyone could write.
+    store.saveSession({
+      threadKey: 'web-shop:100.1',
+      project: 'shop',
+      sessionId: 'job-sid',
+      model: 'opus',
+      started: true,
+    });
+    const now = Date.now();
+    store.recordRun({
+      kind: 'job',
+      project: 'shop',
+      jobId: 'scout',
+      threadKey: 'web-shop:100.1',
+      startedAt: now,
+      endedAt: now,
+      status: 'ok',
+    });
+    await manager.handle(msg('why did you skip X?', { user: 'dashboard', ts: '100.2' }));
+    expect(moved).toEqual([]);
+    expect(calls[0]?.user).toBeUndefined();
+    expect(calls[0]?.systemPrompt).not.toContain('runs as the OS user');
+    // "Do it with full access" on a card in it: now it moves.
+    await manager.handle(
+      msg('USER DECISION …: Do it with full access', { user: 'dashboard', ts: '100.3', fullAccess: true }),
+    );
+    expect(moved).toEqual(['job-sid']);
+    expect(calls[1]).toMatchObject({ user: 'owner' });
+    expect(store.getSession('web-shop:100.1')?.runAs).toBe('owner');
+  });
+
   it('keeps the session with the run user when it could not be copied', async () => {
     const { calls, manager } = setup({
       chatUser: {
@@ -351,6 +387,25 @@ describe('SessionManager', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('holds new messages while draining for a restart, kept in the store; a drain that ends lets them go', async () => {
+    const { chat, store, calls, manager } = setup();
+    manager.draining = true;
+    await manager.handle(msg('deploy notes'));
+    expect(calls).toHaveLength(0);
+    expect(chat.posts.at(-1)?.text).toContain('restarting for an update');
+    // Still in the store, not started: the next process answers it (`recover`).
+    expect(store.inbox()).toEqual([expect.objectContaining({ text: 'deploy notes', startedAt: undefined })]);
+    // "stop" still works while draining.
+    await manager.handle(msg('stop', { ts: '100.2' }));
+    expect(chat.posts.at(-1)?.text).toBe('Nothing is running in this session.');
+
+    // The drain ended without a restart: answered now, once.
+    manager.draining = false;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(calls.map((c) => c.prompt)).toEqual([expect.stringContaining('deploy notes')]);
+    expect(store.inbox()).toEqual([]);
+  });
+
   it('explains permission denials', async () => {
     const { chat, manager } = setup({ outcomes: [ok({ permissionDenials: ['Bash', 'WebFetch'] })] });
     await manager.handle(msg('run tests'));
@@ -381,6 +436,21 @@ describe('SessionManager', () => {
     expect(chat.stream.text()).not.toContain('**Answer**');
   });
 
+  it('answers with the reason when the turn fails to set up, before the CLI starts', async () => {
+    const { chat, store, calls, manager } = setup();
+    store.saveSession = () => {
+      throw new Error('database is locked');
+    };
+    await manager.handle(msg('hello'));
+    expect(calls).toHaveLength(0);
+    expect(chat.stream.titles().at(-1)).toBe('❌ Failed: database is locked');
+    expect(store.runsSince(0)[0]).toMatchObject({
+      kind: 'chat',
+      status: 'error',
+      error: 'database is locked',
+    });
+  });
+
   describe('selfImprove', () => {
     it('learns after a turn with trouble, before the next message resumes the session', async () => {
       const { chat, calls, manager } = setup({
@@ -409,6 +479,8 @@ describe('SessionManager', () => {
         thread: turn.label?.thread,
       });
       expect(next.prompt).toBe('## Message\n\nnext');
+      // "stop" in the thread (or tara-agent stopping) stops the learning turn too.
+      expect(learn.signal).toBe(turn.signal);
       expect(chat.texts()).toContain(
         '🔧 This conversation learned from this run (it ended with an error: boom):\n.claude/skills/x/SKILL.md: new login step',
       );

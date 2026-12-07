@@ -34,6 +34,8 @@ import { projectBrowser } from '../http/browser-usage.js';
 import { dataCall } from '../http/data.js';
 import type { Privileged } from '../privileged/privileged.js';
 import { ReminderError, type ReminderInput, type Reminders } from '../reminders/reminders.js';
+import { type RunAs, readableBy } from '../runner/as-user.js';
+import { TARA_MCP } from '../runner/run.js';
 import { describeTool } from '../runner/stream.js';
 import type { JobControl } from '../scheduler/scheduler.js';
 import {
@@ -80,6 +82,8 @@ export interface RunContext {
   jobId?: string;
   /** Approved items this run was given by a queue; only these can be reported with `finish_item`. */
   items?: string[];
+  /** The OS user the run runs as when it isn't `claude.runAs` (a session the chat user took over). */
+  osUser?: string;
 }
 
 export interface RunHandle {
@@ -97,6 +101,8 @@ interface PendingPermission {
   messageTs: string;
   title: string;
   input: Record<string, unknown>;
+  /** Too long to show whole: it can't be allowed from the thread. */
+  cut: boolean;
   /** When it was asked. */
   at: number;
   result?: PermissionResult;
@@ -170,6 +176,10 @@ const NEVER_ASKS: PermissionMode[] = ['bypassPermissions', 'dontAsk'];
 export const wantsPermissionPrompts = (mode: PermissionMode) => !NEVER_ASKS.includes(mode);
 
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
+/** The longest `reason` and `command` of a `request_privileged` call (the MCP tool's limits too). */
+export const PRIVILEGED_TEXT_MAX = 2_000;
+/** The longest tool input a permission prompt shows whole, and so can be allowed from its thread. */
+export const PERMISSION_PREVIEW_MAX = 5_000;
 
 export interface BridgeDeps {
   /** tara-agent's local API, as the MCP server reaches it. */
@@ -194,8 +204,10 @@ export interface BridgeDeps {
   permissionTimeoutMs?: number;
   /** Built MCP server entry point (dist/mcp/server.js). */
   mcpServerPath?: string;
-  /** With `claude.runAs`: the run user's group, which must read the MCP config. */
-  shareGid?: number;
+  /** `claude.runAs`: who reads a run's MCP config (`readableBy`); its group may enter the config folder. */
+  runAs?: RunAs;
+  /** `claude.chatRunAs`: who reads the MCP config of a run that runs as that user (`RunContext.osUser`). */
+  chatUser?: RunAs;
   now?: () => number;
   newId?: () => string;
 }
@@ -232,17 +244,19 @@ export class Bridge {
   open(ctx: RunContext): RunHandle {
     if (!this.configDir) {
       this.configDir = mkdtempSync(path.join(tmpdir(), 'tara-mcp-'));
-      if (this.deps.shareGid !== undefined) {
-        chownSync(this.configDir, process.getuid?.() ?? -1, this.deps.shareGid);
+      // Every run user is in the run user's group: each may enter the folder, and reads only its own file.
+      if (this.deps.runAs) {
+        chownSync(this.configDir, process.getuid?.() ?? -1, this.deps.runAs.gid);
         chmodSync(this.configDir, 0o750);
       }
     }
     const token = randomBytes(24).toString('hex');
-    const file = path.join(this.configDir, `${token.slice(0, 16)}.json`);
+    // A name that says nothing of the token: the folder can be listed by every run user.
+    const file = path.join(this.configDir, `${randomUUID()}.json`);
     const server = this.deps.mcpServerPath ?? fileURLToPath(new URL('../mcp/server.js', import.meta.url));
     const config = {
       mcpServers: {
-        tara: {
+        [TARA_MCP]: {
           command: nodeBin(),
           args: [server],
           env: {
@@ -262,10 +276,9 @@ export class Bridge {
       },
     };
     writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
-    if (this.deps.shareGid !== undefined) {
-      chownSync(file, process.getuid?.() ?? -1, this.deps.shareGid);
-      chmodSync(file, 0o640);
-    }
+    const reader =
+      ctx.osUser && ctx.osUser === this.deps.chatUser?.user ? this.deps.chatUser : this.deps.runAs;
+    if (reader) readableBy(file, reader);
     this.runs.set(token, ctx);
     return {
       mcpConfigPath: file,
@@ -440,8 +453,14 @@ export class Bridge {
     const reason = input.reason.trim();
     if (!input.action === !input.command?.trim())
       throw new BridgeError(400, 'Give either an "action" or a "command"');
+    // The MCP tool's own limits, kept here too: a run can call /internal directly, and a card's text
+    // must always fit its message whole, so the command a person approves is never cut from view.
+    if (reason.length > PRIVILEGED_TEXT_MAX)
+      throw new BridgeError(400, `"reason" is longer than ${PRIVILEGED_TEXT_MAX} characters`);
     if (input.command) {
       const command = input.command.trim();
+      if (command.length > PRIVILEGED_TEXT_MAX)
+        throw new BridgeError(400, `"command" is longer than ${PRIVILEGED_TEXT_MAX} characters`);
       const move = this.deps.approvals.continueOption();
       const run = this.deps.approvals.commandOption();
       const user = this.deps.privileged?.commandUser;
@@ -449,9 +468,10 @@ export class Bridge {
         .requestDecision(ctx, {
           kind: PRIVILEGED_KIND,
           title: input.title?.trim() || `Run as ${user ?? 'root'}: ${command.split('\n')[0]?.slice(0, 100)}`,
-          details: `${reason}\n\n${
+          // The command first: what a tap runs is the first thing a person reads.
+          details: `${
             run ? `**${run}** runs exactly this:` : 'Please run this on the machine, then continue:'
-          }\n\`\`\`\n${command}\n\`\`\``,
+          }\n\`\`\`\n${command}\n\`\`\`\n\n${reason}`,
           // The command the card runs is this read-only field: the seal covers it and nobody edits it.
           fields: run
             ? [{ key: 'command', label: 'Command', type: 'textarea', value: command, readOnly: true }]
@@ -802,22 +822,37 @@ export class Bridge {
     if (!ctx.permissionPrompts) throw new BridgeError(403, 'Permission prompts are off for this run');
     const id = this.newId();
     const title = describeTool(input.tool_name, input.input);
-    const preview = JSON.stringify(input.input, null, 1).slice(0, 1_200);
+    const full = JSON.stringify(input.input, null, 1);
+    // Allow approves the whole input: when it is too long to show whole, there is only Deny, so nothing
+    // past the cut can be approved unseen.
+    const cut = full.length > PERMISSION_PREVIEW_MAX;
+    const preview = cut ? full.slice(0, PERMISSION_PREVIEW_MAX) : full;
     const blocks: Block[] = [
       {
         type: 'section',
-        text: { type: 'mrkdwn', text: `*🔐 Claude wants to run:* ${title}\n\`\`\`${preview}\`\`\`` },
+        text: {
+          type: 'mrkdwn',
+          text: `*🔐 Claude wants to run:* ${title}\n\`\`\`${preview}${cut ? '\n…' : ''}\`\`\`${
+            cut
+              ? `\n_Too long to show whole (${full.length} characters), so it can only be denied here. Ask for it in smaller steps, or allow the tool in the project's settings._`
+              : ''
+          }`,
+        },
       },
       {
         type: 'actions',
         elements: [
-          {
-            type: 'button',
-            text: { type: 'plain_text', text: 'Allow' },
-            action_id: 'tara:perm:allow',
-            value: id,
-            style: 'primary',
-          },
+          ...(cut
+            ? []
+            : [
+                {
+                  type: 'button' as const,
+                  text: { type: 'plain_text' as const, text: 'Allow' },
+                  action_id: 'tara:perm:allow',
+                  value: id,
+                  style: 'primary' as const,
+                },
+              ]),
           {
             type: 'button',
             text: { type: 'plain_text', text: 'Deny' },
@@ -848,6 +883,7 @@ export class Bridge {
       messageTs,
       title,
       input: input.input,
+      cut,
       at: this.now(),
       waiters: [],
       timer,
@@ -957,6 +993,8 @@ export class Bridge {
     const pending = this.permissions.get(tap.value);
     if (!pending || pending.result) return;
     const allow = tap.actionId === 'tara:perm:allow';
+    // No Allow was shown for it: a tap made by hand can't allow what nobody saw.
+    if (allow && pending.cut) return;
     await this.decidePermission(
       tap.value,
       allow

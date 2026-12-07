@@ -36,9 +36,10 @@ export function systemRoutes(c: ServerContext): Route<unknown>[] {
       return {
         ok: true,
         ...(Object.keys(build).length && { build }),
-        // Safe to restart: no CLI process, no job running or waiting, no queue batch (see POST /drain).
+        // Safe to restart: no CLI process, no job running or waiting, no queue batch, no card's command
+        // or decision on its way (see POST /drain).
         ...(drain && {
-          idle: drain.liveRuns === 0 && busyJobs === 0 && drain.queueBatches === 0,
+          idle: drain.liveRuns === 0 && busyJobs === 0 && drain.queueBatches === 0 && !drain.handing,
           draining: drain.draining,
           liveRuns: drain.liveRuns,
         }),

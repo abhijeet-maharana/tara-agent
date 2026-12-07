@@ -150,6 +150,23 @@ const baseJob = {
 };
 
 describe('Scheduler', () => {
+  it('says in the thread when a run crashes, instead of leaving ⏳ for good', async () => {
+    const { chat, scheduler, store } = setup({
+      jobs: [baseJob],
+      during: async () => {
+        throw new Error('EACCES: permission denied, mkdir /x');
+      },
+    });
+    scheduler.start();
+    scheduler.trigger('shop', 'sla', 'U1');
+    await scheduler.idle();
+    const last = chat.updates.at(-1)?.text ?? '';
+    expect(last).toBe('*SLA Report* (run by U1) · ❌ crashed: EACCES: permission denied, mkdir /x');
+    expect(chat.stream.titles().join('\n')).toContain('❌ crashed: EACCES');
+    expect(store.lastJobRun('shop', 'sla')?.status).toBe('error');
+    await scheduler.stop();
+  });
+
   it('runs a job on demand: its skill section, a Run message, status and details in its thread', async () => {
     const { chat, calls, scheduler, store } = setup({
       jobs: [{ ...baseJob, timeoutMinutes: 20 }],
@@ -592,6 +609,8 @@ describe('Scheduler', () => {
       await scheduler.idle();
       expect(calls[1]?.prompt).toContain('5 of 5 tool calls returned errors');
       expect(calls).toHaveLength(2);
+      // Stopped like the run: "stop" in its thread, or tara-agent stopping.
+      expect(calls[1]?.signal).toBe(calls[0]?.signal);
       // A silent run keeps its thread, so the lesson's note goes there.
       expect(chat.log.some((l) => l.startsWith('post ts1') && l.includes('🔧'))).toBe(true);
       await scheduler.stop();
@@ -872,6 +891,128 @@ describe('Scheduler', () => {
     await b.scheduler.stop();
   });
 
+  it('continues a slot the usage limit cut short after it did some work, in its own session', async () => {
+    let now = Date.parse('2026-10-25T10:20:00Z');
+    const store = new Store(':memory:', () => now);
+    const a = setup({ jobs: [baseJob], store, now: () => now });
+    a.scheduler.start();
+    await a.scheduler.stop();
+    now = Date.parse('2026-10-25T11:30:00Z');
+    const b = setup({
+      jobs: [baseJob],
+      store,
+      now: () => now,
+      outcomes: [{ status: 'limit', error: "You've hit your limit · resets 2pm (UTC)" }],
+    });
+    b.scheduler.start();
+    await pickUp(b.scheduler);
+    const slot = Date.parse('2026-10-25T11:00:00Z');
+    // It ran a tool call before the limit: maybe sent something, so not run again from scratch.
+    expect(store.slotClaim('shop:sla', slot)).toMatchObject({
+      status: 'limit',
+      worked: true,
+      threadKey: expect.stringMatching(/^web-shop:/),
+    });
+
+    now = Date.parse('2026-10-25T14:01:00Z');
+    b.scheduler.retryHeld('claude');
+    await pickUp(b.scheduler);
+    expect(b.calls).toHaveLength(2);
+    const next = b.calls[1] as RunOptions;
+    expect(next.args).toEqual(expect.arrayContaining(['--resume', 'sid']));
+    expect(next.prompt).toContain('Your run was stopped partway: the usage limit stopped it.');
+    expect(next.prompt).toContain(
+      "check what is already done (sent, posted, saved, changed) and don't do it again",
+    );
+    expect(next.label?.thread).toEqual(b.calls[0]?.label?.thread);
+    expect(shown(b.chat)).toContain('(continuing where it stopped)');
+    expect(store.slotClaim('shop:sla', slot)?.status).toBe('ok');
+    await b.scheduler.stop();
+  });
+
+  it("after a restart, continues a run its process left mid-work, or says why it can't", async () => {
+    let now = Date.parse('2026-10-25T10:20:00Z');
+    const store = new Store(':memory:', () => now);
+    const a = setup({ jobs: [baseJob], store, now: () => now });
+    a.scheduler.start();
+    await a.scheduler.stop();
+    // The 11:00 run started work, then its process died: the claim is left `running`.
+    const slot = Date.parse('2026-10-25T11:00:00Z');
+    now = slot + 60_000;
+    store.claimSlot('shop:sla', slot);
+    store.noteSlot('shop:sla', slot, { threadKey: 'web-shop:t9' });
+    store.noteSlot('shop:sla', slot, { worked: true });
+    store.saveSession({
+      threadKey: 'web-shop:t9',
+      project: 'shop',
+      sessionId: 'old',
+      model: 'haiku',
+      started: true,
+    });
+
+    now = Date.parse('2026-10-25T11:30:00Z');
+    const b = setup({ jobs: [baseJob], store, now: () => now });
+    b.scheduler.start();
+    await pickUp(b.scheduler);
+    expect(b.calls).toHaveLength(1);
+    expect(b.calls[0]?.args).toEqual(expect.arrayContaining(['--resume', 'old']));
+    expect(b.calls[0]?.prompt).toContain('tara-agent stopped (a crash or a restart)');
+    expect(store.slotClaim('shop:sla', slot)?.status).toBe('ok');
+    await b.scheduler.stop();
+
+    // No session to continue (it died before the CLI started one): not run again, and its thread says so.
+    store.claimSlot('shop:sla', slot + 3_600_000, 0);
+    store.noteSlot('shop:sla', slot + 3_600_000, { threadKey: 'web-shop:t10', worked: true });
+    now = Date.parse('2026-10-25T12:30:00Z');
+    const c = setup({ jobs: [baseJob], store, now: () => now });
+    c.scheduler.start();
+    await pickUp(c.scheduler);
+    expect(c.calls).toHaveLength(0);
+    expect(store.slotClaim('shop:sla', slot + 3_600_000)?.status).toBe('interrupted');
+    expect(c.chat.posts.map((p) => p.text).join('\n')).toContain(
+      "*SLA Report* stopped partway (tara-agent stopped (a crash or a restart)) and can't continue its session",
+    );
+    await c.scheduler.stop();
+  });
+
+  it('keeps a decision for a job in the store until acted on, and acts on one a restart left', async () => {
+    const { chat, calls, scheduler, store } = setup({ jobs: [baseJob] });
+    scheduler.start();
+    store.saveSession({
+      threadKey: 'web-shop:t5',
+      project: 'shop',
+      sessionId: 'old',
+      model: 'haiku',
+      started: true,
+    });
+    const send = { threadTs: 't5', text: 'USER DECISION on "Send": Approve', by: 'U1' };
+    // Waiting: in the store, and the drain waits for it.
+    const waiting = scheduler.resume('shop', 'sla', send);
+    expect(scheduler.decisionsPending).toBe(1);
+    expect(store.jobDecisions()).toHaveLength(1);
+    await waiting;
+    expect(scheduler.decisionsPending).toBe(0);
+    expect(store.jobDecisions()).toEqual([]);
+
+    // Left by a restart: one still waiting is acted on; one whose run had started is not run again.
+    store.addJobDecision('shop', 'sla', send);
+    const post = store.addJobDecision('shop', 'sla', {
+      threadTs: 't6',
+      text: 'USER DECISION on "Post": Approve',
+      by: 'U1',
+    });
+    store.startJobDecision(post);
+    await scheduler.recoverDecisions();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.args).toEqual(expect.arrayContaining(['--resume', 'old']));
+    expect(calls[1]?.prompt).toBe('USER DECISION on "Send": Approve');
+    expect(chat.posts.map((p) => p.text).join('\n')).toContain(
+      'tara-agent restarted while this run was acting on your decision (USER DECISION on "Post": Approve)',
+    );
+    expect(store.jobDecisions()).toEqual([]);
+    await scheduler.stop();
+  });
+
   it('runs no model when the gate finds nothing to do: scheduled quietly, Run now says so', async () => {
     // A missed slot, caught up through its Slack trigger: a scheduled run.
     const { chat, calls, scheduler, store } = missedSlot({}, { gate: 'true' });
@@ -1133,6 +1274,7 @@ describe('HTTP API', () => {
     ctx.scheduler.start();
     let draining = false;
     let liveRuns = 1;
+    let handing = 0;
     const server = await startHttpServer({
       bind: '127.0.0.1',
       port: 0,
@@ -1146,7 +1288,7 @@ describe('HTTP API', () => {
           draining = on;
           ctx.scheduler.draining = on;
         },
-        state: () => ({ draining, liveRuns, queueBatches: 0 }),
+        state: () => ({ draining, liveRuns, queueBatches: 0, handing }),
       },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -1164,6 +1306,10 @@ describe('HTTP API', () => {
     expect(ctx.store.slotClaim('shop:sla', slot)?.status).toBe('aborted'); // the restarted process takes it
     expect(ctx.calls).toHaveLength(0);
     liveRuns = 0;
+    // A card's command running, or a decision waiting for its job: not idle yet.
+    handing = 1;
+    expect(await health()).toMatchObject({ idle: false, draining: true });
+    handing = 0;
     expect(await health()).toMatchObject({ idle: true, draining: true });
     server.close();
     await ctx.scheduler.stop();

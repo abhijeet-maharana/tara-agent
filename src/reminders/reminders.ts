@@ -5,18 +5,18 @@ import { openRunThread } from '../scheduler/run-trigger.js';
 import type { ChatPort, IncomingMessage, Logger } from '../sessions/manager.js';
 import type { Reminder, Store } from '../store/store.js';
 import { webChannel } from '../web/chat.js';
-import type { PushPayload } from '../web/push.js';
+import type { Notice } from '../web/notify.js';
 
 /**
  * Reminders: a line of text at a time or on a schedule. Set, listed and cancelled by Claude (tara MCP
  * tools) or the local API. Posting one starts no Claude run, so a reminder costs nothing; it opens a
- * `Run Reminder` thread on the dashboard and comes as a push notification. With `notify`, the text also
+ * `Run Reminder` thread on the dashboard and comes as a Slack alert (host `notify`). With `notify`, the text also
  * goes to the project's `reminders.hookUrl` (e.g. a WhatsApp group the project sends to).
  *
  * A scheduled task (`task`) is a one-time reminder for Claude: at its time it opens a fresh `Run <title>`
  * thread, posts its text there as the note of what to do, and starts a chat run on that note, so the work
  * shows like any other run. A task missed by more than `catchUpMs` (tara-agent was down) is skipped with a
- * note in its thread (and a push) instead of starting a stale run.
+ * note in its thread (and an alert) instead of starting a stale run.
  */
 
 const TICK_MS = 30_000;
@@ -61,8 +61,8 @@ export interface RemindersDeps {
   startRun?: (msg: IncomingMessage) => Promise<void>;
   /** A task this late is skipped instead of run (host `catchUpHours`; default 6 h). */
   catchUpMs?: number;
-  /** Sends a push notification (src/web/push.ts); unset: reminders show on the dashboard only. */
-  notify?: (payload: PushPayload) => Promise<unknown>;
+  /** Sends an alert (src/web/notify.ts); unset: reminders show on the dashboard only. */
+  notify?: (notice: Notice) => Promise<unknown>;
   /** A thread's dashboard path, the notification's link. */
   threadPath?: (channel: string, ts: string) => string;
 }
@@ -169,7 +169,7 @@ export class Reminders {
     const ts = await openRunThread(chat, channel, 'Reminder', project.config.words);
     const late = lateSince ? ` (late: was due ${this.clock(lateSince)})` : '';
     await chat.post(channel, ts, `⏰ ${r.text}${late}`);
-    await this.push(channel, ts, `⏰ ${r.text}`, late.trim() || undefined, r.id);
+    await this.alert(channel, ts, `⏰ ${r.text}`, late.trim() || undefined, r.id);
     const hookUrl = project.config.reminders?.hookUrl;
     if (!r.notify || !hookUrl) return;
     const error = await this.callHook(hookUrl, r);
@@ -180,16 +180,15 @@ export class Reminders {
     );
   }
 
-  /** A push for a reminder or a skipped task: sent at once, quiet hours or not (it was set for this time). */
-  private async push(channel: string, ts: string, title: string, body: string | undefined, id: string) {
+  /** An alert for a reminder or a skipped task: sent at once, quiet hours or not (it was set for this time). */
+  private async alert(channel: string, ts: string, title: string, body: string | undefined, id: string) {
     await this.deps
       .notify?.({
         title: title.slice(0, 120),
         body,
         url: this.deps.threadPath?.(channel, ts),
-        tag: `reminder:${id}`,
       })
-      .catch((err: Error) => this.deps.log.warn(`Reminder ${id}: push failed: ${err.message}`));
+      .catch((err: Error) => this.deps.log.warn(`Reminder ${id}: alert failed: ${err.message}`));
   }
 
   /**
@@ -213,7 +212,7 @@ export class Reminders {
         ts,
         '⏭ Skipped: tara-agent was down at its time. Ask here if it is still needed.',
       );
-      await this.push(channel, ts, `⏭ Skipped: ${name}`, r.text, r.id);
+      await this.alert(channel, ts, `⏭ Skipped: ${name}`, r.text, r.id);
       return;
     }
     const late = lateMs > LATE_MS ? ` (late: was due ${this.clock(due)})` : '';

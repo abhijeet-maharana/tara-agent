@@ -90,6 +90,8 @@ export interface LearnDeps {
 
 export interface LearnRequest {
   project: Project;
+  /** Stops the turn: "stop" in its thread, or tara-agent stopping. */
+  signal?: AbortSignal;
   sessionId: string;
   /** The session's own user (`SessionRow.runAs`), when it isn't `claude.runAs`. */
   user?: string;
@@ -198,6 +200,7 @@ export async function learnFromRun(deps: LearnDeps, req: LearnRequest): Promise<
       prompt: learnPrompt(req.reasons, { step: req.step, usage: req.usage }),
       mcpServers: req.mcpServers,
       timeoutMs: LEARN_TIMEOUT_MS,
+      signal: req.signal,
       // Shown as running like any run (Home, the session page), in the thread of the run it learns from.
       label: {
         project: req.project.config.name,

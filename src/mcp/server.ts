@@ -13,7 +13,7 @@
  *   withdraw_card     close a waiting card of this thread (the person did it themselves)
  *   start_pull_request, open_pull_request   a GitHub PR from a workspace (host `github` projects only)
  *   read_ci_job       a GitHub Actions job: failed steps and log excerpt (read-only; host `github` projects only)
- *   set_reminder, list_reminders, cancel_reminder   reminders: a dashboard thread and a push notification (no run)
+ *   set_reminder, list_reminders, cancel_reminder   reminders: a dashboard thread and an alert (no run)
  *   data_tables, data_query, data_rows, data_get, data_upsert, data_patch   the project's own database
  *                     (projects with a `dataUrl`)
  *   vault_logins, vault_sign_in   saved website logins: tara-agent signs the project's Chrome in itself,
@@ -493,11 +493,11 @@ if (process.env.TARA_REMINDER_TOOLS === '1') {
     {
       title: 'Set a reminder',
       description:
-        'Send the person a reminder (a push notification and a thread on the dashboard) at a time (`at`) or on a schedule (`cron`). Posting it starts no run: ' +
+        'Send the person a reminder (an alert on their phone and a thread on the dashboard) at a time (`at`) or on a schedule (`cron`). Posting it starts no run: ' +
         'tara-agent posts the text itself and mentions the owner. Use it whenever the person asks to be ' +
         "reminded; check list_reminders first so you don't add the same one twice. For work to be done later, " +
         'use schedule_task instead. Set `notify` only when they ' +
-        "ask for it to go out beyond the dashboard and its push notification too (the project's reminder hook, e.g. its WhatsApp group).",
+        "ask for it to go out beyond the dashboard and its alert too (the project's reminder hook, e.g. its WhatsApp group).",
       inputSchema: {
         text: z.string().min(1).max(1000).describe('What to remind about, as it should read'),
         cron: z

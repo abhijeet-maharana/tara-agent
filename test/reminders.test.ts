@@ -7,7 +7,7 @@ import { Reminders } from '../src/reminders/reminders.js';
 import type { Scheduler } from '../src/scheduler/scheduler.js';
 import type { IncomingMessage } from '../src/sessions/manager.js';
 import { Store } from '../src/store/store.js';
-import type { PushPayload } from '../src/web/push.js';
+import type { Notice } from '../src/web/notify.js';
 import { FakeChat } from './fakes.js';
 
 const silent = { info() {}, warn() {}, error() {} };
@@ -37,7 +37,7 @@ function setup(p = project(), hook?: (body: unknown) => Response) {
   let n = 0;
   const hooked: unknown[] = [];
   const runs: IncomingMessage[] = [];
-  const pushed: PushPayload[] = [];
+  const pushed: Notice[] = [];
   const reminders = new Reminders({
     notify: async (payload) => void pushed.push(payload),
     threadPath: (channel, ts) => `/t/${channel}/${ts}`,
@@ -73,7 +73,7 @@ describe('Reminders', () => {
     await reminders.tick();
     await reminders.tick();
     expect(chat.log).toEqual(['post top ts1: Run Reminder', 'post ts1 ts2: ⏰ Call the bank']);
-    expect(pushed).toEqual([{ title: '⏰ Call the bank', url: '/t/web-shop/ts1', tag: 'reminder:r1' }]);
+    expect(pushed).toEqual([{ title: '⏰ Call the bank', url: '/t/web-shop/ts1' }]);
     expect(reminders.list('shop')).toEqual([]);
   });
 

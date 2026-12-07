@@ -8,6 +8,11 @@ claude:
   bin: claude
   chatTimeoutMinutes: 20
 statusIntervalSeconds: 5
+# Alerts in Slack: what needs you (docs/configuration.md "Alerts"). Bot token in env TARA_SLACK_BOT_TOKEN.
+# notify:
+#   channel: U0123456789 # your member id: a direct message from the bot; or a channel id / #name
+#   waiting: true # also cards to decide and job failures, not only urgent items
+#   unread: chats # a chat's reply when you aren't on its page; `all` adds job results, `off` none
 # Code page (/code): uncommitted changes and files of each repo. Default: the projects above.
 # code:
 #   repos:

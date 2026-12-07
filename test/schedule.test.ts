@@ -87,6 +87,17 @@ describe('dashboard token', () => {
     const page = await fetch(`${base}/sessions`, { headers: { ...html, cookie } });
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('<h1>Sessions</h1>');
+    // The cookie holds a key derived from the token, never the token itself.
+    expect(cookie).toMatch(/^tara_token=v1\./);
+    expect(cookie).not.toContain('s3cret');
+    // A browser still holding the raw token gets in once and is given the derived key.
+    const old = await fetch(`${base}/sessions`, { headers: { ...html, cookie: 'tara_token=s3cret' } });
+    expect(old.status).toBe(200);
+    expect(old.headers.get('set-cookie')).toContain(cookie);
+    expect(
+      (await fetch(`${base}/sessions`, { headers: { ...html, cookie: 'tara_token=v1.wrong' } })).status,
+    ).toBe(401);
+    expect((await fetch(`${base}/sessions`, { headers: { authorization: 'Bearer nope' } })).status).toBe(401);
 
     const api = await fetch(`${base}/sessions`, { headers: { authorization: 'Bearer s3cret' } });
     expect(api.status).toBe(200);

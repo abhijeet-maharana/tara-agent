@@ -398,7 +398,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       chat: Boolean(options.startChat),
       auto: Boolean(options.startChat && options.autoPick),
       voice: Boolean(options.transcribe),
-      push: Boolean(options.push),
+      alerts: Boolean(options.notifier),
       now: at,
     });
   };

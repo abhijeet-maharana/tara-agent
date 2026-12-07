@@ -62,6 +62,11 @@ export interface IncomingMessage {
   now?: boolean;
   /** An edited message (the session page's Edit): sent in place of an earlier one, dropping what followed. */
   rewind?: Rewind;
+  /**
+   * The person chose to go on with full access ("Do it with full access" on a card): the thread moves to
+   * the chat user even when it is a job's (whose session may have read untrusted pages).
+   */
+  fullAccess?: boolean;
 }
 
 /**
@@ -149,6 +154,9 @@ export class SessionManager {
   private readonly log: Logger;
   private readonly newSessionId: () => string;
   private readonly now: () => number;
+  private drainingNow = false;
+  /** Messages that came while draining, kept in the store too (`inboxId`). */
+  private readonly held: Array<{ msg: IncomingMessage; inboxId: number }> = [];
 
   constructor(private readonly deps: ManagerDeps) {
     this.byChannel = new Map(deps.projects.map((p) => [webChannel(p.config.name), p] as const));
@@ -189,6 +197,13 @@ export class SessionManager {
           user: msg.user,
           text: msg.text,
         });
+    // Draining for a restart: a turn started now would be cut by it. The message waits (it is in the
+    // store) and is answered once the drain ends, or after the restart (`recover`).
+    if (this.drainingNow && inboxId !== undefined) {
+      this.held.push({ msg, inboxId });
+      await reply('⏸ tara-agent is restarting for an update. I’ll answer this as soon as it is back.');
+      return;
+    }
     try {
       // The running turn can't read new messages; this one goes next, once it has finished (or at once
       // with "Send now", which stops it).
@@ -354,6 +369,16 @@ export class SessionManager {
     this.threads.stopAll();
   }
 
+  /** Draining before a restart (`POST /drain`): new chat turns wait. A drain that ends without one lets them go. */
+  set draining(on: boolean) {
+    this.drainingNow = on;
+    if (on) return;
+    for (const { msg, inboxId } of this.held.splice(0)) {
+      this.deps.store.removeInbox(inboxId);
+      void this.handle(msg).catch((err: Error) => this.log.error(`held message: ${err.message}`));
+    }
+  }
+
   /**
    * Before an edited message is sent: checks the thread is still on the session it was edited in, and
    * puts the files back when asked. Files go first: once the conversation is cut, the CLI no longer
@@ -435,37 +460,79 @@ export class SessionManager {
       this.slots.busy,
       Math.min(intervalMs, 1000),
     );
-    let session = store.getSession(key) ?? this.freshSession(project, key);
-    if (PEOPLE.has(msg.user)) session = await this.handOver(project, session);
-    store.saveSession(session);
-    const permissionPrompts = wantsPermissionPrompts(project.config.permissionMode);
-    // A reply in a job's thread: cards it raises belong to that job, so their decisions continue as the
-    // job (its locks, timeout and `handoff`), like the cards of the run itself.
-    const jobId = store.threadJob(key);
-    // A job's own effort carries on into replies in its thread (and their learning turns).
-    const effort = (jobId && this.deps.jobs?.effort?.(name, jobId)) || host.claude.effort;
-    const bridgeContext: RunContext = {
-      project,
-      channel: msg.channel,
-      threadTs: msg.threadTs,
-      kind: 'chat',
-      permissionPrompts,
-      user: msg.user,
-      jobId,
-    };
-    const bridged = this.deps.bridge?.open(bridgeContext);
-    const remoteServers = this.deps.remoteMcpServers?.(name) ?? {};
-    const remote = Object.keys(remoteServers).length ? remoteServers : undefined;
-    const appendSystemPrompt = [
-      identityPrompt(host.agentName),
-      BASE_PROMPT,
-      bridged && this.deps.bridge?.prompt(),
-      bridged && this.deps.jobs && JOB_TOOLS_PROMPT,
-      session.runAs && ownUserPrompt(session.runAs),
-      project.systemPrompt,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    let session: SessionRow;
+    let permissionPrompts: boolean;
+    let jobId: string | undefined;
+    let effort: string | undefined;
+    let bridgeContext: RunContext;
+    let bridged: ReturnType<NonNullable<typeof this.deps.bridge>['open']> | undefined;
+    let remote: Record<string, RemoteMcpServer> | undefined;
+    let appendSystemPrompt: string;
+    try {
+      session = store.getSession(key) ?? this.freshSession(project, key);
+      // A reply in a job's thread: cards it raises belong to that job, so their decisions continue as the
+      // job (its locks, timeout and `handoff`), like the cards of the run itself.
+      jobId = store.threadJob(key);
+      // A person's message moves the thread to the chat user, except in a job's thread: the job may have
+      // read pages written by anyone, and its session would take that text along to a user with more
+      // rights. There it stays the run user until the person picks "Do it with full access" on a card.
+      if (msg.fullAccess || (PEOPLE.has(msg.user) && !jobId)) session = await this.handOver(project, session);
+      store.saveSession(session);
+      permissionPrompts = wantsPermissionPrompts(project.config.permissionMode);
+      // A job's own effort carries on into replies in its thread (and their learning turns).
+      effort = (jobId && this.deps.jobs?.effort?.(name, jobId)) || host.claude.effort;
+      bridgeContext = {
+        project,
+        channel: msg.channel,
+        threadTs: msg.threadTs,
+        kind: 'chat',
+        permissionPrompts,
+        user: msg.user,
+        jobId,
+        osUser: session.runAs,
+      };
+      bridged = this.deps.bridge?.open(bridgeContext);
+      const remoteServers = this.deps.remoteMcpServers?.(name) ?? {};
+      remote = Object.keys(remoteServers).length ? remoteServers : undefined;
+      appendSystemPrompt = [
+        identityPrompt(host.agentName),
+        BASE_PROMPT,
+        bridged && this.deps.bridge?.prompt(),
+        bridged && this.deps.jobs && JOB_TOOLS_PROMPT,
+        session.runAs && ownUserPrompt(session.runAs),
+        project.systemPrompt,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+    } catch (err) {
+      // Setup failed before a slot or the CLI (a bridge file that can't be written, SQLite busy): the
+      // person still hears why, instead of a message with no reply at all.
+      const error = (err as Error).message;
+      this.log.error(`[${name}] chat turn could not start: ${(err as Error).stack ?? error}`);
+      bridged?.dispose();
+      const at = this.now();
+      const failed: RunOutcome = {
+        status: 'error',
+        text: '',
+        durationMs: 0,
+        toolCalls: 0,
+        permissionDenials: [],
+        error,
+      };
+      await this.report(project, key, reply, failed).catch((e) =>
+        this.log.error(`[${name}] failed to post result: ${(e as Error).message}`),
+      );
+      store.recordRun({
+        kind: 'chat',
+        project: name,
+        threadKey: key,
+        startedAt: at,
+        endedAt: at,
+        status: 'error',
+        error,
+      });
+      return;
+    }
     // The slot is taken only after the setup above, and released in the finally below: a setup error
     // (SQLite busy, a bridge file that can't be written) must never leak a chat slot.
     const release = await this.slots.acquire();
@@ -632,6 +699,7 @@ export class SessionManager {
             threadKey: key,
             label: 'This conversation',
             effort,
+            signal,
           },
         );
       } finally {

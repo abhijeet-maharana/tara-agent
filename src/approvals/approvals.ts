@@ -150,6 +150,8 @@ export class Approvals {
   private readonly now: () => number;
   /** Decisions still being handed to their run or chat (see `handOff`). */
   private readonly handing = new Set<Promise<void>>();
+  /** A card's own command (root action, "Run as", secret run) running now: a restart must wait for it. */
+  private commandsRunning = 0;
 
   constructor(private readonly deps: ApprovalsDeps) {
     this.now = deps.now ?? Date.now;
@@ -695,6 +697,7 @@ export class Approvals {
       };
       if (secretRun) {
         store.startItems([decided.id]);
+        store.markRunStarted([decided.id]);
         this.handOff(
           decided,
           this.runSecret(decided, secretRun, secret).then((r) =>
@@ -793,9 +796,14 @@ export class Approvals {
   ): Promise<PrivilegedResult> {
     const { store } = this.deps;
     store.startItems([id]);
-    const result = await run().catch(
-      (err: Error): PrivilegedResult => ({ ok: false, exitCode: -1, command: label, output: err.message }),
-    );
+    // Started: after a restart it is never put back to run again, its run hears it was cut (`recover`).
+    store.markRunStarted([id]);
+    this.commandsRunning++;
+    const result = await run()
+      .catch(
+        (err: Error): PrivilegedResult => ({ ok: false, exitCode: -1, command: label, output: err.message }),
+      )
+      .finally(() => this.commandsRunning--);
     store.finishItem(
       id,
       result.ok ? 'done' : 'failed',
@@ -831,6 +839,7 @@ export class Approvals {
     const action = secretAction(item);
     if (!action || action.input) throw new ApprovalError(400, 'This command needs a card');
     store.startItems([item.id]);
+    store.markRunStarted([item.id]);
     return this.runSecret(item, action);
   }
 
@@ -850,23 +859,23 @@ export class Approvals {
         );
       return r.start(item.project, action.id, action.args, secret);
     };
-    const result: SecretRunResult = runs
-      ? await start(runs).catch((err: Error) => ({
-          id: '-',
-          command: action.id,
-          ok: false,
-          running: false,
-          exitCode: -1,
-          output: err.message,
-        }))
-      : {
-          id: '-',
-          command: action.id,
-          ok: false,
-          running: false,
-          exitCode: -1,
-          output: 'Secret runs are off on this host',
-        };
+    const off = (output: string): SecretRunResult => ({
+      id: '-',
+      command: action.id,
+      ok: false,
+      running: false,
+      exitCode: -1,
+      output,
+    });
+    let result: SecretRunResult;
+    this.commandsRunning++;
+    try {
+      result = runs
+        ? await start(runs).catch((err: Error) => off(err.message))
+        : off('Secret runs are off on this host');
+    } finally {
+      this.commandsRunning--;
+    }
     this.deps.store.finishItem(
       item.id,
       result.ok ? 'done' : 'failed',
@@ -1159,6 +1168,48 @@ export class Approvals {
       )
       .finally(() => this.handing.delete(p));
     this.handing.add(p);
+  }
+
+  /** Cards' own commands running now (`/health`: not idle while one runs). */
+  get commandsBusy(): number {
+    return this.commandsRunning;
+  }
+
+  /**
+   * At start: a card's own command that was running when tara-agent stopped. It is failed (never run
+   * again on its own), and the run that asked hears that its result is unknown. Call before the queue
+   * worker starts, which would mark it as an unsent queue item.
+   */
+  recover(): Item[] {
+    const { store, log } = this.deps;
+    const cut = store.startedRunning([PRIVILEGED_KIND, SECRET_RUN_KIND]);
+    for (const item of cut) {
+      const failed = store.finishItem(
+        item.id,
+        'failed',
+        'tara-agent restarted while this ran: it may have finished, partly run, or not run. Check before running it again.',
+      ) as Item;
+      log.warn(`[${item.project}] item ${item.id}: its command was cut by a restart`);
+      this.finished(failed);
+      const project = this.deps.projects.find((p) => p.config.name === item.project);
+      if (!project || item.mode !== 'resume') continue;
+      const text = `USER DECISION on "${item.title}": ${item.decision ?? 'approved'} (chosen by ${item.decidedBy ?? 'a person'})\n⚠️ tara-agent restarted while the command ran, so its result is unknown: it may have finished, partly run, or not run. Check its effects before asking to run it again.`;
+      this.handOff(
+        failed,
+        this.continueConversation(project, failed, item.decidedBy ?? 'dashboard', text, {
+          card: {
+            title: item.title,
+            body: item.body ?? '',
+            declined: false,
+            handoff: item.handoff,
+            itemId: item.id,
+            kind: item.kind,
+            option: item.decision ?? '',
+          },
+        }),
+      );
+    }
+    return cut;
   }
 
   /** Resolves once every decision handed off so far has reached its run or chat and that has ended. */

@@ -53,7 +53,16 @@ export type JobTrigger =
    * A decision on the run's approval card: the same session continues in its thread. `channel`: the
    * thread's channel (unset: the project's).
    */
-  | { kind: 'resume'; by: string; channel?: string; threadTs: string; text: string; card?: DecidedCard }
+  | {
+      kind: 'resume';
+      by: string;
+      channel?: string;
+      threadTs: string;
+      text: string;
+      card?: DecidedCard;
+      /** Not a decision: its scheduled run was cut short (usage limit, restart) and goes on where it stopped. */
+      interrupted?: boolean;
+    }
   /** Approved items from one of the project's queues, handed to this (executor) job. */
   | { kind: 'queue'; queue: string; items: Item[] };
 
@@ -127,7 +136,8 @@ function triggerLabel(trigger: JobTrigger): string {
       ? ` (run from the ${trigger.by === 'api' ? 'API' : trigger.by})`
       : ` (run by ${trigger.by})`;
   }
-  if (trigger.kind === 'resume') return ' (continuing after your decision)';
+  if (trigger.kind === 'resume')
+    return trigger.interrupted ? ' (continuing where it stopped)' : ' (continuing after your decision)';
   if (trigger.kind === 'queue')
     return ` (${trigger.items.length} approved ${trigger.items.length === 1 ? 'item' : 'items'})`;
   return '';
@@ -148,6 +158,11 @@ export async function runJob(
    * job's work (a post, an email) is already done by then.
    */
   onDone?: (status: JobStatus, toolCalls?: number) => void,
+  /**
+   * How far the run got, as it goes: its thread once it has one, then `worked` at its first step or tool
+   * call. A slot cut short after that continues this session instead of running again from scratch.
+   */
+  onProgress?: (p: { threadKey?: string; worked?: boolean }) => void,
 ): Promise<JobStatus> {
   const { project, job } = scheduled;
   const { chat, store, log } = deps;
@@ -203,8 +218,6 @@ export async function runJob(
   if (scheduledRun && job.maxWaitMinutes && now() - waitStart > job.maxWaitMinutes * 60_000)
     return notStarted(`waited ${formatDuration(now() - waitStart)}, over its maxWaitMinutes`);
   deps.onWait?.(undefined);
-  // From here a crash may leave a queue item half done; before, it only waited and goes back on restart.
-  if (trigger.kind === 'queue') store.markRunStarted(trigger.items.map((i) => i.id));
   const startedAt = now();
   // The whole run's time (steps included): see `runTimeoutMinutes`.
   const runTimeoutMs = (job.runTimeoutMinutes ?? job.timeoutMinutes * (job.steps.length ? 2 : 1)) * 60_000;
@@ -230,7 +243,15 @@ export async function runJob(
     return status;
   };
 
+  /**
+   * How a crash shows in the run's thread: a line before the status line exists, then the status line
+   * (and the live reply, and a "Not finished" card for a card being acted on) once they do. Without it a
+   * crash left "⏳" in the thread for good, with no reason.
+   */
+  let reportCrash = (reason: string): Promise<unknown> => postMain(`❌ ${title} crashed: ${reason}`);
   try {
+    // From here a crash may leave a queue item half done; before, it only waited and goes back on restart.
+    if (trigger.kind === 'queue') store.markRunStarted(trigger.items.map((i) => i.id));
     let env: NodeJS.ProcessEnv;
     const stateDir = deps.host.stateDir as string;
     try {
@@ -289,8 +310,16 @@ export async function runJob(
 
     // The status line (⏳ with the current step → ✅ / ❌) is the first reply in the run's thread.
     const statusTs = await postMain(`⏳ ${title}`);
+    reportCrash = (reason) => chat.update(channel, statusTs, `${title} · ❌ crashed: ${reason}`);
     const rootTs = await thread();
     const key = threadKey(channel, rootTs);
+    onProgress?.({ threadKey: key });
+    let worked = false;
+    const startWork = () => {
+      if (worked) return;
+      worked = true;
+      onProgress?.({ worked: true });
+    };
     // Holding the thread makes replies wait for this run, and lets "stop" in the thread end it.
     hold ??= await deps.threads.enter(key);
     const stop = signal ? AbortSignal.any([signal, hold.signal]) : hold.signal;
@@ -365,6 +394,11 @@ export async function runJob(
         link: deps.threadUrl?.(channel, rootTs),
       });
     };
+    reportCrash = async (reason) => {
+      await chat.update(channel, statusTs, `${title} · ❌ crashed: ${reason}`);
+      await live.finish({ summary: `❌ crashed: ${reason}`, ok: false, answer: '', notes: fallbackNotes });
+      await raiseUnfinished(`it crashed: ${reason}`);
+    };
     // The latest text block reaches the thread once the next step starts; the final one when the run
     // ends, so the thread always holds Claude's whole reply.
     let block = '';
@@ -402,7 +436,10 @@ export async function runJob(
         mcpServers,
         signal: stop,
         deadline,
-        onStep: (i, name) => status.push(`⏳ ${title} · step ${i}/${job.steps.length}: ${name}`),
+        onStep: (i, name) => {
+          startWork();
+          status.push(`⏳ ${title} · step ${i}/${job.steps.length}: ${name}`);
+        },
         fallback,
         onFallback: (note) => {
           fallbackNotes.push(note);
@@ -431,6 +468,7 @@ export async function runJob(
       permissionPrompts: false,
       jobId: job.id,
       items: trigger.kind === 'queue' ? trigger.items.map((i) => i.id) : undefined,
+      osUser: session.runAs,
     };
     const bridged = deps.bridge?.open(bridgeContext);
     const appendSystemPrompt = [
@@ -510,6 +548,7 @@ export async function runJob(
           }
           if ('parent' in event && event.parent) return;
           if (event.kind === 'tool') {
+            startWork();
             flushBlock();
             steps++;
             status.push(`⏳ ${title} · step ${steps}\n> ${event.status}`);
@@ -581,6 +620,7 @@ export async function runJob(
           : typicalRun(store.jobRuns(project.config.name, job.id, 60), now());
       const common = {
         project,
+        signal: stop,
         env,
         mcpServers,
         channel,
@@ -706,6 +746,9 @@ export async function runJob(
     return record(failure ? 'failed' : 'ok', { ...usage, error: failure, output: outcome.text });
   } catch (err) {
     log.error(`[${project.config.name}] job ${job.id} crashed: ${(err as Error).stack ?? err}`);
+    await reportCrash((err as Error).message.slice(0, 500)).catch((e) =>
+      log.warn(`[${project.config.name}] job ${job.id}: could not say it crashed: ${(e as Error).message}`),
+    );
     return record('error', { error: (err as Error).message });
   } finally {
     // The job's work is done: its locks and slot go to the next job. Learning turns (up to 5 minutes

@@ -14,8 +14,9 @@ import type {
 import type { Runner } from '../runner/run.js';
 import type { ChatPort, Logger } from '../sessions/manager.js';
 import { Threads } from '../sessions/threads.js';
-import type { Item, Store } from '../store/store.js';
+import type { Item, SlotClaim, Store } from '../store/store.js';
 import { Locks, Semaphore } from '../util/concurrency.js';
+import { webChannel } from '../web/chat.js';
 import type { GateRunner } from './gate.js';
 import { type JobRunnerDeps, type JobStatus, type JobTrigger, type JobWait, runJob } from './job-runner.js';
 import { HELD_RETRY_MS, LimitHolds } from './limits.js';
@@ -123,6 +124,8 @@ const jobKey = (project: string, id: string) => `${project}:${id}`;
 export class Scheduler implements JobControl {
   private readonly entries = new Map<string, Entry>();
   private readonly running = new Set<string>();
+  /** Decisions on job cards handed to `resume` and not done yet (`decisionsPending`). */
+  private decisionsWaiting = 0;
   /** Where each busy job is: waiting for something, or started at a time. */
   private readonly stages = new Map<string, { waitingFor?: JobWait; startedAt?: number }>();
   /** Cancels a launched run while it still waits for its locks or a slot (Pause). */
@@ -427,7 +430,10 @@ export class Scheduler implements JobControl {
       this.entries.set(key, entry);
       if (!job.enabled || !job.cron || !clock) continue;
       const firstSeen = this.deps.store.firstSeen(key);
-      entry.cron = new Cron(job.cron, { timezone, catch: true }, () => {
+      // An error in `fire` (e.g. the database) is logged; croner would otherwise drop it without a word.
+      const onError = (err: unknown) =>
+        this.deps.log.error(`[${key}] scheduled slot: ${(err as Error).message}`);
+      entry.cron = new Cron(job.cron, { timezone, catch: onError }, () => {
         const slot = this.slotAtOrBefore(clock, this.now() + 1_000);
         if (slot !== undefined) this.fire(scheduled, slot, 'schedule');
       });
@@ -482,9 +488,66 @@ export class Scheduler implements JobControl {
       }
       return false;
     }
+    const before = this.deps.store.slotClaim(key, slot);
     if (!this.deps.store.claimSlot(key, slot, this.startedAt, retakeHeld ? ['held', 'limit'] : []))
       return false;
-    this.launch(scheduled, { kind }, (status) => this.deps.store.finishSlot(key, slot, status));
+    const finish = (status: JobStatus | 'stopped' | 'interrupted') =>
+      this.deps.store.finishSlot(key, slot, status);
+    const progress = (p: { threadKey?: string; worked?: boolean }) => this.deps.store.noteSlot(key, slot, p);
+    // Cut short after it did some work (a post, an email): it goes on in its own session, never from scratch.
+    if (before?.worked) return this.continueSlot(scheduled, before, finish, progress);
+    this.launch(scheduled, { kind }, finish, progress);
+    return true;
+  }
+
+  /**
+   * A slot whose run was cut short (`limit`, a restart's `aborted`, a `running` claim its process left)
+   * after it started work: the same session continues in its thread, told to check what is already done.
+   * Without a session to continue, it is not run again (`interrupted`), and its thread says why.
+   */
+  private continueSlot(
+    scheduled: ScheduledJob,
+    before: SlotClaim,
+    finish: (status: JobStatus | 'stopped' | 'interrupted') => void,
+    progress: (p: { threadKey?: string; worked?: boolean }) => void,
+  ): boolean {
+    const { job } = scheduled;
+    const why =
+      before.status === 'limit'
+        ? 'the usage limit stopped it'
+        : before.status === 'aborted'
+          ? 'tara-agent restarted'
+          : 'tara-agent stopped (a crash or a restart)';
+    const cut = before.threadKey?.lastIndexOf(':') ?? -1;
+    const channel = before.threadKey?.slice(0, cut);
+    const threadTs = before.threadKey?.slice(cut + 1);
+    const session = before.threadKey ? this.deps.store.getSession(before.threadKey) : undefined;
+    if (!channel || !threadTs || !session?.started) {
+      finish('interrupted');
+      this.deps.log.warn(`[${jobKey(scheduled.project.config.name, job.id)}] ${why} partway; not run again`);
+      if (channel && threadTs)
+        void this.deps.chat
+          .post(
+            channel,
+            threadTs,
+            `⚠️ *${job.name}* stopped partway (${why}) and can't continue its session. It is not run again, so nothing is done twice: check what it did above, then run it yourself if needed.`,
+          )
+          .catch(() => {});
+      return true;
+    }
+    this.launch(
+      scheduled,
+      {
+        kind: 'resume',
+        by: 'tara-agent',
+        channel,
+        threadTs,
+        interrupted: true,
+        text: `Your run was stopped partway: ${why}. Some of its steps already ran. Before doing anything, check what is already done (sent, posted, saved, changed) and don't do it again. Then finish the job and report as usual.`,
+      },
+      finish,
+      progress,
+    );
     return true;
   }
 
@@ -500,7 +563,55 @@ export class Scheduler implements JobControl {
     // A job with a handoff runs no model for a declined card: the card already
     // show the decision, and a turn would only say "skipped" (on the paid harness, after a handoff).
     if (r.card?.declined && this.entries.get(jobKey(project, id))?.scheduled.job.handoff) return 'silent';
-    return this.whenFree(project, id, { kind: 'resume', ...r });
+    // Kept in the store until its run is done: a restart while it waits for the job doesn't lose it.
+    const { store } = this.deps;
+    const row = store.addJobDecision(project, id, r);
+    this.decisionsWaiting++;
+    try {
+      return await this.whenFree(project, id, { kind: 'resume', ...r }, (p) => {
+        if (p.threadKey) store.startJobDecision(row);
+      });
+    } finally {
+      this.decisionsWaiting--;
+      store.removeJobDecision(row);
+    }
+  }
+
+  /** Decisions on job cards not yet acted on, or being acted on now: a restart must wait for them. */
+  get decisionsPending(): number {
+    return this.decisionsWaiting;
+  }
+
+  /**
+   * Decisions left from before a restart, found in the store at start. One still waiting for its job goes
+   * to it now; one whose run had started is not acted on again (it may have done part): its thread says so.
+   */
+  async recoverDecisions(): Promise<void> {
+    const { store, chat, log } = this.deps;
+    const left = store.jobDecisions();
+    const runs: Promise<unknown>[] = [];
+    for (const d of left) {
+      store.removeJobDecision(d.id);
+      const r = d.decision as Parameters<Scheduler['resume']>[2];
+      const channel = r.channel ?? webChannel(d.project);
+      if (d.startedAt !== undefined) {
+        await chat
+          .post(
+            channel,
+            r.threadTs,
+            `⚠️ tara-agent restarted while this run was acting on your decision (${r.text.split('\n')[0]?.slice(0, 200)}). It may have done part of it: reply to continue, or check before deciding again.`,
+          )
+          .catch((err: Error) => log.warn(`decision recovery note not posted: ${err.message}`));
+        continue;
+      }
+      log.info(`[${d.project}] job ${d.jobId}: acting on a decision left from before the restart`);
+      runs.push(
+        this.resume(d.project, d.jobId, r).catch((err: Error) =>
+          log.error(`[${d.project}] recovered decision: ${err.message}`),
+        ),
+      );
+    }
+    await Promise.all(runs);
   }
 
   /**
@@ -528,12 +639,17 @@ export class Scheduler implements JobControl {
     return status;
   }
 
-  private async whenFree(project: string, id: string, trigger: JobTrigger): Promise<JobStatus | 'unknown'> {
+  private async whenFree(
+    project: string,
+    id: string,
+    trigger: JobTrigger,
+    progress?: (p: { threadKey?: string; worked?: boolean }) => void,
+  ): Promise<JobStatus | 'unknown'> {
     const key = jobKey(project, id);
     while (this.running.has(key)) await new Promise((r) => setTimeout(r, 2_000));
     const entry = this.entries.get(key);
     if (!entry) return 'unknown';
-    return this.launch(entry.scheduled, trigger);
+    return this.launch(entry.scheduled, trigger, undefined, progress);
   }
 
   /** The jobs of one project, as loaded. */
@@ -547,6 +663,7 @@ export class Scheduler implements JobControl {
     scheduled: ScheduledJob,
     trigger: JobTrigger,
     done?: (status: JobStatus | 'stopped', toolCalls?: number) => void,
+    progress?: (p: { threadKey?: string; worked?: boolean }) => void,
   ): Promise<JobStatus> {
     const key = jobKey(scheduled.project.config.name, scheduled.job.id);
     this.running.add(key);
@@ -597,12 +714,17 @@ export class Scheduler implements JobControl {
       this.controller.signal,
       // The slot closes when the run is recorded, not after its learning turns (up to 5 minutes more).
       close,
+      progress,
     )
       .then((status) => {
         result = status;
         close(status);
       })
-      .catch((err: Error) => this.deps.log.error(`[${key}] ${err.message}`))
+      .catch((err: Error) => {
+        this.deps.log.error(`[${key}] ${err.message}`);
+        // Closed as failed: left `running`, the slot would be run again from scratch after a restart.
+        close('error');
+      })
       .finally(() => {
         this.running.delete(key);
         this.stages.delete(key);
