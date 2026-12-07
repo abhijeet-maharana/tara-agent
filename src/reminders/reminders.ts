@@ -223,7 +223,8 @@ export class Reminders {
         channel,
         threadTs: ts,
         ts: noteTs,
-        user: r.createdBy ?? 'tara',
+        // Not a person: a scheduled task runs as the run user, never as `claude.chatRunAs`.
+        user: 'scheduled-task',
         text: `Scheduled task (set ${this.clock(r.createdAt)} for ${this.clock(due)}, now due). Do what this note says:\n\n${r.text}`,
       })
       .catch((err: Error) => this.deps.log.warn(`Task ${r.id}: ${err.message}`));

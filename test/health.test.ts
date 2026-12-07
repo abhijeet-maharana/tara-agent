@@ -59,7 +59,7 @@ describe('parseProjectChecks', () => {
             name: 'WhatsApp',
             ok: false,
             detail: 'session FAILED',
-            link: 'http://jarvis:3000/',
+            link: 'http://desk:3000/',
           },
           { name: 'Disk', ok: true, warn: true, detail: '88% used', link: 'javascript:alert(1)' },
           { name: 'Disk', ok: true, detail: 'second' },
@@ -71,7 +71,7 @@ describe('parseProjectChecks', () => {
       'shop',
     );
     expect(checks.map((c) => [c.key, c.status, c.link])).toEqual([
-      ['project:shop:Services:WhatsApp', 'bad', 'http://jarvis:3000/'],
+      ['project:shop:Services:WhatsApp', 'bad', 'http://desk:3000/'],
       ['project:shop:Checks:Disk', 'warn', undefined],
       ['project:shop:Checks:Disk#2', 'ok', undefined],
       ['project:shop:Checks:Status words', 'warn', undefined],
@@ -697,7 +697,7 @@ describe('projectChecks and sources', () => {
 
   it('lists tara-agent first, then each project its jobs and own checks', () => {
     const sources = healthSources({
-      agentName: 'Jarvis',
+      agentName: 'Tara',
       agent: async () => [],
       projects: [
         project({ healthUrl: 'http://127.0.0.1:1/c' }),
@@ -745,7 +745,7 @@ describe('Health in the dashboard', () => {
       projects: ['shop'],
       log: quiet,
       health: monitor,
-      dashboard: { projects: [project()], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [project()], timeZone: 'UTC', agentName: 'Tara' },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     try {

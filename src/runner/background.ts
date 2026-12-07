@@ -1,4 +1,13 @@
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -37,11 +46,18 @@ function alive(pid: number): boolean {
   }
 }
 
-function tail(file: string): string | undefined {
+/**
+ * The end of a task's log, only when the task file's own user owns it: tara-agent reads it with its own
+ * rights, so a `log` (or a link or hard link) naming its env file, database or a secrets file would put
+ * on the page what the run can't read. Never waits on a pipe.
+ */
+function tail(file: string, owner: number): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(file, 'r');
-    const size = statSync(file).size;
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== owner) return undefined;
+    const size = st.size;
     const buf = Buffer.alloc(Math.min(size, LOG_TAIL_BYTES));
     readSync(fd, buf, 0, buf.length, size - buf.length);
     const lines = buf.toString('utf8').trimEnd().split('\n');
@@ -69,8 +85,18 @@ export function readBackground(scratch: string): BackgroundTask[] {
   for (const name of names) {
     const file = path.join(dir, name);
     let r: Record<string, unknown>;
+    let owner: number;
     try {
-      r = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      // The task file itself, never a link or a root-owned file: its owner is whose logs may be shown.
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const st = fstatSync(fd);
+        if (!st.isFile() || st.uid === 0) continue;
+        owner = st.uid;
+        r = JSON.parse(readFileSync(fd, 'utf8')) as Record<string, unknown>;
+      } finally {
+        closeSync(fd);
+      }
     } catch {
       continue;
     }
@@ -91,7 +117,7 @@ export function readBackground(scratch: string): BackgroundTask[] {
       startedAt: time(r.startedAt),
       ...(endedAt !== undefined && state !== 'running' && { endedAt }),
       ...(exitCode !== undefined && { exitCode }),
-      ...(log && { log, logTail: tail(log) }),
+      ...(log && { log, logTail: tail(log, owner) }),
     });
   }
   return tasks.sort(

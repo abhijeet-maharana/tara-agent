@@ -27,6 +27,38 @@ describe('own-tabs hook', () => {
     ]);
   });
 
+  it('reads addresses with brackets inside, and pages with no title', () => {
+    const search = 'https://x.example/search?q=(%22a%22%20OR%20b)%20lang:en&f=top';
+    const text = [
+      '## Pages',
+      '1: New tab (chrome://new-tab-page/)',
+      `2: ("a" OR b) lang:en (note: x) (${search})`,
+      '3: about:blank [selected]',
+      '4: (https://y.example/)',
+    ].join('\n');
+    expect(pagesIn([{ type: 'text', text }])).toEqual([
+      { id: 1, url: 'chrome://new-tab-page/', selected: false },
+      { id: 2, url: search, selected: false },
+      { id: 3, url: 'about:blank', selected: true },
+      { id: 4, url: 'https://y.example/', selected: false },
+    ]);
+    let state = emptyState('n1');
+    state = record(
+      state,
+      call('new_page', { url: search }, [
+        {
+          type: 'text',
+          text: text.replace(' [selected]', '').replace(`(${search})`, `(${search}) [selected]`),
+        },
+      ]),
+    );
+    expect(state.own).toEqual([2]);
+    expect(refusal(state, call('evaluate_script', { pageId: 2 }))).toBeUndefined();
+    state = record(state, call('new_page', { url: 'about:blank' }, [{ type: 'text', text }]));
+    expect(state.own).toEqual([2, 3]);
+    expect(refusal(state, call('evaluate_script', { pageId: 3 }))).toBeUndefined();
+  });
+
   it('refuses page tools until the run opens its own tab, then allows them', () => {
     let state = emptyState('n1');
     expect(refusal(state, call('navigate_page', { url: 'https://x.example/' }))).toMatch(/new_page first/);
@@ -161,16 +193,16 @@ describe('threadCards', () => {
     const { threadCards } = await import('../src/sessions/manager.js');
     const item = {
       id: 'i1',
-      title: '🧩 Solve the captcha: Auditdata',
+      title: '🧩 Solve the captcha: Example Shop',
       kind: 'notice',
       status: 'pending',
-      body: 'Open in Jarvis Chrome:\nhttps://auditdata.recruitee.com/o/x/c/new',
+      body: 'Open in the shared Chrome:\nhttps://shop.example.com/checkout',
     };
     const store = { itemsInThread: (_c: string, ts: string) => (ts === 't1' ? [item] : []) } as never;
     const text = threadCards(store, 'C1', 't1');
     expect(text).toMatch(/^## Cards in this thread\n/);
     expect(text).toContain(
-      '- 🧩 Solve the captcha: Auditdata (item i1, notice, pending): Open in Jarvis Chrome: https://auditdata.recruitee.com/o/x/c/new',
+      '- 🧩 Solve the captcha: Example Shop (item i1, notice, pending): Open in the shared Chrome: https://shop.example.com/checkout',
     );
     expect(threadCards(store, 'C1', 't2')).toBe('');
   });

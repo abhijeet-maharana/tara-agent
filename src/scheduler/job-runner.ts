@@ -4,6 +4,7 @@ import type { HostConfig, RemoteMcpServer, RunMcpServer, ScheduledJob } from '..
 import { memoryBlock } from '../memory/memory.js';
 import { buildAgyArgs } from '../runner/agy.js';
 import { buildClaudeArgs } from '../runner/args.js';
+import { ownUserPrompt } from '../runner/as-user.js';
 import { buildChildEnv } from '../runner/env.js';
 import type { Runner, RunOutcome } from '../runner/run.js';
 import { jobDataDir, sessionScratch } from '../runner/workspace.js';
@@ -26,12 +27,9 @@ import {
 } from './gate.js';
 import { type LimitHolds, limitResetAt } from './limits.js';
 import {
-  buildDecisionPrompt,
   buildHandoffPrompt,
   buildJobPrompt,
   type DecidedCard,
-  decidedCardPost,
-  decisionResultPost,
   decisionWithCard,
   failedReply,
   identityPrompt,
@@ -56,17 +54,6 @@ export type JobTrigger =
    * thread's channel (unset: the project's).
    */
   | { kind: 'resume'; by: string; channel?: string; threadTs: string; text: string; card?: DecidedCard }
-  /**
-   * A decision on a card with handoff notes: a fresh session acts on it in a new `Run` thread, from the
-   * card, its notes and the project memory. `from` is the thread of the run that raised it.
-   */
-  | {
-      kind: 'decision';
-      by: string;
-      text: string;
-      card: DecidedCard;
-      from: { channel: string; threadTs: string };
-    }
   /** Approved items from one of the project's queues, handed to this (executor) job. */
   | { kind: 'queue'; queue: string; items: Item[] };
 
@@ -141,7 +128,6 @@ function triggerLabel(trigger: JobTrigger): string {
       : ` (run by ${trigger.by})`;
   }
   if (trigger.kind === 'resume') return ' (continuing after your decision)';
-  if (trigger.kind === 'decision') return ' (acting on your decision)';
   if (trigger.kind === 'queue')
     return ` (${trigger.items.length} approved ${trigger.items.length === 1 ? 'item' : 'items'})`;
   return '';
@@ -228,8 +214,6 @@ export async function runJob(
   const lessons: LearnRequest[] = [];
   /** What the job's gate printed, when it let the run through: kept on the run. */
   let gateOutput: string | undefined;
-  /** Acting on a decision: this run's new thread, linked from the earlier one when the run ends. */
-  let decisionUrl: string | undefined;
   const record = (status: JobStatus, extra: Partial<RunRecord> = {}) => {
     store.recordRun({
       kind: 'job',
@@ -243,19 +227,6 @@ export async function runJob(
     });
     log.info(`[${project.config.name}] job ${job.id} ${status} in ${formatDuration(now() - startedAt)}`);
     onDone?.(status, extra.toolCalls);
-    // The earlier thread ends with what happened here, so it reads as finished without opening this one.
-    if (trigger.kind === 'decision')
-      chat
-        .post(
-          trigger.from.channel,
-          trigger.from.threadTs,
-          decisionResultPost(
-            trigger.card.title,
-            { status, output: extra.output, error: extra.error },
-            decisionUrl,
-          ),
-        )
-        .catch((err: Error) => log.warn(`could not post the result in the earlier thread: ${err.message}`));
     return status;
   };
 
@@ -328,37 +299,15 @@ export async function runJob(
       await chat.update(channel, statusTs, `❌ ${title}: the run's session is gone, so it can't continue`);
       return record('error', { error: 'no session to continue' });
     }
-    // Acting on a decision in a new thread: the run that raised the card, and where each thread points.
-    const from = trigger.kind === 'decision' ? trigger.from : undefined;
-    const origin = from && store.getSession(threadKey(from.channel, from.threadTs));
-    if (trigger.kind === 'decision' && from) {
-      const here = deps.threadUrl?.(channel, rootTs);
-      decisionUrl = here;
-      const there = deps.threadUrl?.(from.channel, from.threadTs);
-      await chat.post(channel, rootTs, decidedCardPost(trigger.card, there));
-      await chat
-        .post(
-          from.channel,
-          from.threadTs,
-          `➡️ Your decision on "${trigger.card.title}" continues in ${here ? `<${here}|a new session>` : 'a new session'}`,
-        )
-        .catch((err: Error) =>
-          log.warn(`could not link the new thread from the earlier one: ${err.message}`),
-        );
-    }
-    // An approved card of a job with a handoff starts on the handoff's CLI, as a resumed one would.
-    const fresh =
-      trigger.kind === 'decision' && job.handoff && !trigger.card.declined ? job.handoff : undefined;
     const newId = (deps.newSessionId ?? randomUUID)();
     let session = earlier ?? {
       threadKey: key,
       project: project.config.name,
       sessionId: newId,
-      model: fresh?.model ?? job.model,
+      model: job.model,
       started: false,
-      harness: fresh?.harness ?? job.harness,
-      // Acting on a decision keeps the earlier run's scratch folder (its screenshots and downloads).
-      scratchId: origin?.scratchId ?? origin?.sessionId ?? newId,
+      harness: job.harness,
+      scratchId: newId,
     };
     // The run keeps its scratch folder (and the files in it, e.g. screenshots) across agy's own
     // conversation id and a handoff.
@@ -404,9 +353,7 @@ export async function runJob(
      * finished" card goes in this thread and on the Approvals page.
      */
     const approvedCard =
-      (trigger.kind === 'decision' || trigger.kind === 'resume') && trigger.card && !trigger.card.declined
-        ? trigger.card
-        : undefined;
+      trigger.kind === 'resume' && trigger.card && !trigger.card.declined ? trigger.card : undefined;
     const raiseUnfinished = async (reason: string) => {
       if (!approvedCard || !deps.unfinished) return;
       await deps.unfinished({
@@ -443,12 +390,7 @@ export async function runJob(
     };
     // Steps run first (not when continuing after a decision or running queue items), each in its own session.
     let stepsDone: StepsResult | undefined;
-    if (
-      job.steps.length &&
-      trigger.kind !== 'resume' &&
-      trigger.kind !== 'decision' &&
-      trigger.kind !== 'queue'
-    ) {
+    if (job.steps.length && trigger.kind !== 'resume' && trigger.kind !== 'queue') {
       stepsDone = await runSteps({
         host: deps.host,
         run: deps.run,
@@ -495,6 +437,7 @@ export async function runJob(
       identityPrompt(deps.host.agentName),
       JOB_SYSTEM_PROMPT,
       bridged && deps.bridge?.prompt(),
+      session.runAs && ownUserPrompt(session.runAs),
       project.systemPrompt,
     ]
       .filter(Boolean)
@@ -530,6 +473,8 @@ export async function runJob(
         agy: agy && { mcpConfig: bridged?.mcpConfigPath, settings: agy.settings },
         mcpServers,
         cwd: project.dir,
+        // A session a person took over (`claude.chatRunAs`) lives in that user's ~/.claude: it goes on there.
+        user: session.runAs,
         env,
         systemPrompt: appendSystemPrompt,
         prompt:
@@ -539,27 +484,15 @@ export async function runJob(
               : job.handoff && card && harness === job.handoff.harness
                 ? decisionWithCard(card, trigger.text)
                 : trigger.text
-            : trigger.kind === 'decision'
-              ? withMemory(
-                  buildDecisionPrompt(trigger.card, trigger.text, {
-                    job,
-                    earlier: from && {
-                      url: deps.threadUrl?.(from.channel, from.threadTs),
-                      sessionId: origin?.sessionId,
-                      harness: origin?.harness,
-                    },
-                    folders,
-                  }),
-                )
-              : withMemory(
-                  buildJobPrompt(
-                    job,
-                    folders,
-                    trigger.kind === 'queue' ? trigger.items : undefined,
-                    [gateText, stepsDone?.section].filter(Boolean).join('\n\n') || undefined,
-                    trigger.kind === 'manual' ? trigger.note : undefined,
-                  ),
+            : withMemory(
+                buildJobPrompt(
+                  job,
+                  folders,
+                  trigger.kind === 'queue' ? trigger.items : undefined,
+                  [gateText, stepsDone?.section].filter(Boolean).join('\n\n') || undefined,
+                  trigger.kind === 'manual' ? trigger.note : undefined,
                 ),
+              ),
         timeoutMs: mainTimeoutMs(),
         signal: stop,
         label: {
@@ -643,7 +576,7 @@ export async function runJob(
         durationMs: main.durationMs + stepsDone.durationMs,
       };
       const typical =
-        trigger.kind === 'resume' || trigger.kind === 'decision' || trigger.kind === 'queue'
+        trigger.kind === 'resume' || trigger.kind === 'queue'
           ? undefined
           : typicalRun(store.jobRuns(project.config.name, job.id, 60), now());
       const common = {
@@ -660,6 +593,7 @@ export async function runJob(
         lessons.push({
           ...common,
           sessionId: outcome.sessionId ?? session.sessionId,
+          user: session.runAs,
           model: session.model,
           appendSystemPrompt,
           bridge: bridged ? bridgeContext : undefined,

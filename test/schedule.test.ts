@@ -73,7 +73,7 @@ describe('dashboard token', () => {
       store: new Store(':memory:'),
       projects: ['shop'],
       log: { info() {}, warn() {}, error() {} },
-      dashboard: { projects: [], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [], timeZone: 'UTC', agentName: 'Tara' },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const html = { accept: 'text/html' };
@@ -104,7 +104,7 @@ describe('schedule page', () => {
       { dir: '/r/empty', config: { name: 'empty', title: 'Empty' } },
     ],
     timeZone: tz,
-    agentName: 'Jarvis',
+    agentName: 'Tara',
   } as unknown as DashboardContext;
   const plan = planDay(
     [

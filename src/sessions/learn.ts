@@ -91,6 +91,8 @@ export interface LearnDeps {
 export interface LearnRequest {
   project: Project;
   sessionId: string;
+  /** The session's own user (`SessionRow.runAs`), when it isn't `claude.runAs`. */
+  user?: string;
   model: string;
   /** Exactly the system prompt the run had (passed to Claude in a file). */
   appendSystemPrompt: string;
@@ -190,6 +192,7 @@ export async function learnFromRun(deps: LearnDeps, req: LearnRequest): Promise<
         permissionPrompts: req.bridge?.permissionPrompts,
       }),
       cwd: req.project.dir,
+      user: req.user,
       env: req.env,
       systemPrompt: req.appendSystemPrompt,
       prompt: learnPrompt(req.reasons, { step: req.step, usage: req.usage }),

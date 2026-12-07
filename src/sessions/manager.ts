@@ -10,6 +10,7 @@ import type { HostConfig, Project, RemoteMcpServer } from '../config/schema.js';
 import { memoryBlock } from '../memory/memory.js';
 import { buildAgyArgs } from '../runner/agy.js';
 import { buildClaudeArgs, rewindFilesArgs } from '../runner/args.js';
+import { ownUserPrompt } from '../runner/as-user.js';
 import { buildChildEnv } from '../runner/env.js';
 import type { Runner, RunOutcome } from '../runner/run.js';
 import { sessionScratch } from '../runner/workspace.js';
@@ -98,11 +99,19 @@ export interface ManagerDeps {
   bridge?: Bridge;
   /** The project's remote MCP servers from the Vault page (src/vault/mcp-servers.ts). */
   remoteMcpServers?: (project: string) => Record<string, RemoteMcpServer>;
+  /**
+   * Host `claude.chatRunAs`: a person's message hands the thread's session to this user, who runs it
+   * from then on; `move` copies a started session into that user's Claude config.
+   */
+  chatUser?: { user: string; move: (cwd: string, sessionId: string) => Promise<void> };
   env?: NodeJS.ProcessEnv;
   log?: Logger;
   newSessionId?: () => string;
   now?: () => number;
 }
+
+/** Message senders that are a person: the dashboard (an unlocked browser) and the admin-token API. */
+const PEOPLE = new Set(['dashboard', 'admin']);
 
 const BASE_PROMPT = `You are running headless for a conversation on tara-agent's dashboard.
 - The owner reads your replies on the dashboard, often on a phone: lead with the answer, keep it short, use a markdown table whenever the content fits one, bullets otherwise.
@@ -365,6 +374,7 @@ export class SessionManager {
       bin: this.deps.host.claude.bin,
       args: rewindFilesArgs(rewind.sessionId, rewind.message),
       cwd: project.dir,
+      user: session.runAs,
       env: buildChildEnv(this.env, project.config.billing),
       prompt: '',
       timeoutMs: 120_000,
@@ -375,6 +385,26 @@ export class SessionManager {
       throw new Error(
         `Could not put the files back, so the edited message was not sent: ${undo.error ?? undo.status}`,
       );
+  }
+
+  /**
+   * A person writing in a thread hands its session to the chat user (host `claude.chatRunAs`), who runs
+   * every later turn of it, even in a job's thread. A started session is copied into that user's Claude
+   * config first; if that fails, it stays where it is. agy sessions live in agy's own store and stay.
+   */
+  private async handOver(project: Project, session: SessionRow): Promise<SessionRow> {
+    const to = this.deps.chatUser;
+    if (!to || session.runAs === to.user || session.harness === 'agy') return session;
+    if (session.started)
+      try {
+        await to.move(project.dir, session.sessionId);
+      } catch (err) {
+        this.log.error(
+          `[${project.config.name}] could not hand session ${session.sessionId} to ${to.user}: ${(err as Error).message}`,
+        );
+        return session;
+      }
+    return { ...session, runAs: to.user };
   }
 
   private freshSession(project: Project, key: string): SessionRow {
@@ -406,6 +436,7 @@ export class SessionManager {
       Math.min(intervalMs, 1000),
     );
     let session = store.getSession(key) ?? this.freshSession(project, key);
+    if (PEOPLE.has(msg.user)) session = await this.handOver(project, session);
     store.saveSession(session);
     const permissionPrompts = wantsPermissionPrompts(project.config.permissionMode);
     // A reply in a job's thread: cards it raises belong to that job, so their decisions continue as the
@@ -430,6 +461,7 @@ export class SessionManager {
       BASE_PROMPT,
       bridged && this.deps.bridge?.prompt(),
       bridged && this.deps.jobs && JOB_TOOLS_PROMPT,
+      session.runAs && ownUserPrompt(session.runAs),
       project.systemPrompt,
     ]
       .filter(Boolean)
@@ -499,6 +531,7 @@ export class SessionManager {
         agy: agy && { mcpConfig: bridged?.mcpConfigPath, settings: agy.settings },
         mcpServers: remote,
         cwd: project.dir,
+        user: session.runAs,
         env,
         prompt,
         systemPrompt: appendSystemPrompt,
@@ -586,6 +619,7 @@ export class SessionManager {
           {
             project,
             sessionId: outcome.sessionId ?? session.sessionId,
+            user: session.runAs,
             model: session.model,
             appendSystemPrompt,
             bridge: bridged ? bridgeContext : undefined,

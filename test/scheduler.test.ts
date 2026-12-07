@@ -11,7 +11,7 @@ import { Scheduler } from '../src/scheduler/scheduler.js';
 import { troubleReasons } from '../src/sessions/learn.js';
 import { Threads } from '../src/sessions/threads.js';
 import { type Item, Store } from '../src/store/store.js';
-import { FakeChat, FakeStream, fakeChrome, testHost } from './fakes.js';
+import { FakeChat, FakeStream, fakeChrome, TEST_STATE_DIR, testHost } from './fakes.js';
 
 const host = testHost({ concurrency: 2, catchUpHours: 6, claude: { bin: 'claude', chatTimeoutMinutes: 20 } });
 
@@ -175,12 +175,16 @@ describe('Scheduler', () => {
     expect(call.systemPrompt).toContain('unattended');
     expect(call.systemPrompt).toContain('Project rules.');
     // Its own scratch folder and the job's data folder, as env and as absolute paths in the prompt.
-    expect(call.env.TARA_SCRATCH).toBe('/tmp/scratch/shop/sla-sid');
-    expect(call.env.TARA_JOB_DATA).toBe('/tmp/job-data/shop/sla');
+    expect(call.env.TARA_SCRATCH).toBe(`${TEST_STATE_DIR}/scratch/shop/sla-sid`);
+    expect(call.env.TARA_JOB_DATA).toBe(`${TEST_STATE_DIR}/job-data/shop/sla`);
     // The run's thread, for a project server that makes a card for this run.
     expect(call.env.TARA_THREAD).toMatch(/^web-shop:.+/);
-    expect(call.prompt).toContain('- Scratch folder (`$TARA_SCRATCH`): /tmp/scratch/shop/sla-sid.');
-    expect(call.prompt).toContain('- Job data folder (`$TARA_JOB_DATA`): /tmp/job-data/shop/sla.');
+    expect(call.prompt).toContain(
+      `- Scratch folder (\`$TARA_SCRATCH\`): ${TEST_STATE_DIR}/scratch/shop/sla-sid.`,
+    );
+    expect(call.prompt).toContain(
+      `- Job data folder (\`$TARA_JOB_DATA\`): ${TEST_STATE_DIR}/job-data/shop/sla.`,
+    );
 
     // The project gets only "Run SLA Report"; the status line and Claude's whole reply are in its thread.
     expect(chat.log[0]).toBe('post top ts1: Run SLA Report');
@@ -398,7 +402,11 @@ describe('Scheduler', () => {
     expect(cart.prompt).toContain('Load the `cart-test` skill');
     expect(home.systemPrompt).toContain('one step of a scheduled job');
     expect(home.mcpServers).toEqual({
-      browser: { command: 'npx', args: ['mcp', '--workspace=/tmp/scratch/shop/sla-sid/shots'], env: {} },
+      browser: {
+        command: 'npx',
+        args: ['mcp', `--workspace=${TEST_STATE_DIR}/scratch/shop/sla-sid/shots`],
+        env: {},
+      },
     });
     expect(cart.timeoutMs).toBe(5 * 60_000);
     expect(home.args).toEqual(expect.arrayContaining(['--model', 'haiku']));

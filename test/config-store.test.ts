@@ -103,17 +103,11 @@ describe('loadProject', () => {
     expect(() => loadProject(proc)).toThrow(/must be a file inside|Cannot read/);
   });
 
-  it("takes a project's own run user from the host config only, keyed by repo path", () => {
-    const own = makeProject({ name: 'admin', runAs: 'root' });
-    const other = makeProject({ name: 'other' });
+  it('takes the chat user from the host config', () => {
+    const dir = makeProject({ name: 'shop', runAs: 'root' });
     const f = path.join(tempDir(), 'c.yaml');
-    writeFileSync(
-      f,
-      `projects:\n  - ${own}/\n  - ${other}\nclaude:\n  runAs: tara\n  runAsFor:\n    ${own}: owner\n`,
-    );
-    const [admin, rest] = loadProjects(loadHostConfig(f));
-    expect(admin?.runAs).toBe('owner');
-    expect(rest?.runAs).toBeUndefined();
+    writeFileSync(f, `projects:\n  - ${dir}\nclaude:\n  runAs: tara\n  chatRunAs: owner\n`);
+    expect(loadHostConfig(f).claude).toMatchObject({ runAs: 'tara', chatRunAs: 'owner' });
   });
 
   it('takes pinned settings from the host config only, keyed by repo path', () => {
@@ -335,13 +329,13 @@ describe('Store', () => {
     const db = new DatabaseSync(file);
     const { user_version: v } = db.prepare('PRAGMA user_version').get() as { user_version: number };
     // The database as it was before the upgrade: totals in cost_usd, no session_cost_usd.
-    // (thirty-one migrations back: the cost one, day_threads, the health tables, samples and logs, item priority, reminders,
+    // (thirty-three migrations back: the cost one, day_threads, the health tables, samples and logs, item priority, reminders,
     // reminder tasks, item handoff notes, phone devices, phone battery, dashboard threads, VM host samples, dropping the
-    // phone tables, the capacity columns, card chats, decided keys, item run starts, heartbeat, context size and session choice (which drops the card chats again), the chat inbox, the vault, web push, dropping Slack's tables (so day_threads, web_mirrors and thread_aliases are gone already, and detail_ts comes back), thread titles, MCP servers, skipped attention, Claude usage, thread reads, thread done; dropping the reminders table undoes reminders and reminder tasks, dropping the
+    // phone tables, the capacity columns, card chats, decided keys, item run starts, heartbeat, context size and session choice (which drops the card chats again), the chat inbox, the vault, web push, dropping Slack's tables (so day_threads, web_mirrors and thread_aliases are gone already, and detail_ts comes back), thread titles, MCP servers, skipped attention, Claude usage, thread reads, thread done, session users, dropping the session choice; dropping the reminders table undoes reminders and reminder tasks, dropping the
     // sample tables undoes the capacity columns, and the phone tables are gone already)
     db.exec(
-      `DROP TABLE vmhost_samples; DROP TABLE web_messages; ALTER TABLE items DROP COLUMN handoff; DROP TABLE reminders; ALTER TABLE items DROP COLUMN priority; DROP TABLE log_events; DROP TABLE host_samples; DROP TABLE health_events;
-       DROP TABLE health_state; ALTER TABLE items ADD COLUMN detail_ts TEXT; ALTER TABLE runs DROP COLUMN session_cost_usd; DROP TABLE IF EXISTS item_chat; DROP TRIGGER items_decided_key; DROP TABLE decided_keys; ALTER TABLE items DROP COLUMN run_started_at; DROP TABLE heartbeat; ALTER TABLE runs DROP COLUMN context_tokens; ALTER TABLE items DROP COLUMN session_mode; DROP TABLE inbox; DROP TABLE vault_logins; DROP TABLE vault_uses; DROP TABLE vault_meta; DROP TABLE push_subscriptions; DROP TABLE push_sent; DROP TABLE thread_titles; DROP TABLE mcp_servers; DROP TABLE skipped_attention; DROP TABLE claude_usage; DROP TABLE thread_reads; DROP TABLE thread_done; PRAGMA user_version = ${v - 31};`,
+      `ALTER TABLE items ADD COLUMN session_mode TEXT; DROP TABLE vmhost_samples; DROP TABLE web_messages; ALTER TABLE items DROP COLUMN handoff; DROP TABLE reminders; ALTER TABLE items DROP COLUMN priority; DROP TABLE log_events; DROP TABLE host_samples; DROP TABLE health_events;
+       DROP TABLE health_state; ALTER TABLE items ADD COLUMN detail_ts TEXT; ALTER TABLE runs DROP COLUMN session_cost_usd; DROP TABLE IF EXISTS item_chat; DROP TRIGGER items_decided_key; DROP TABLE decided_keys; ALTER TABLE items DROP COLUMN run_started_at; DROP TABLE heartbeat; ALTER TABLE runs DROP COLUMN context_tokens; ALTER TABLE items DROP COLUMN session_mode; DROP TABLE inbox; DROP TABLE vault_logins; DROP TABLE vault_uses; DROP TABLE vault_meta; DROP TABLE push_subscriptions; DROP TABLE push_sent; DROP TABLE thread_titles; DROP TABLE mcp_servers; DROP TABLE skipped_attention; DROP TABLE claude_usage; DROP TABLE thread_reads; DROP TABLE thread_done; ALTER TABLE sessions DROP COLUMN run_as; PRAGMA user_version = ${v - 33};`,
     );
     const add = db.prepare(
       `INSERT INTO runs (kind, project, session_id, started_at, ended_at, status, cost_usd) VALUES ('chat', 'p', ?, ?, ?, 'ok', ?)`,

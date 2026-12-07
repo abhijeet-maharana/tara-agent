@@ -20,6 +20,12 @@ export interface SessionRow {
    * kept when agy reports its own conversation id or a handoff starts a new session.
    */
   scratchId?: string;
+  /**
+   * The OS user the session runs as when it isn't `claude.runAs`: host `claude.chatRunAs`, set once a
+   * person writes in the thread. The session lives in that user's ~/.claude, so every later turn of it
+   * (a job continuing after a decision, a learning turn) runs as that user too.
+   */
+  runAs?: string;
 }
 
 export interface RunRecord {
@@ -66,17 +72,6 @@ export interface InboxMessage {
   receivedAt: number;
   /** When its turn started; unset: it was still waiting. */
   startedAt?: number;
-}
-
-/** Where a decision on a card is acted on: a fresh session, or the one that raised the card. */
-export type SessionMode = 'new' | 'continue';
-
-/** A thread's session as a card's advice sees it (`Store.threadState`). */
-export interface ThreadState {
-  turns: number;
-  /** When its latest run ended. */
-  lastAt: number;
-  contextTokens?: number;
 }
 
 export interface StoredRun extends RunRecord {
@@ -601,6 +596,10 @@ const MIGRATIONS = [
   // ends later brings it back to Active. What was read when this came in starts out done.
   `CREATE TABLE thread_done (thread_key TEXT PRIMARY KEY, done_at INTEGER NOT NULL);
    INSERT INTO thread_done (thread_key, done_at) SELECT thread_key, read_at FROM thread_reads;`,
+  // The user a session runs as once a person writes in it (host `claude.chatRunAs`); unset: `claude.runAs`.
+  `ALTER TABLE sessions ADD COLUMN run_as TEXT;`,
+  // A decision always continues the session that raised the card: no per-card session choice any more.
+  `ALTER TABLE items DROP COLUMN session_mode;`,
 ];
 
 /** A thread with a run the owner hasn't read: how many such runs, and the latest. */
@@ -765,15 +764,10 @@ export interface Item {
   title: string;
   body?: string;
   /**
-   * A paused run's notes for whoever acts on the decision (`request_approval` `handoff`): everything a
-   * fresh session needs. With them, a decision starts a new `Run` thread instead of resuming the run.
+   * A paused run's notes for acting on the decision (`request_approval` `handoff`): ids, paths and
+   * commands, kept with the card in case the run's conversation is compacted or handed to another CLI.
    */
   handoff?: string;
-  /**
-   * Where a decision is acted on (see approvals/session-choice.ts): while the card waits, the advice it
-   * shows; once decided, the one used. Unset for cards with no choice (drafts, notices).
-   */
-  session?: SessionMode;
   media: ItemMedia[];
   fields: ItemField[];
   checks: ItemCheck[];
@@ -849,7 +843,6 @@ function toItem(r: Record<string, unknown>): Item {
     title: r.title as string,
     body: opt(r.body),
     handoff: opt(r.handoff),
-    session: opt(r.session_mode),
     media: JSON.parse(r.media as string) as ItemMedia[],
     fields: JSON.parse(r.fields as string) as ItemField[],
     checks: JSON.parse(r.checks as string) as ItemCheck[],
@@ -989,7 +982,7 @@ export class Store {
   getSession(threadKey: string): SessionRow | undefined {
     const row = this.db
       .prepare(
-        'SELECT thread_key, project, session_id, model, started, harness, scratch_id FROM sessions WHERE thread_key = ?',
+        'SELECT thread_key, project, session_id, model, started, harness, scratch_id, run_as FROM sessions WHERE thread_key = ?',
       )
       .get(threadKey) as
       | {
@@ -1000,6 +993,7 @@ export class Store {
           started: number;
           harness: Harness;
           scratch_id: string | null;
+          run_as: string | null;
         }
       | undefined;
     return row
@@ -1011,6 +1005,7 @@ export class Store {
           started: row.started === 1,
           harness: row.harness,
           scratchId: row.scratch_id ?? undefined,
+          runAs: row.run_as ?? undefined,
         }
       : undefined;
   }
@@ -1029,12 +1024,12 @@ export class Store {
     const t = this.now();
     this.db
       .prepare(
-        `INSERT INTO sessions (thread_key, project, session_id, model, started, harness, scratch_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sessions (thread_key, project, session_id, model, started, harness, scratch_id, run_as, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (thread_key) DO UPDATE SET
            project = excluded.project, session_id = excluded.session_id, model = excluded.model,
            started = excluded.started, harness = excluded.harness, scratch_id = excluded.scratch_id,
-           updated_at = excluded.updated_at`,
+           run_as = excluded.run_as, updated_at = excluded.updated_at`,
       )
       .run(
         s.threadKey,
@@ -1044,6 +1039,7 @@ export class Store {
         s.started ? 1 : 0,
         s.harness ?? 'claude',
         s.scratchId ?? null,
+        s.runAs ?? null,
         t,
         t,
       );
@@ -1056,6 +1052,7 @@ export class Store {
       sessionId?: string;
       kind?: 'job' | 'chat';
       state?: SessionState;
+      q?: string;
       limit?: number;
       offset?: number;
     } = {},
@@ -1124,7 +1121,9 @@ export class Store {
   }
 
   /** How many sessions `sessionsOverview` would list without a limit (for its pages). */
-  sessionsCount(opts: { project?: string; kind?: 'job' | 'chat'; state?: SessionState } = {}): number {
+  sessionsCount(
+    opts: { project?: string; kind?: 'job' | 'chat'; state?: SessionState; q?: string } = {},
+  ): number {
     const { where, args } = this.sessionFilter(opts);
     return (
       this.db
@@ -1139,6 +1138,8 @@ export class Store {
     sessionId?: string;
     kind?: 'job' | 'chat';
     state?: SessionState;
+    /** Words to find (case-insensitive) in the name, its messages and replies, or a job's id. */
+    q?: string;
   }) {
     const where: string[] = [];
     const args: (string | number)[] = [];
@@ -1158,6 +1159,20 @@ export class Store {
       where.push(`${opts.state === 'done' ? 'NOT ' : ''}${ACTIVE}`);
       const since = this.now() - UNREAD_DAYS * 86_400_000;
       args.push(...Array(ACTIVE_ARGS).fill(since));
+    }
+    const q = opts.q?.trim();
+    if (q) {
+      const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+      where.push(
+        `(EXISTS (SELECT 1 FROM thread_titles t WHERE t.thread_key = s.thread_key AND t.title LIKE ? ESCAPE '\\')
+          OR EXISTS (SELECT 1 FROM runs x WHERE x.thread_key = s.thread_key
+            AND (x.output LIKE ? ESCAPE '\\' OR x.job_id LIKE ? ESCAPE '\\'))
+          OR EXISTS (SELECT 1 FROM web_messages w
+            WHERE w.channel = substr(s.thread_key, 1, instr(s.thread_key, ':') - 1)
+              AND w.thread_ts = substr(s.thread_key, instr(s.thread_key, ':') + 1)
+              AND w.text LIKE ? ESCAPE '\\'))`,
+      );
+      args.push(like, like, like, like);
     }
     return { where, args };
   }
@@ -1250,38 +1265,7 @@ export class Store {
         r.sessionId && r.costUsd !== undefined ? r.costUsd : null,
         r.contextTokens ?? null,
       );
-    const id = Number(result.lastInsertRowid);
-    if (r.threadKey)
-      for (const listener of this.runListeners) {
-        try {
-          listener(r.threadKey, r);
-        } catch {}
-      }
-    return id;
-  }
-
-  private readonly runListeners: Array<(threadKey: string, run: RunRecord) => void> = [];
-
-  /** Called after each run recorded in a thread (cards there refresh their session advice). */
-  onRun(listener: (threadKey: string, run: RunRecord) => void): void {
-    this.runListeners.push(listener);
-  }
-
-  /**
-   * What a thread's session looks like now: its turns (runs other than learning turns), the context
-   * size its latest run ended with, and when that run ended. Undefined when nothing ran in it.
-   */
-  threadState(threadKey: string): ThreadState | undefined {
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS turns, MAX(ended_at) AS last_at,
-           (SELECT context_tokens FROM runs x WHERE x.thread_key = ? AND x.kind != 'learn'
-             ORDER BY x.ended_at DESC, x.id DESC LIMIT 1) AS context
-         FROM runs WHERE thread_key = ? AND kind != 'learn'`,
-      )
-      .get(threadKey, threadKey) as { turns: number; last_at: number | null; context: number | null };
-    if (!row.turns || row.last_at === null) return undefined;
-    return { turns: row.turns, lastAt: row.last_at, contextTokens: row.context ?? undefined };
+    return Number(result.lastInsertRowid);
   }
 
   /**
@@ -2339,11 +2323,6 @@ export class Store {
     this.db
       .prepare('UPDATE items SET channel = ?, thread_ts = ?, message_ts = ? WHERE id = ?')
       .run(channel, threadTs, messageTs, id);
-  }
-
-  /** A card's session choice: the advice it shows while it waits, the one used once decided. */
-  setItemSession(id: string, mode: SessionMode | undefined): void {
-    this.db.prepare('UPDATE items SET session_mode = ? WHERE id = ?').run(mode ?? null, id);
   }
 
   /** A dashboard thread's messages, oldest first: its root and every reply (`afterId`: only newer ones). */

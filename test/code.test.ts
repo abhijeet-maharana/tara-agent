@@ -223,7 +223,7 @@ describe('Code pages and API', () => {
           return { url: 'https://acme.slack.com/archives/C1/p1' };
         },
       },
-      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
     });
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     close = () => server.close();
@@ -304,7 +304,7 @@ describe('Code pages and API', () => {
 
 describe('Code pages: folders, old work and asking about a repo', () => {
   const NOW = Date.parse('2026-11-10T05:00:00Z');
-  const ctx = { projects: [], timeZone: 'UTC', agentName: 'Jarvis' } as unknown as DashboardContext;
+  const ctx = { projects: [], timeZone: 'UTC', agentName: 'Tara' } as unknown as DashboardContext;
   const repo = { name: 'jobs', title: 'Support', dir: '/r/jobs', askIn: 'jobs' } as unknown as CodeRepo;
   const change = (path: string, added = 1): Change =>
     ({ path, state: 'modified', added, removed: 0 }) as Change;

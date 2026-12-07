@@ -5,7 +5,7 @@ import { hasTable } from '../web/format.js';
 
 export const JOB_SYSTEM_PROMPT = `You are running a scheduled job unattended, through tara-agent. Nobody is watching live.
 - Do the whole job now. Never wait for input mid-turn.
-- Finish first, ask at the end: do every part that needs no decision, all the way through, and never stop midway for an approval you can do without. Then raise one \`request_approval\` card per thing that needs a person (a decision, a suggestion, a login or a failure you could not fix) and end your turn. Give each card its \`handoff\` notes: its decision is acted on later by a fresh session in a new thread, which has only the card, those notes and the project memory. Drafts that go out later go through \`propose_item\`.
+- Finish first, ask at the end: do every part that needs no decision, all the way through, and never stop midway for an approval you can do without. Then raise one \`request_approval\` card per thing that needs a person (a decision, a suggestion, a login or a failure you could not fix) and end your turn. Its decision comes back to this run's session, in this thread, as a message starting with "USER DECISION"; put what acting on it needs (ids, URLs, file paths, commands) in the card's \`handoff\` notes, so nothing is lost if the conversation gets compacted meanwhile. Drafts that go out later go through \`propose_item\`.
 - Nothing worth reporting: reply with one ✅ line that says so and why, so the owner can trust it without opening the run, e.g. "✅ Nothing to do: no new notices since yesterday 18:00 (12 checked)". It is your run's headline like any other reply.
 - Cards you raise wait on the Approvals page, and the Inbox shows only your headline's first line next to the run. So that line says what they are about in a few words (e.g. "⚠️ 3 UI issues found"); the cards carry the details.
 - If the job itself could not be done (a login, a page or a script broke), start the reply with ❌ and the reason, then the evidence: a first line starting with ❌ marks the run failed. Problems the job found are ⚠️, never ❌.
@@ -155,111 +155,38 @@ export function foldersNote(folders: RunFolders): string {
   return `Your folders:\n${lines.join('\n')}`;
 }
 
-/** The card a decision was made on, passed along so a session that never saw it (a handoff) knows it. */
+/** The card a decision was made on, passed along so a session that never saw it (a job `handoff`) knows it. */
 export interface DecidedCard {
   title: string;
   body: string;
   /** Rejected, skipped or otherwise not approved. */
   declined: boolean;
-  /** The run's handoff notes for whoever acts on the decision (`request_approval` `handoff`). */
+  /** The run's notes for acting on the decision (`request_approval` `handoff`). */
   handoff?: string;
   /** The card's item id: a run acting on it that doesn't finish marks it failed (`unfinished`). */
   itemId?: string;
   kind?: string;
-  /** The option the person chose, and their note: shown at the top of the new thread. */
+  /** The option the person chose, and their note. */
   option?: string;
   note?: string;
 }
 
 /**
- * The first reply in a new thread that acts on a decision: the card's question and what the person
- * chose, so the thread reads on its own without opening the earlier one.
+ * The first reply in a new thread that acts on a decision (a project server's card, which has no
+ * thread): the card's question and what the person chose, so the thread reads on its own.
  */
-export function decidedCardPost(card: DecidedCard, earlierUrl?: string): string {
-  const head = `📝 *${card.title}*${earlierUrl ? ` · <${earlierUrl}|earlier session>` : ''}`;
+export function decidedCardPost(card: DecidedCard): string {
+  const head = `📝 *${card.title}*`;
   const chose = card.option
     ? `${card.declined ? '❌' : '✅'} You chose *${card.option}*${card.note?.trim() ? `\nNote: ${card.note.trim()}` : ''}`
     : '';
   return [head, card.body.trim(), chose].filter(Boolean).join('\n\n');
 }
 
-/**
- * The last line in the earlier thread once the new thread acting on its decision has finished: what
- * happened there (the reply's first line), so the earlier thread shows how it ended without opening the
- * new one.
- */
-export function decisionResultPost(
-  title: string,
-  run: { status: string; output?: string; error?: string },
-  newUrl?: string,
-): string {
-  const ok = run.status === 'ok' || run.status === 'silent';
-  const said = (ok ? run.output : run.error || run.output)
-    ?.split('\n')
-    .map((l) => l.trim())
-    .find((l) => l && l !== '---');
-  const what = said ? said.slice(0, 300) : ok ? 'finished without a written reply' : `ended: ${run.status}`;
-  const where = newUrl ? `<${newUrl}|the new session>` : 'the new session';
-  return `🏁 "${title}" in ${where}: ${what}`;
-}
-
 const cardSection = (card: DecidedCard) =>
   `## The card\n### ${card.title}\n${card.body.trim() || '(no details)'}${
     card.handoff?.trim() ? `\n\n## Handoff notes from the run that raised it\n${card.handoff.trim()}` : ''
   }`;
-
-/** The run that raised a card, for a session acting on its decision in a new thread. */
-export interface EarlierRun {
-  /** Its thread's page. */
-  url?: string;
-  sessionId?: string;
-  harness?: Harness;
-}
-
-/**
- * The first prompt of the fresh session that acts on a decision in a new `Run` thread: the card, its
- * handoff notes and the decision, and where the earlier run is in case the notes leave something out.
- * For a job, also its instructions and folders; a chat gets its folders and memory from the manager.
- */
-export function buildDecisionPrompt(
-  card: DecidedCard,
-  decision: string,
-  opts: {
-    job?: Pick<JobConfig, 'id' | 'name' | 'skills' | 'steps'>;
-    earlier?: EarlierRun;
-    folders?: RunFolders;
-  } = {},
-): string {
-  const { job, earlier, folders } = opts;
-  const what = job ? `the job "${job.name}"` : 'a conversation';
-  const transcript =
-    earlier?.sessionId &&
-    (earlier.harness === 'agy'
-      ? `Its session was the agy conversation \`${earlier.sessionId}\`.`
-      : `Its session was \`${earlier.sessionId}\`: the Claude Code transcript \`${earlier.sessionId}.jsonl\` under \`~/.claude/projects/\` (the folder named after this project's path).`);
-  const where = [earlier?.url ? `The earlier thread: ${earlier.url}.` : '', transcript ?? '']
-    .filter(Boolean)
-    .join(' ');
-  const parts = [
-    `A person decided on an approval card raised by ${what}. You act on that decision here, in a new session and a new thread: you don't have the earlier conversation. The card, its handoff notes and the project memory are what you have. Act on the decision only: everything else that run did is already done, so never redo it.${
-      card.declined
-        ? " The card was not approved: don't do what it proposed. Do only what the note asks, if anything, and say in one line what you did."
-        : ''
-    }`,
-    cardSection(card),
-    `## The decision\n${decision}`,
-  ];
-  if (where)
-    parts.push(
-      `## If something is missing\n${where} Read it only when the card and its notes leave out something you need (an id, a link, a file), and only the part you need.`,
-    );
-  if (job)
-    parts.push(
-      `## The job's instructions\nThe \`${job.skills[0]}\` skill says how ${what} works (the Skill tool, or its SKILL.md): load it for how to carry out the decision, not to run the whole job again.`,
-    );
-  if (folders) parts.push(foldersNote(folders));
-  return parts.join('\n\n');
-}
 
 /**
  * The first prompt of a session a decision hands the run over to (job `handoff`): it has none of the

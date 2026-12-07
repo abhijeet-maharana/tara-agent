@@ -10,7 +10,7 @@ import { learnOverreach } from '../src/sessions/learn.js';
 import { type IncomingMessage, isStopRequest, SessionManager } from '../src/sessions/manager.js';
 import { Threads } from '../src/sessions/threads.js';
 import { Store } from '../src/store/store.js';
-import { FakeChat, testHost } from './fakes.js';
+import { FakeChat, TEST_STATE_DIR, testHost } from './fakes.js';
 
 const host = testHost({ concurrency: 2, catchUpHours: 6, claude: { bin: 'claude', chatTimeoutMinutes: 20 } });
 
@@ -52,6 +52,7 @@ function setup(
     jobs?: JobControl;
     /** Tool calls the learning turn makes. */
     learnEvents?: StreamEvent[];
+    chatUser?: { user: string; move: (cwd: string, sessionId: string) => Promise<void> };
   } = {},
 ) {
   const learnEvents = [...(opts.learnEvents ?? [])];
@@ -69,6 +70,7 @@ function setup(
     log: { info() {}, warn() {}, error() {} },
     newSessionId: () => `sid-${++ids}`,
     jobs: opts.jobs,
+    chatUser: opts.chatUser,
     run: async (options) => {
       calls.push(options);
       options.onEvent?.({ kind: 'init', sessionId: 'sid-1', model: 'claude-sonnet-5-5' });
@@ -155,6 +157,40 @@ describe('SessionManager', () => {
     expect(calls[1]?.prompt).toBe('## Message\n\nand then?');
   });
 
+  it('hands a thread to the chat user once a person writes, copying a started session', async () => {
+    const moved: string[] = [];
+    const { calls, store, manager } = setup({
+      chatUser: { user: 'owner', move: async (_cwd, id) => void moved.push(id) },
+    });
+    // A scheduled task (not a person) starts the thread: it runs as the run user.
+    await manager.handle(msg('check the PR', { user: 'scheduled-task' }));
+    expect(calls[0]?.user).toBeUndefined();
+    expect(calls[0]?.systemPrompt).not.toContain('runs as the OS user');
+    // The owner replies: the started session is copied over and every later turn runs as them.
+    await manager.handle(msg('deploy it', { user: 'dashboard', ts: '100.2' }));
+    expect(moved).toEqual(['sid-1']);
+    expect(calls[1]).toMatchObject({ user: 'owner' });
+    expect(calls[1]?.systemPrompt).toContain('This conversation runs as the OS user `owner`');
+    expect(store.getSession('web-shop:100.1')?.runAs).toBe('owner');
+    await manager.handle(msg('thanks', { user: 'dashboard', ts: '100.3' }));
+    expect(moved).toHaveLength(1);
+    expect(calls[2]).toMatchObject({ user: 'owner' });
+  });
+
+  it('keeps the session with the run user when it could not be copied', async () => {
+    const { calls, manager } = setup({
+      chatUser: {
+        user: 'owner',
+        move: async () => {
+          throw new Error('no sudo');
+        },
+      },
+    });
+    await manager.handle(msg('check', { user: 'scheduled-task' }));
+    await manager.handle(msg('go on', { user: 'dashboard', ts: '100.2' }));
+    expect(calls[1]?.user).toBeUndefined();
+  });
+
   it('starts a session, then resumes it on a thread reply', async () => {
     const { chat, calls, manager } = setup();
     await manager.handle(msg('hello'));
@@ -164,8 +200,9 @@ describe('SessionManager', () => {
     expect(calls[0]?.args).toEqual(expect.arrayContaining(['--session-id', 'sid-1', '--model', 'sonnet']));
     expect(calls[1]?.args).toEqual(expect.arrayContaining(['--resume', 'sid-1']));
     // The first message of a session names its scratch folder; replies don't repeat it.
-    expect(calls[0]?.prompt).toMatch(
-      /^## Message\n\nhello\n\nYour folders:\n- Scratch folder \(`\$TARA_SCRATCH`\): \/tmp\/scratch\/shop\/chat-sid-1\./,
+    expect(calls[0]?.prompt).toMatch(/^## Message\n\nhello\n\nYour folders:\n/);
+    expect(calls[0]?.prompt).toContain(
+      `- Scratch folder (\`$TARA_SCRATCH\`): ${TEST_STATE_DIR}/scratch/shop/chat-sid-1.`,
     );
     expect(calls[1]?.prompt).toBe('## Message\n\nand then?');
     expect(calls[0]?.cwd).toBe('/repo');
@@ -173,7 +210,7 @@ describe('SessionManager', () => {
     expect(calls[0]?.systemPrompt).toContain('Your name is tara.');
     expect(calls[0]?.env).toEqual({
       PATH: '/bin',
-      TARA_SCRATCH: '/tmp/scratch/shop/chat-sid-1',
+      TARA_SCRATCH: `${TEST_STATE_DIR}/scratch/shop/chat-sid-1`,
       TARA_THREAD: expect.stringMatching(/^web-shop:.+/),
     });
 

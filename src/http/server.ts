@@ -103,8 +103,8 @@ export interface HttpOptions {
    * are read as that user through sudo when tara-agent can't open them itself.
    */
   readAs?: string;
-  /** A project folder whose runs go as their own user (`claude.runAsFor`): who reads its transcripts, and where. */
-  runUserFor?: (dir: string) => { readAs: string; configDir: string } | undefined;
+  /** The chat user (`claude.chatRunAs`): who reads its sessions' transcripts, and where they are. */
+  chatReader?: { readAs: string; configDir: string };
   /** Puts a message into a session's thread as if its owner had typed it (SessionManager.handle). */
   continueThread?: (msg: ChatMessage) => Promise<void>;
   /** A tap on a `tara:` button in a dashboard thread (`POST /buttons`). */

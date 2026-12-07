@@ -11,8 +11,9 @@
  * The vault's sign-in tab becomes the run's too when `vault_sign_in` hands it over at a code step (its
  * result names the address after HANDED_OVER).
  *
- * State: one file per session in the temp folder; `TARA_RUN_NONCE` (one per CLI process) tells this
- * process's page numbers from an earlier one's.
+ * State: one file per session in the temp folder, in a folder per OS user (chats may run as another user
+ * than jobs but share the temp folder, and the folder is private to its owner); `TARA_RUN_NONCE` (one per
+ * CLI process) tells this process's page numbers from an earlier one's.
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -102,13 +103,21 @@ function texts(value: unknown): string[] {
   return [];
 }
 
-/** The page list in a response: "2: Title (https://…) [selected]". */
+/**
+ * The page list in a response: "2: Title (https://…) [selected]", or "3: about:blank" for a page
+ * with no title. The address is the last "(scheme:…)" group, so brackets inside it (a search query)
+ * or inside the title don't break it.
+ */
 export function pagesIn(response: unknown): { id: number; url: string; selected: boolean }[] {
   const pages: { id: number; url: string; selected: boolean }[] = [];
   for (const text of texts(response))
     for (const line of text.split('\n')) {
-      const m = /^(\d+): .*\(([^()\s]+)\)( \[selected\])?\s*$/.exec(line.trim());
-      if (m) pages.push({ id: Number(m[1]), url: m[2] as string, selected: Boolean(m[3]) });
+      const m = /^(\d+): (.*?)( \[selected\])?$/.exec(line.trim());
+      if (!m) continue;
+      const body = m[2] as string;
+      const url =
+        /(?:^| )\((\w[\w+.-]*:\S*)\)$/.exec(body)?.[1] ?? (/^\w[\w+.-]*:\S*$/.test(body) ? body : undefined);
+      if (url) pages.push({ id: Number(m[1]), url, selected: Boolean(m[3]) });
     }
   return pages;
 }
@@ -184,7 +193,7 @@ function main(): void {
     return; // nothing to judge: let the call run
   }
   const nonce = process.env.TARA_RUN_NONCE ?? 'none';
-  const dir = path.join(tmpdir(), 'tara-own-tabs');
+  const dir = path.join(tmpdir(), `tara-own-tabs-${process.getuid?.() ?? 'user'}`);
   const file = path.join(dir, `${(input.session_id ?? 'unknown').replace(/[^\w-]/g, '')}.json`);
   let state = emptyState(nonce);
   try {

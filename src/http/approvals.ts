@@ -1,4 +1,3 @@
-import type { SessionChoice } from '../approvals/session-choice.js';
 import type { QueueConfig } from '../config/schema.js';
 import { nextRun } from '../scheduler/queues.js';
 import { SECRET_FINGERPRINT_FIELD, SECRET_INPUT_FIELD, SECRET_RUN_KIND } from '../secrets/secret-runs.js';
@@ -50,8 +49,6 @@ export interface ApprovalsData {
   now: number;
   /** Job names by `project:jobId`, so a card says which job raised it. */
   jobNames?: Map<string, string>;
-  /** Each waiting card's advice on where its decision is acted on (a new session or the same one), by id. */
-  advice?: Map<string, SessionChoice | undefined>;
   /** Failing jobs and red health checks (from `/attention`), shown as cards first on the Waiting tab. */
   problems?: AttentionItem[];
 }
@@ -220,17 +217,16 @@ const editedFields = (c) => {
   });
   return out;
 };
-const decide = async (c, option, runNow, session) => {
+const decide = async (c, option, runNow) => {
   const reply = c.querySelector('[data-reply]')?.value.trim() || undefined;
   if (option === 'Revise' && !reply) { c.classList.add('open'); c.querySelector('[data-reply]').focus(); return toast('Say what to change, then press Revise again'); }
   const was = [...c.querySelectorAll('button')].map((b) => b.disabled);
   c.querySelectorAll('button').forEach((b) => (b.disabled = true));
   try {
-    const mode = session || c.querySelector('[data-session]:checked')?.value || undefined;
     const box = c.querySelector('[data-secret]');
     const secret = box && !/^(reject|deny|no|cancel|stop|decline|skip)/i.test(option) ? box.value : undefined;
     if (box && secret !== undefined && !secret.trim()) { box.focus(); c.querySelectorAll('button').forEach((b, i) => (b.disabled = was[i])); return toast('Type the value first'); }
-    const r = await post('/items/' + c.dataset.item + '/decide', { option, fields: editedFields(c), reply, runNow: Boolean(runNow), seen: Number(c.dataset.version), session: mode, secret });
+    const r = await post('/items/' + c.dataset.item + '/decide', { option, fields: editedFields(c), reply, runNow: Boolean(runNow), seen: Number(c.dataset.version), secret });
     if (box) box.value = '';
     if (option === 'Revise') {
       // The card keeps waiting: it shows the request until the agent's new version replaces it.
@@ -253,7 +249,7 @@ const decide = async (c, option, runNow, session) => {
 document.addEventListener('click', async (e) => {
   const b = e.target.closest('button');
   if (!b) return;
-  if (b.dataset.decide) return decide(card(b), b.dataset.decide, b.dataset.now, b.dataset.mode);
+  if (b.dataset.decide) return decide(card(b), b.dataset.decide, b.dataset.now);
   if (b.dataset.fold !== undefined) { const c = card(b); const open = c.classList.toggle('open'); b.setAttribute('aria-expanded', open); return; }
   if (b.dataset.expand !== undefined) { const body = card(b).querySelector('.body'); body.classList.toggle('open'); b.textContent = body.classList.contains('open') ? 'Show less' : 'Show all'; return; }
   if (b.dataset.openNote !== undefined) { const c = card(b); c.classList.add('open'); c.querySelector('[data-fold]')?.setAttribute('aria-expanded', 'true'); c.querySelector('[data-reply]').focus(); return; }
@@ -329,8 +325,6 @@ const APPROVALS_CSS = `<style>
 .checks{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:4px;font-size:13px}
 .checks li::before{content:'⚠ ';}.checks li.bad{color:var(--red)}.checks li.warn{color:var(--amber)}
 .reply{margin-top:10px}.reply textarea{width:100%;min-width:0;min-height:60px}.reply .actions{margin-top:8px;align-items:center}.reply .hint{font-size:12.5px}
-.advice{margin-top:10px;font-size:13px;color:var(--text-dim);display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center}
-.advice b{color:var(--text)}.advice label{display:inline-flex;gap:5px;align-items:center;cursor:pointer}
 .item .actions{margin-top:12px}.pick{width:18px;height:18px;accent-color:var(--accent)}
 .revising{color:var(--amber);font-size:13px;margin-top:8px}
 .why{color:var(--red);font-size:13px;margin-top:10px;line-height:1.4}
@@ -408,24 +402,6 @@ function expiresSoon(ctx: DashboardContext, item: Item, now: number): string {
   return at - now < DAY_MS ? `<span class="tag bad">expires ${esc(relative(at, now))}</span>` : '';
 }
 
-/**
- * Where a decision is acted on: the advice and why, and (when the card can do both) a choice to use the
- * other one. Picked before an option; the default is the advice, which the thread's card shows too.
- */
-function adviceHtml(id: string, choice: SessionChoice | undefined, canDecide: boolean): string {
-  if (!choice) return '';
-  const text = (mode: SessionChoice['mode']) =>
-    mode === 'new' ? 'a new session will be created' : 'continues in the existing session';
-  const line = `<span>Upon approval, <b>${text(choice.mode)}</b> · ${esc(choice.why)}</span>`;
-  if (!choice.alternative || !canDecide) return `<div class="advice">${line}</div>`;
-  const radio = (mode: SessionChoice['mode'], label: string) =>
-    `<label><input type="radio" data-session name="session-${esc(id)}" value="${mode}"${mode === choice.mode ? ' checked' : ''}> ${label}</label>`;
-  return `<div class="advice">${line}${radio(choice.mode, 'as advised')}${radio(
-    choice.alternative,
-    choice.alternative === 'new' ? 'use a new session' : 'continue the existing session',
-  )}</div>`;
-}
-
 function waitingCard(
   ctx: DashboardContext,
   item: Item,
@@ -438,7 +414,6 @@ function waitingCard(
   const source = item.source ? (data.jobNames?.get(`${item.project}:${item.source}`) ?? item.source) : '';
   const expiry = expiresSoon(ctx, item, data.now);
   const long = (item.body?.length ?? 0) > 700;
-  const advice = data.advice?.get(item.id);
   const session = sessionLink(item);
   const buttons = data.canDecide
     ? [
@@ -485,7 +460,7 @@ function waitingCard(
 ${item.body ? `<div class="body${long ? ' long' : ''}">${md(item.body)}</div>${long ? '<button type="button" class="btn quiet expand" data-expand>Show all</button>' : ''}` : ''}
 ${
   item.handoff
-    ? `<details class="handoff"><summary>Handoff notes · what a new session gets to act on it</summary><div class="body">${md(item.handoff)}</div></details>`
+    ? `<details class="handoff"><summary>Handoff notes · what acting on it needs</summary><div class="body">${md(item.handoff)}</div></details>`
     : ''
 }
 ${mediaHtml(item)}
@@ -506,7 +481,7 @@ ${
     : ''
 }
 </div>
-${why}${adviceHtml(item.id, advice, data.canDecide)}${buttons ? `<div class="actions">${buttons}</div>` : ''}</article>`;
+${why}${buttons ? `<div class="actions">${buttons}</div>` : ''}</article>`;
 }
 
 /** A send whose run never said whether it went out: what it was, why it is unsure, and three answers. */

@@ -6,7 +6,7 @@ import type { Project } from '../src/config/schema.js';
 import { threadNotes, threadQuestions } from '../src/http/thread.js';
 import type { RunOptions, RunOutcome } from '../src/runner/run.js';
 import { Scheduler } from '../src/scheduler/scheduler.js';
-import { SessionManager } from '../src/sessions/manager.js';
+import { SessionManager, threadKey } from '../src/sessions/manager.js';
 import { Threads } from '../src/sessions/threads.js';
 import { Store, type WebMessage } from '../src/store/store.js';
 import { WebChat, webChannel } from '../src/web/chat.js';
@@ -120,33 +120,36 @@ describe('dashboard threads', () => {
     const unfinished = async (u: { reason: string; card: object; thread: object }) => void stopped.push(u);
     const card = { title: 'Swap offers', body: 'A then B', declined: false, itemId: 'i1', handoff: 'A, B' };
     const from = { channel: webChannel('shop'), threadTs: '1.0' };
+    // Each run continues the session of the thread that raised the card.
+    const resume = (s: ReturnType<typeof setup>, c: typeof card) => {
+      s.store.saveSession({
+        threadKey: threadKey(from.channel, from.threadTs),
+        project: 'shop',
+        sessionId: 'sid',
+        model: 'claude-haiku-5-5',
+        started: true,
+      });
+      s.scheduler.start();
+      return s.scheduler.resume('shop', 'prime', { ...from, by: 'U1', text: 'USER DECISION', card: c });
+    };
 
     const late = setup({ status: 'timeout', unfinished });
-    late.scheduler.start();
-    await late.scheduler.decided('shop', 'prime', { by: 'U1', text: 'USER DECISION', card, from });
+    await resume(late, card);
     expect(stopped).toEqual([
       expect.objectContaining({ reason: expect.stringMatching(/^timed out after/), card }),
     ]);
     await late.scheduler.stop();
 
     const failed = setup({ replies: ['❌ Seller Hub asked for a login'], unfinished });
-    failed.scheduler.start();
-    await failed.scheduler.decided('shop', 'prime', { by: 'U1', text: 'USER DECISION', card, from });
+    await resume(failed, card);
     expect(stopped[1]).toMatchObject({ reason: 'it reported a failure: Seller Hub asked for a login' });
     await failed.scheduler.stop();
 
     // A declined card, or a run that finished, raises nothing.
     const fine = setup({ unfinished });
-    fine.scheduler.start();
-    await fine.scheduler.decided('shop', 'prime', { by: 'U1', text: 'USER DECISION', card, from });
+    await resume(fine, card);
     const no = setup({ status: 'timeout', unfinished });
-    no.scheduler.start();
-    await no.scheduler.decided('shop', 'prime', {
-      by: 'U1',
-      text: 'USER DECISION',
-      card: { ...card, declined: true },
-      from,
-    });
+    await resume(no, { ...card, declined: true });
     expect(stopped).toHaveLength(2);
     await fine.scheduler.stop();
     await no.scheduler.stop();
@@ -267,6 +270,48 @@ describe('sessions list pages', () => {
     expect(store.sessionsCount({ kind: 'job' })).toBe(3);
     expect(store.sessionsOverview({ kind: 'chat' }).map((s) => s.sessionId)).toEqual(['s4', 's2']);
   });
+
+  it('searches every session by its name, messages, replies and job id', () => {
+    let t = 0;
+    const store = new Store(':memory:', () => ++t);
+    for (let i = 1; i <= 4; i++)
+      store.saveSession({
+        threadKey: `web-shop:${i}`,
+        project: 'shop',
+        sessionId: `s${i}`,
+        model: 'm',
+        started: true,
+      });
+    store.addWebMessage({
+      channel: 'web-shop',
+      threadTs: '1',
+      ts: '1',
+      kind: 'text',
+      user: 'me',
+      text: 'Check the Redis memory',
+    });
+    store.recordRun({
+      kind: 'job',
+      project: 'shop',
+      jobId: 'price-watch',
+      threadKey: 'web-shop:2',
+      sessionId: 's2',
+      startedAt: 1,
+      endedAt: 2,
+      status: 'ok',
+      output: 'Refunded order 50% off',
+    });
+    store.setThreadTitle('web-shop:3', 'Invoice for March', 'auto');
+    const ids = (q: string) => store.sessionsOverview({ q }).map((s) => s.sessionId);
+    expect(ids('redis')).toEqual(['s1']);
+    expect(ids('PRICE-')).toEqual(['s2']);
+    expect(ids('50%')).toEqual(['s2']);
+    expect(ids('0%')).toEqual(['s2']);
+    expect(ids('_')).toEqual([]);
+    expect(ids('march')).toEqual(['s3']);
+    expect(store.sessionsCount({ q: 'nothing like this' })).toBe(0);
+    expect(store.sessionsCount({ q: '  ' })).toBe(4);
+  });
 });
 
 describe('questions on a session page', () => {
@@ -317,6 +362,15 @@ describe('questions on a session page', () => {
     expect(threadQuestions([question(2, true)], true, 3)).toBe('');
     expect(threadQuestions([question(2), said(3)], true, 4)).toBe('');
     expect(threadNotes([question(2), said(3)], true, 4)).toContain('Posts in this thread (1)');
+  });
+
+  it('marks a question answered by typing as answered, without its buttons', () => {
+    for (const canTap of [true, false]) {
+      const notes = threadNotes([question(2), said(3)], canTap, 4);
+      expect(notes).toContain('Answered by your reply.');
+      expect(notes).not.toContain('data-tap');
+      expect(notes).not.toContain('Unlock this browser');
+    }
   });
 });
 

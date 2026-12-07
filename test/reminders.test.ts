@@ -189,12 +189,17 @@ describe('Scheduled tasks', () => {
       `post ts1 ts2: 📝 Scheduled task, set by U7 Sat 14 Nov, 09:30 for Sat 14 Nov, 10:00:\n${note}`,
     ]);
     expect(runs).toHaveLength(1);
-    expect(runs[0]).toMatchObject({ channel: 'web-shop', threadTs: 'ts1', ts: 'ts2', user: 'U7' });
+    expect(runs[0]).toMatchObject({
+      channel: 'web-shop',
+      threadTs: 'ts1',
+      ts: 'ts2',
+      user: 'scheduled-task',
+    });
     expect(runs[0]?.text).toContain(note);
     expect(reminders.list('shop')).toEqual([]);
   });
 
-  it('runs as whoever set it, and says when it is late', async () => {
+  it('names who set it, runs as a task (never as a person), and says when it is late', async () => {
     const { chat, reminders, runs, at } = setup();
     reminders.add('shop', { text: 'Recheck stock', at: START + MIN, task: true, by: 'stock-audit' });
     at(START + MIN + 60 * MIN);
@@ -202,7 +207,7 @@ describe('Scheduled tasks', () => {
     expect(chat.texts()[0]).toBe('Run Scheduled Task');
     expect(chat.texts()[1]).toContain('set by stock-audit');
     expect(chat.texts()[1]).toContain('(late: was due Sat 14 Nov, 09:31)');
-    expect(runs[0]?.user).toBe('stock-audit');
+    expect(runs[0]?.user).toBe('scheduled-task');
   });
 
   it('skips a task missed by more than the catch-up window instead of running it stale', async () => {
@@ -297,7 +302,7 @@ describe('Reminders page', () => {
       reminders,
       projects: ['shop'],
       log: silent,
-      dashboard: { projects: [p], timeZone: 'Asia/Kolkata', agentName: 'Jarvis' },
+      dashboard: { projects: [p], timeZone: 'Asia/Kolkata', agentName: 'Tara' },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     try {

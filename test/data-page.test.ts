@@ -73,7 +73,7 @@ async function dashboard(dataUrl: string | undefined) {
     store: new Store(':memory:'),
     projects: ['shop'],
     log: silent,
-    dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+    dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
     adminToken: 'key',
     decisionsFromLocal: true,
   });

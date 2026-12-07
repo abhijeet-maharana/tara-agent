@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { describeTool } from '../runner/stream.js';
@@ -272,8 +272,45 @@ export function readTranscript(
   configDir?: string,
   readAs?: string,
 ): TranscriptEntry[] | undefined {
-  const file = transcriptPath(cwd, sessionId, configDir);
   if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return undefined;
+  return readTranscriptFile(transcriptPath(cwd, sessionId, configDir), readAs);
+}
+
+/**
+ * Where a session's transcript is, found by its id in every folder of `<config>/projects`: for a
+ * session whose project was removed or moved (its folder is no longer known). Session ids are unique,
+ * so the first match is the one. Listed as `readAs` (sudo find) when tara-agent can't open the folder.
+ */
+export function findTranscript(sessionId: string, configDir?: string, readAs?: string): string | undefined {
+  if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return undefined;
+  const root = path.join(
+    configDir ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), '.claude'),
+    'projects',
+  );
+  const name = `${sessionId}.jsonl`;
+  try {
+    for (const dir of readdirSync(root)) {
+      const file = path.join(root, dir, name);
+      if (existsSync(file)) return file;
+    }
+    return undefined;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EACCES' || !readAs) return undefined;
+  }
+  try {
+    const found = execFileSync(
+      'sudo',
+      ['-n', '-u', readAs, '/usr/bin/find', root, '-mindepth', '2', '-maxdepth', '2', '-name', name],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    return found.split('\n').find(Boolean);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A transcript file, parsed; read as `readAs` (sudo cat) when tara-agent can't open it itself. */
+export function readTranscriptFile(file: string, readAs?: string): TranscriptEntry[] | undefined {
   // The run user's folder may be closed to tara-agent (it can't even see the file): read it as them.
   const asRunUser = () => {
     if (!readAs) return undefined;

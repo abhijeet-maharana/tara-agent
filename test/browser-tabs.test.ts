@@ -75,13 +75,13 @@ describe('TabSweeper', () => {
 
   it('leaves kept tabs open, matched without query or fragment', async () => {
     const { chrome, sweeper, at } = await setup(
-      { a: 'chrome://new-tab-page/', b: 'https://acme.recruitee.com/o/dev/c/new/', c: 'https://x.example/' },
-      { keep: { ok: true, result: [{ url: 'https://acme.recruitee.com/o/dev/c/new?tara=app7#top' }] } },
+      { a: 'chrome://new-tab-page/', b: 'https://acme.example.com/checkout/', c: 'https://x.example/' },
+      { keep: { ok: true, result: [{ url: 'https://acme.example.com/checkout?tara=app7#top' }] } },
     );
     await sweeper.sweep();
     at(45);
     expect(await sweeper.sweep()).toBe(2);
-    expect(chrome.pages()).toEqual(['b https://acme.recruitee.com/o/dev/c/new/']);
+    expect(chrome.pages()).toEqual(['b https://acme.example.com/checkout/']);
   });
 
   it('closes nothing when a keepTabsUrl does not answer', async () => {

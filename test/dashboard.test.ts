@@ -28,6 +28,7 @@ import { inboxPage } from '../src/http/inbox.js';
 import { queuePage } from '../src/http/queue.js';
 import { crossSite, startHttpServer } from '../src/http/server.js';
 import {
+  findTranscript,
   firstPrompt,
   openBackgroundTools,
   parseTranscript,
@@ -38,6 +39,8 @@ import type { Scheduler } from '../src/scheduler/scheduler.js';
 import { type Item, Store, type StoredRun } from '../src/store/store.js';
 
 const SID = '11111111-2222-4333-8444-555555555555';
+/** A session from a project that was removed later: its folder is no longer in the config. */
+const OLD_SID = '22222222-2222-4333-8444-555555555555';
 const lines = [
   { type: 'queue-operation', operation: 'enqueue' },
   {
@@ -146,6 +149,17 @@ describe('transcripts', () => {
       `/cfg/projects/-home-me-Projects-my-repo/${SID}.jsonl`,
     );
   });
+
+  it('finds a session by its id in any project folder', () => {
+    const cfg = mkdtempSync(path.join(tmpdir(), 'tara-find-'));
+    mkdirSync(path.join(cfg, 'projects', '-a'), { recursive: true });
+    mkdirSync(path.join(cfg, 'projects', '-b'), { recursive: true });
+    writeFileSync(path.join(cfg, 'projects', '-b', `${SID}.jsonl`), jsonl);
+    expect(findTranscript(SID, cfg)).toBe(path.join(cfg, 'projects', '-b', `${SID}.jsonl`));
+    expect(findTranscript(OLD_SID, cfg)).toBeUndefined();
+    expect(findTranscript('../etc/passwd', cfg)).toBeUndefined();
+    expect(findTranscript(SID, path.join(cfg, 'missing'))).toBeUndefined();
+  });
 });
 
 describe('access and rendering', () => {
@@ -224,6 +238,16 @@ describe('dashboard pages', () => {
     const file = transcriptPath(repo, SID);
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, jsonl);
+    const old = transcriptPath('/srv/repos/retired', OLD_SID);
+    mkdirSync(path.dirname(old), { recursive: true });
+    writeFileSync(old, jsonl);
+    store.saveSession({
+      threadKey: 'C1:200.1',
+      project: 'retired',
+      sessionId: OLD_SID,
+      model: 'opus',
+      started: true,
+    });
     store.saveSession({
       threadKey: 'C1:100.1',
       project: 'shop',
@@ -281,7 +305,7 @@ describe('dashboard pages', () => {
       dashboard: {
         projects: [project],
         timeZone: 'UTC',
-        agentName: 'Jarvis',
+        agentName: 'Tara',
       },
     });
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -306,20 +330,20 @@ describe('dashboard pages', () => {
     expect(r.body).toContain('check the &lt;b&gt;redis&lt;/b&gt; health');
     expect(r.body).toContain(`href="/sessions/${SID}"`);
     expect(r.body).not.toContain('<b>redis</b>');
-    expect(r.body).toContain('<span>Jarvis</span>');
+    expect(r.body).toContain('<span>Tara</span>');
     expect((await html('/?project=shop&state=done')).body).toContain(`href="/sessions/${SID}"`);
   });
 
   it('serves the Inbox as the start page, with the dashboard switcher and a short sidebar', async () => {
     const r = await html('/');
-    expect(r.body).toContain('<title>Inbox · Jarvis</title>');
+    expect(r.body).toContain('<title>Inbox · Tara</title>');
     expect(r.body).toContain('href="/" class="nav-item on"');
     expect(r.body).toContain('<h2>Coming up</h2>');
     expect(r.body).toContain('class="switch" href="https://shop.example/board"');
     expect(r.body).toContain('<span>Shop</span>'); // project title, not its name
     expect(r.body).not.toContain('href="/queue" class="nav-item'); // the Queue is a tab of Approvals
     expect(r.body).not.toContain('prefers-color-scheme');
-    expect((await html('/inbox')).body).toContain('<title>Inbox · Jarvis</title>'); // the installed app's start
+    expect((await html('/inbox')).body).toContain('<title>Inbox · Tara</title>'); // the installed app's start
   });
 
   it('shows the schedule and an HTML 404 for unknown pages', async () => {
@@ -337,6 +361,12 @@ describe('dashboard pages', () => {
     expect(r.body).toContain('🔧 Bash: curl /health');
     expect(r.body).toContain('Redis is <b>healthy</b>.');
     expect(r.body).not.toContain('sub-agent chatter');
+  });
+
+  it('shows the transcript of a session whose project was removed', async () => {
+    const r = await html(`/sessions/${OLD_SID}`);
+    expect(r.body).toContain('🔧 Bash: curl /health');
+    expect(r.body).not.toContain('No transcript for this session');
   });
 
   it('lists jobs with Run now, Pause and a plain-English schedule, and shows a run', async () => {
@@ -393,7 +423,7 @@ describe('crossSite', () => {
     expect(crossSite(req('GET', { host: 'localhost:4100' }), '127.0.0.1')).toBeUndefined();
     // Bound to every address: names a website can't take over pass, a rebinding page's own domain doesn't.
     for (const host of [
-      'jarvis:4000',
+      'desk:4000',
       '100.101.102.103:4000',
       '[fd7a::1]:4443',
       'desk.example.ts.net',
@@ -403,7 +433,7 @@ describe('crossSite', () => {
     expect(crossSite(req('POST', { host: 'evil.example:4000' }), '0.0.0.0')).toMatch(/unexpected Host/);
     expect(crossSite(req('GET', { host: 'rebind.attacker.com:4000' }), '0.0.0.0')).toMatch(/unexpected Host/);
     expect(
-      crossSite(req('GET', { host: 'jarvis.home.lan:4000' }), '0.0.0.0', ['jarvis.home.lan']),
+      crossSite(req('GET', { host: 'desk.home.lan:4000' }), '0.0.0.0', ['desk.home.lan']),
     ).toBeUndefined();
     // Any other dotted name must be listed in `http.hosts`.
     expect(crossSite(req('GET', { host: 'box.tailnet:4100' }), '0.0.0.0')).toMatch(/unexpected Host/);
@@ -521,7 +551,7 @@ describe('project tabs', () => {
           },
         ],
         timeZone: 'UTC',
-        agentName: 'Jarvis',
+        agentName: 'Tara',
       },
     });
     const mainPort = (server.address() as AddressInfo).port;
@@ -613,7 +643,7 @@ describe('project tabs', () => {
           project('blog', { title: 'Blog', dashboardUrl: 'https://blog.example/' }),
         ],
         timeZone: 'UTC',
-        agentName: 'Jarvis',
+        agentName: 'Tara',
       },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -668,7 +698,7 @@ describe('start page status', () => {
       { dir: '/r/jobs', config: { name: 'jobs', title: 'Support' } },
     ] as unknown as Project[],
     timeZone: 'UTC',
-    agentName: 'Jarvis',
+    agentName: 'Tara',
   };
   const run = (id: number, jobId: string, status: string, extra: Partial<StoredRun> = {}): StoredRun => ({
     id,
@@ -902,35 +932,26 @@ describe('start page status', () => {
     expect(html).toContain("Claude's reply is in <b>Result</b> above.");
   });
 
-  it('offers "Continue in" a project that runs as another user, with a draft pointing at the session', () => {
-    const withAdmin: DashboardContext = {
-      ...ctx,
-      projects: [
-        ...ctx.projects,
-        { dir: '/r/admin', config: { name: 'admin', title: 'Admin' }, runAs: 'owner' },
-      ] as unknown as Project[],
-    };
-    const r = run(6, 'digest', 'ok', { sessionId: 's1', output: 'Done' });
-    const html = sessionPage(withAdmin, undefined, 's1', undefined, {
-      jobName: 'Digest',
-      run: r,
-      canSay: true,
+  it("keeps a job's name after a reply in its thread, and shows that reply as a chat", () => {
+    const r = run(6, 'review', 'ok', {
+      kind: 'chat',
+      jobId: undefined,
+      sessionId: 's',
+      output: 'It is **fine**',
     });
-    const href = html.match(/href="\/\?([^"]+)"[^>]*>↗ Continue in Admin/)?.[1];
-    expect(href).toBeDefined();
-    const q = new URLSearchParams((href ?? '').replaceAll('&amp;', '&'));
-    expect(q.get('to')).toBe('admin');
-    expect(q.get('draft')).toContain('"Digest" (Shop), session s1');
-    expect(q.get('draft')).toContain("don't resume the session");
-    // Not without the right to write, nor from the full-access project itself.
-    expect(sessionPage(withAdmin, undefined, 's1', undefined, { jobName: 'Digest', run: r })).not.toContain(
-      'Continue in',
+    const html = sessionPage(
+      ctx,
+      undefined,
+      's',
+      [
+        { kind: 'user', text: 'why no name?' },
+        { kind: 'assistant', text: 'It is **fine**' },
+      ],
+      { jobName: 'Review', run: r },
     );
-    const own = sessionPage(withAdmin, undefined, 's2', undefined, {
-      run: { ...r, project: 'admin' },
-      canSay: true,
-    });
-    expect(own).not.toContain('Continue in');
+    expect(html).toContain('<h1 id="session-title">Review</h1>');
+    expect(html).not.toContain('<div class="title">Result');
+    expect(html).toContain('data-end="1"');
   });
 });
 
@@ -984,7 +1005,7 @@ describe('models section', () => {
 
   it('shows on the start page with the effort, folded', () => {
     const page = homeParts(
-      { projects, timeZone: 'UTC', agentName: 'Jarvis' },
+      { projects, timeZone: 'UTC', agentName: 'Tara' },
       { jobs: [], uptimeSeconds: 1, now: 0, models: modelUses(projects, jobs), effort: 'high' },
     ).models;
     expect(page).toContain(
@@ -1063,7 +1084,7 @@ describe('a running session', () => {
       dashboard: {
         projects: [{ dir: '/srv/repos/shop', config: { name: 'shop', title: 'Shop' } } as unknown as Project],
         timeZone: 'UTC',
-        agentName: 'Jarvis',
+        agentName: 'Tara',
       },
     });
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -1138,7 +1159,7 @@ describe('approvals page', () => {
       { dir: '/r/jobs', config: { name: 'jobs', title: 'Support' } },
     ] as unknown as Project[],
     timeZone: 'UTC',
-    agentName: 'Jarvis',
+    agentName: 'Tara',
   };
   const card = (
     id: string,
@@ -1340,7 +1361,7 @@ describe('approvals page', () => {
     expect(stuck).toContain('disabled title="Can&#39;t approve yet: Role closed"');
     expect(stuck).toContain('<div class="why">⛔ Approve is off: Role closed.');
     expect(stuck).toContain('data-open-note>Fix it…</button>');
-    expect(stuck).toContain('✏️ Revising: Use the new link. Jarvis is on it');
+    expect(stuck).toContain('✏️ Revising: Use the new link. Tara is on it');
   });
 
   it('folds cards, names the job, warns before expiry and caps the Done count', () => {
@@ -1367,7 +1388,7 @@ describe('queue page', () => {
   const ctx: DashboardContext = {
     projects: [{ dir: '/r/shop', config: { name: 'shop', title: 'Shop' } }] as unknown as Project[],
     timeZone: 'Asia/Kolkata',
-    agentName: 'Jarvis',
+    agentName: 'Tara',
   };
   const QUEUES = {
     content: {
@@ -1468,7 +1489,7 @@ describe('jobs page', () => {
       { dir: '/r/empty', config: { name: 'empty', title: 'Empty' } },
     ] as unknown as Project[],
     timeZone: 'UTC',
-    agentName: 'Jarvis',
+    agentName: 'Tara',
   };
   const run = (jobId: string, minutes: number, cost: number, status = 'ok'): StoredRun => ({
     id: 1,
@@ -1589,7 +1610,7 @@ describe('sessions page', () => {
   const ctx: DashboardContext = {
     projects: [{ dir: '/r/shop', config: { name: 'shop', title: 'Shop' } }] as unknown as Project[],
     timeZone: 'UTC',
-    agentName: 'Jarvis',
+    agentName: 'Tara',
   };
   const session = (id: string, at: number, run?: Partial<StoredRun>) => ({
     threadKey: `C1:${id}`,
@@ -1675,8 +1696,8 @@ describe('sessions page', () => {
     expect(page.indexOf('>Today</h3>')).toBeLessThan(page.indexOf('chat-1'));
     expect(page.indexOf('>Yesterday</h3>')).toBeGreaterThan(page.indexOf('job-1'));
     expect(page).toContain('<span class="tag">● running</span>');
-    expect(page).toContain('id="sq"');
-    expect(page).toContain('data-q="form prep 🧾 prep: 12 drafts ready prep shop"'); // title, what happened, job id, project
+    expect(page).toContain('<form class="sq" method="get" action="/sessions" role="search">');
+    expect(page).toContain('name="q" value=""');
   });
 
   it('shows each running run on the board, the ones that need you first', () => {
@@ -1731,6 +1752,14 @@ describe('sessions page', () => {
     ).toContain('○ Nothing running');
   });
 
+  it('searches on the server and keeps the search in every link', () => {
+    const found = sessionsPage(ctx, [], new Map(), { state: 'done', q: 'redis & co' }, { now: NOW });
+    expect(found).toContain('name="q" value="redis &amp; co"');
+    expect(found).toContain('<input type="hidden" name="state" value="done">');
+    expect(found).toContain('href="/sessions?q=redis+%26+co"'); // the Active tab
+    expect(found).toContain('No sessions match.');
+  });
+
   it('keeps a typed reply as a draft until it is sent', () => {
     const page = sessionPage(ctx, undefined, 's', undefined, { running: true });
     expect(page).toContain('const keepDraft = (box, key) =>');
@@ -1756,7 +1785,7 @@ describe('page scripts', () => {
   const ctx = {
     projects: [{ dir: '/r', config: { name: 'shop', title: 'Shop' } }],
     timeZone: 'UTC',
-    agentName: 'Jarvis',
+    agentName: 'Tara',
   } as unknown as DashboardContext;
   const item = {
     id: 'i1',

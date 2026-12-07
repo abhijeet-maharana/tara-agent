@@ -139,7 +139,8 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
     const kindParam = url.searchParams.get('kind');
     const kind = kindParam === 'job' || kindParam === 'chat' ? kindParam : undefined;
     const state: SessionState = url.searchParams.get('state') === 'done' ? 'done' : 'active';
-    const count = (s: SessionState) => store.sessionsCount({ project, kind, state: s });
+    const q = url.searchParams.get('q')?.trim() || undefined;
+    const count = (s: SessionState) => store.sessionsCount({ project, kind, state: s, q });
     const counts = { active: count('active'), done: count('done') };
     const total = counts[state];
     const pages = Math.max(1, Math.ceil(total / SESSIONS_PAGE));
@@ -154,6 +155,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       project,
       kind,
       state,
+      q,
       limit: SESSIONS_PAGE,
       offset: (pageNo - 1) * SESSIONS_PAGE,
     });
@@ -170,7 +172,7 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       ctx,
       sessions,
       c.jobNames(namesOf(ctx)),
-      { project, kind, state },
+      { project, kind, state, q },
       {
         preview: c.preview,
         runningThreads,
@@ -238,10 +240,9 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
     const entries = c.transcript(id, dir);
     // A job's first run is recorded when it ends: until then the live task names the job.
     const task = c.liveTask(id);
-    const jobId = run?.jobId ?? task?.jobId;
-    const jobName = jobId
-      ? c.jobNames(namesOf(ctx)).get(`${run?.project ?? task?.project}:${jobId}`)
-      : undefined;
+    // A reply in a job's thread is a chat turn with no job id: the thread still belongs to the job.
+    const jobId = run?.jobId ?? task?.jobId ?? session?.jobId;
+    const jobName = jobId ? c.jobNames(namesOf(ctx)).get(`${project ?? task?.project}:${jobId}`) : undefined;
     const running = task?.status === 'running';
     const key = session?.threadKey;
     const at = key?.indexOf(':') ?? -1;
@@ -428,11 +429,6 @@ export function pageRoutes(c: ServerContext): PageRoute[] {
       project,
       kind: url.searchParams.get('kind') ?? undefined,
       items,
-      // Live advice; a card whose message says otherwise by now is edited to match.
-      advice:
-        tab === 'waiting' && approvals
-          ? new Map(items.map((i) => [i.id, approvals.syncAdvice(i).choice]))
-          : undefined,
       counts: { waiting: list('waiting').filter((i) => !isNotice(i)).length, done: list('done').length },
       jobNames: c.jobNames(namesOf(ctx)),
       queues: queueReader(),

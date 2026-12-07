@@ -24,13 +24,14 @@ import { readOffsiteStatus } from './health/offsite.js';
 import { type AttentionSources, gatherAttention, githubPullRequests } from './http/attention.js';
 import { probeBrowser, projectBrowser } from './http/browser-usage.js';
 import { startHttpServer } from './http/server.js';
+import { transcriptPath } from './http/transcript.js';
 import { unreadItems } from './http/unread.js';
 import { oversizedMemory } from './memory/memory.js';
 import { Privileged } from './privileged/privileged.js';
 import { Reminders } from './reminders/reminders.js';
 import { Activity } from './runner/activity.js';
 import { runAgy } from './runner/agy.js';
-import { type RunAs, resolveProjectRunAs, resolveRunAs } from './runner/as-user.js';
+import { copySession, resolveChatRunAs, resolveRunAs } from './runner/as-user.js';
 import { readBackground } from './runner/background.js';
 import { Conversations, TabSweeper } from './runner/browser-tabs.js';
 import { type Runner, runClaude } from './runner/run.js';
@@ -48,7 +49,7 @@ import { zonedClock } from './util/time.js';
 import { McpServers } from './vault/mcp-servers.js';
 import { Vault } from './vault/vault.js';
 import { isWebChannel, WebChat, webChannel } from './web/chat.js';
-import { cardContinuer, continueLabel } from './web/continue-in.js';
+import { CONTINUE_LABEL, cardContinuer } from './web/continue-in.js';
 import { imageStore } from './web/images.js';
 import { chatNamer } from './web/namer.js';
 import { Push } from './web/push.js';
@@ -130,27 +131,33 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   opts.onStore?.(store);
   const runAs = host.claude.runAs ? resolveRunAs(host.claude.runAs) : undefined;
   if (runAs) log.info(`Claude runs as ${runAs.user} (${runAs.home})`);
-  // Projects whose runs go as their own user (`claude.runAsFor`), by folder. Their sessions live in that
-  // user's ~/.claude, where the dashboard reads them too. A user that can't be used falls back to `runAs`.
-  const projectRunAs = new Map<string, RunAs>();
-  for (const p of projects) {
-    if (!p.runAs) continue;
+  // Chats a person writes run as `claude.chatRunAs` (e.g. the owner's own account); jobs stay `runAs`.
+  const chatUser = (() => {
+    if (!host.claude.chatRunAs) return undefined;
     try {
-      const user = resolveProjectRunAs(p.runAs, runAs);
-      projectRunAs.set(p.dir, user);
+      const user = resolveChatRunAs(host.claude.chatRunAs, runAs);
       log.warn(
-        `⚠️  ${p.config.name} runs as ${user.user}: it has that user's rights, not ${runAs?.user ?? 'this user'}'s.`,
+        `⚠️  Chats run as ${user.user}: they have that user's rights, not ${runAs?.user ?? 'this user'}'s.`,
       );
+      return user;
     } catch (err) {
       log.error(
-        `Project ${p.config.name}: can't run as ${p.runAs} (${(err as Error).message}); it runs as ${runAs?.user ?? 'this user'}`,
+        `claude.chatRunAs: can't run as ${host.claude.chatRunAs} (${(err as Error).message}); chats run as ${runAs?.user ?? 'this user'}`,
       );
+      return undefined;
     }
-  }
-  const runUserFor = (dir: string) => {
-    const user = projectRunAs.get(path.resolve(dir));
-    return user && { readAs: user.user, configDir: path.join(user.home, '.claude') };
-  };
+  })();
+  // Where each run user's Claude keeps its sessions (the dashboard reads transcripts from both).
+  const runConfigDir = env.CLAUDE_CONFIG_DIR ?? path.join(runAs?.home ?? homedir(), '.claude');
+  const chatReader = chatUser && { readAs: chatUser.user, configDir: path.join(chatUser.home, '.claude') };
+  /** Hands a session of `runAs` to the chat user: a copy of its transcript in that user's ~/.claude. */
+  const moveSession =
+    chatUser &&
+    ((cwd: string, sessionId: string) =>
+      copySession(
+        { file: transcriptPath(cwd, sessionId, runConfigDir), user: runAs },
+        { file: transcriptPath(cwd, sessionId, path.join(chatUser.home, '.claude')), user: chatUser },
+      ));
   // The dashboard as you open it: host `dashboardUrl`, else this machine's name and port (e.g.
   // http://desk:4000, which Tailscale's MagicDNS resolves on every device of the tailnet).
   const dashboardUrl = (
@@ -168,9 +175,12 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   const run: Runner = activity.wrap(async (o) => {
     liveRuns++;
     try {
-      // A project's own user keeps its own Claude config: no CLAUDE_CONFIG_DIR (it would move ~/.claude.json
-      // too). Its own tools come first on PATH (~/.local/bin), as in its own shell.
-      const own = projectRunAs.get(path.resolve(o.cwd));
+      // A session of the chat user (`claude.chatRunAs`) runs as that user, with its own Claude config: no
+      // CLAUDE_CONFIG_DIR (it would move ~/.claude.json too). Its own tools come first on PATH
+      // (~/.local/bin), as in its own shell.
+      if (o.user && o.user !== chatUser?.user)
+        throw new Error(`Can't run as ${o.user}: it isn't this host's claude.chatRunAs`);
+      const own = o.user ? chatUser : undefined;
       const { CLAUDE_CONFIG_DIR: _, ...ownEnv } = own ? o.env : {};
       if (own) ownEnv.PATH = [path.join(own.home, '.local', 'bin'), ownEnv.PATH].filter(Boolean).join(':');
       const as = own ? { ...o, runAs: own, env: ownEnv } : runAs ? { ...o, runAs } : o;
@@ -215,12 +225,6 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
           .join('; ') || 'no project has commands'
       }`,
     );
-  // "Continue in <project>" on "run this yourself" cards (host `claude.continueIn`, src/sessions/move.ts).
-  const continueTarget = host.claude.continueIn
-    ? projects.find((p) => p.config.name === host.claude.continueIn)
-    : undefined;
-  if (host.claude.continueIn && !continueTarget)
-    log.warn(`claude.continueIn: no project "${host.claude.continueIn}"`);
   const approvals = new Approvals({
     store,
     chat,
@@ -232,16 +236,15 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     secretRuns,
     autoApprove: host.autoApprove,
     threadUrl,
-    continueIn: continueTarget && {
-      project: continueTarget.config.name,
-      label: continueLabel(continueTarget),
+    // "Do it with full access" on "run this yourself" cards: the thread continues as the chat user.
+    continueIn: chatUser && {
+      label: CONTINUE_LABEL,
       move: cardContinuer({
-        store,
         projects,
-        target: continueTarget,
+        user: chatUser.user,
         web,
+        handle: (msg) => (manager as SessionManager).handle(msg),
         start: (name, text) => chats.start(name, text),
-        threadPath,
         log,
       }),
     },
@@ -337,6 +340,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
     threads,
     bridge,
     remoteMcpServers,
+    chatUser: chatUser && moveSession && { user: chatUser.user, move: moveSession },
     log,
   });
   const reminders = new Reminders({
@@ -357,7 +361,6 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   }
   approvals.onChat = (msg) => (manager as SessionManager).handle(msg);
   approvals.onJob = (project, jobId, r) => scheduler.resume(project, jobId, r);
-  approvals.onJobDecision = (project, jobId, r) => scheduler.decided(project, jobId, r);
   const queues = new QueueWorker({
     projects,
     store,
@@ -447,7 +450,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
   // The runs' Claude login, to warn days before it ends (runs inherit this process's CLAUDE_CONFIG_DIR),
   // or their `claude setup-token` token file, which ends a year after the file was written.
   const claudeLogin = claudeLoginReader({
-    configDir: env.CLAUDE_CONFIG_DIR ?? path.join(runAs?.home ?? homedir(), '.claude'),
+    configDir: runConfigDir,
     readAs: runAs?.user,
     ...(env.TARA_CLAUDE_OAUTH_TOKEN_FILE && { token: { file: env.TARA_CLAUDE_OAUTH_TOKEN_FILE } }),
   });
@@ -551,7 +554,7 @@ export async function startAgent(opts: AgentOptions): Promise<Agent> {
         mcpServers,
         adminToken: env.TARA_ADMIN_TOKEN || undefined,
         readAs: runAs?.user,
-        runUserFor,
+        chatReader,
         continueThread: (msg) => (manager as SessionManager).handle(msg),
         // A tap on a thread's button: "Which job?" choices, a permission prompt's Allow or Deny, a card's options.
         button: (tap) =>

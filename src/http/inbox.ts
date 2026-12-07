@@ -260,16 +260,6 @@ const INBOX_SCRIPT = `
   });
   const saved = localStorage.getItem('tara:chat-project');
   if (saved && [...form.project.options].some((o) => o.value === saved)) form.project.value = saved;
-  // "Continue in <project>" from a session page (continueInLinks): that project chosen, its first line typed.
-  const q = new URLSearchParams(location.search);
-  if (q.has('to') || q.has('draft')) {
-    const to = q.get('to');
-    if (to && [...form.project.options].some((o) => o.value === to)) form.project.value = to;
-    if (q.get('draft')) { box.value = q.get('draft'); fit(); box.dispatchEvent(new Event('input')); }
-    history.replaceState(null, '', location.pathname);
-    box.focus();
-    box.setSelectionRange(box.value.length, box.value.length);
-  }
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const images = form.attached || [];

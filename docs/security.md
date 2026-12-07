@@ -87,24 +87,24 @@ The same host `github` projects get `read_ci_job`, so a run can see why a GitHub
 - **The token goes only to `api.github.com`.** The log endpoint redirects to a short-lived signed download URL; tara-agent follows it by hand without the `Authorization` header. The token is removed from errors and from the returned log lines.
 - **What the run gets**: job name, workflow, branch, commit, status and conclusion, the failed steps, the lines around the first `##[error]` and the last 300 log lines, with timestamps and ANSI codes removed (lines cut at 1000 characters). GitHub masks the repo's secrets in logs, but anything a workflow prints unmasked reaches the run, so don't echo secrets in CI.
 
-## Projects that run as another user
+## Chats that run as another user
 
-Sometimes the owner wants one chat with full access to the machine from the dashboard, as their own account, when no terminal is at hand. Host `claude.runAsFor` maps a project folder to the OS user its runs go as instead of `claude.runAs`:
+Sometimes the owner wants what they ask on the dashboard to run with full access, as their own account, while jobs keep the run user's limits. Host `claude.chatRunAs` names the OS user that chats a person writes run as, instead of `claude.runAs`:
 
 ```yaml
 claude:
-  runAs: tara
-  runAsFor:
-    /home/owner/admin: owner   # this project's chats run as `owner`, with owner's rights
+  runAs: tara       # jobs, steps, scheduled tasks, learning turns of job sessions
+  chatRunAs: owner  # what a person writes on the dashboard
 ```
 
-- **Only the host config sets it.** A repo's `.tara/config.json` can't, so a run can't move its project to another user.
-- **Keep the folder closed to the run user.** The project's `CLAUDE.md`, skills and `.tara/` steer a run with full rights; if `tara` can write them, any job can. Make the folder owned by that user with no write access for `tara`. With `scratchDir`, give tara-agent's own user (not the run user) write access to that folder only.
-- **Auto never picks it.** On the Inbox it runs only when chosen by name, so a message is never sent there by mistake.
-- **Continue in it, never resume into it.** A session page in another project has **↗ Continue in <project>** (unlocked browser): it opens the Inbox with that project chosen and a first line naming the session and its transcript URL, to be read as data. With host `claude.continueIn: <project>`, a "run this yourself" card (`request_privileged` with a `command`) also offers **Continue in <project>**: one tap starts a chat there with the card's reason and command and the session named the same way, then links it from the old thread and marks that thread done. That chat checks the command before it runs it: the run that wrote it may have read hostile text. The session itself never runs as that user: its transcript holds what its run read (web pages, messages), and its project folder (`CLAUDE.md`, `.claude/settings.json` hooks) is writable by the run user, so either could steer a run with more rights.
-- **Runs use that user's own `~/.claude`** (its `CLAUDE.md`, settings and skills) with the same Claude login token. The dashboard reads those transcripts as that user.
-- **sudo rule:** tara-agent needs `<tara-agent user> ALL=(owner) NOPASSWD: ALL`. The user must be in `runAs`'s primary group, which shares the run files (system prompt, MCP config). If either is missing the project runs as `runAs`, and the log says why.
-- ⚠️ **What it costs.** If `owner` can sudo, so can these runs, and so can anyone who unlocks the dashboard, plus any hostile text such a run reads (web pages, email). tara-agent itself can then become `owner` too. Use `permissionMode: default` if you want to approve each tool, give it no jobs, and keep the dashboard on a private network.
+- **Who counts as a person.** Messages from an unlocked browser (the Inbox, a session page's reply box and Edit, notes and decisions on cards) and from the `x-tara-admin` API. Jobs, steps and scheduled tasks never do, even one a chat scheduled.
+- **A session moves once and stays.** When a person writes in a thread, its session moves to `chatRunAs`: a started session is copied into that user's `~/.claude` first (if the copy fails it stays with `runAs`, and the log says why). Every later turn of that session runs as that user too, including a job continuing after a decision and learning turns. agy sessions stay with `runAs`.
+- **Replying in a job's thread hands it full access.** The transcript holds whatever the job read (web pages, messages), and the project folder (`.tara/system-prompt.md`, skills, code) is writable by `runAs`; both now steer a run with more rights. Keep the files Claude loads by itself (`CLAUDE.md`, `.claude/`, `.mcp.json`, `.tara/system-prompt.md`, `.git/hooks`) closed to the run user.
+- **"Do it with full access."** A "run this yourself" card (`request_privileged` with a `command`) also offers this option: the decision goes back to the card's own thread as a person's message, so that run takes over as `chatRunAs`, checks the command, runs it and finishes the task.
+- **Only the host config sets it.** A repo's `.tara/config.json` can't, so a run can't move itself to another user.
+- **Runs use that user's own `~/.claude`** (its `CLAUDE.md`, settings and skills) with the same Claude login token. The dashboard reads transcripts from both users' folders.
+- **sudo rule:** tara-agent needs `<tara-agent user> ALL=(owner) NOPASSWD: ALL`. The user must be in `runAs`'s primary group, which shares the run files (system prompt, MCP config). If either is missing chats run as `runAs`, and the log says why.
+- ⚠️ **What it costs.** If `owner` can sudo, so can these runs, and so can anyone who unlocks the dashboard, plus any hostile text such a run reads. tara-agent itself can then become `owner` too. Keep the dashboard on a private network and the admin token on your own devices.
 
 ## Privileged actions
 
@@ -122,7 +122,7 @@ Runs have no sudo, yet some failures need root: a file a sync wrote with a tight
 - **Never put in the allowlist** a command that runs code the run user can change as root: a script in a repo it can write, a shell, an editor, a package manager. Restarting a service whose code the run user can edit runs its edits as that service's user, so keep such restarts behind approval (never `auto`) and read what the run changed before you approve.
 - **Everything is recorded**: each root action is a card that ends done or failed with its exit code and output, and sudo logs every call.
 - **Free-form commands as one user (`privileged.commandUser`).** With host `privileged.commandUser: <user>` (and `commandShell`, default `["/bin/sh", "-lc"]`), a `command` card also offers **Run as <user>**: approving it runs exactly the command the card shows, as that user (`sudo -n -H -u <user> -- <shell> <command>`, from `/`, 15 minutes at most), and the run continues with the exit code and output. The command is a read-only field, so an edit on the Approvals page can't change what runs. Nothing checks the command except you: the run that wrote it may have read hostile text (a web page, an email), so read the whole command before you tap, and pick a user with only the rights you mean to give. tara-agent needs a sudoers rule for that user (`<tara-agent user> ALL=(<user>) NOPASSWD: ALL`).
-- Without `privileged`, `request_privileged` still works with a `command`: a card asks a person to run it, and **I ran it, continue** resumes the run. Approving it runs nothing; with `claude.continueIn` the card can hand the work to that project instead (see "Projects that run as another user").
+- Without `privileged`, `request_privileged` still works with a `command`: a card asks a person to run it, and **I ran it, continue** resumes the run. Approving it runs nothing; with `claude.chatRunAs` the card can hand the work to that user instead (see "Chats that run as another user").
 
 ## Secret runs
 

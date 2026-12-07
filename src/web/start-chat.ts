@@ -12,7 +12,6 @@ import { AUTO_PROJECT, pickProject } from './picker.js';
  * Chats started from the Inbox (`POST /chat`): a dashboard thread in the project, its first message
  * handed to the session manager. With `auto` the picker chooses the project (picker.ts), and the thread
  * gets a note saying so, with an "Ask in <project>" button for each other project (`tara:move:<name>`).
- * Auto never picks a project whose runs go as another user (`claude.runAsFor`).
  */
 export interface StartChatDeps {
   projects: Project[];
@@ -37,15 +36,12 @@ export function chatStarter(d: StartChatDeps) {
       name === AUTO_PROJECT
         ? await pickProject(
             asked,
-            // A project that runs as another user (full access) is only ever chosen by hand.
-            d.projects
-              .filter((p) => !p.runAs)
-              .map((p) => ({
-                name: p.config.name,
-                title: titleOf(p),
-                about: p.config.about,
-                jobs: d.jobs(p.config.name),
-              })),
+            d.projects.map((p) => ({
+              name: p.config.name,
+              title: titleOf(p),
+              about: p.config.about,
+              jobs: d.jobs(p.config.name),
+            })),
             d.picker,
           )
         : undefined;

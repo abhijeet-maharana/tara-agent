@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import type { JobConfig } from '../src/config/schema.js';
 import { decisionPromptHtml } from '../src/http/dashboard.js';
-import { buildDecisionPrompt } from '../src/scheduler/prompt.js';
+import { buildHandoffPrompt } from '../src/scheduler/prompt.js';
 
 describe('a session acting on a decision shows the card on its page', () => {
   const card = {
@@ -9,9 +10,9 @@ describe('a session acting on a decision shows the card on its page', () => {
     declined: false,
     handoff: 'PDF at .scratch/inv7.pdf',
   };
-  const prompt = buildDecisionPrompt(card, 'USER DECISION on "Send the invoice": Approve', {
-    job: { id: 'billing', name: 'Billing', skills: ['billing'], steps: [] },
-    earlier: { url: 'https://desk.example.ts.net/t/web-shop/1.1', sessionId: 'sid-1' },
+  const job = { id: 'billing', name: 'Billing', skills: ['billing'], steps: [] } as unknown as JobConfig;
+  const prompt = buildHandoffPrompt(job, 'agy', card, 'USER DECISION on "Send the invoice": Approve', {
+    scratch: '/tmp/s',
   });
 
   it('keeps the card and the decision in view and folds the rest', () => {
@@ -22,7 +23,7 @@ describe('a session acting on a decision shows the card on its page', () => {
     expect(shown).toContain('Approve');
     expect(shown).not.toContain('inv7.pdf');
     expect(folded).toContain('inv7.pdf');
-    expect(folded).toContain('A person decided on an approval card');
+    expect(folded).toContain('It continues here, in a new session');
     expect(folded).toContain('billing');
   });
 

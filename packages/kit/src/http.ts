@@ -5,7 +5,7 @@ import { TaraError } from './tara.js';
 
 /**
  * HTTP helpers for a project service (Express or anything with the same `req`/`res` shape): an error
- * with a status, a JSON route wrapper, and the access rules a service on a Jarvis-style host needs.
+ * with a status, a JSON route wrapper, and the access rules a service on a single-machine host needs.
  *
  * The model: the service listens on 0.0.0.0 with no user accounts. People reach it through tara-agent's
  * dashboard, which proxies `/app/<project>/*` to it from this machine with the browser's address in

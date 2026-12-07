@@ -120,16 +120,4 @@ describe('chats from the Inbox', () => {
       t.restore();
     }
   });
-
-  it('never lets Auto pick a project that runs as another user, but starts there when chosen', async () => {
-    const t = setup('admin', [{ ...project('admin', 'Admin', 'anything on the machine'), runAs: 'owner' }]);
-    try {
-      const picked = await t.chats.start('auto', 'restart the server');
-      expect(picked.channel).not.toBe('web-admin');
-      expect(t.prompts[0]).not.toContain('admin');
-      expect((await t.chats.start('admin', 'restart the server')).channel).toBe('web-admin');
-    } finally {
-      t.restore();
-    }
-  });
 });

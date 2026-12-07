@@ -153,6 +153,44 @@ describe('proposing and deciding', () => {
     expect(chat.blockPosts).toHaveLength(1);
   });
 
+  it('refuses a tap on a draft that was re-proposed since its message was drawn', async () => {
+    let t = 1_000;
+    const { project, store, chat, approvals } = setup({ now: () => (t += 1_000) });
+    const origin = { channel: 'web-shop', threadTs: '50.1' };
+    const draft = { kind: 'note', key: 'k7', title: 'Jane', queue: 'linkedin' };
+    const first = await approvals.propose(project, { ...draft, fields: [note('hello')] }, origin);
+    const value = (blocks: unknown) => JSON.stringify(blocks).match(/"value":"([^"]+)"/)?.[1] as string;
+    const seen = value(chat.blockPosts[0]?.blocks);
+    expect(seen).toBe(`${first.id}@${first.updatedAt}`);
+
+    await approvals.propose(project, { ...draft, fields: [note('bye')] }, origin);
+    await expect(approvals.tap('tara:approval:0', seen, 'U1')).rejects.toMatchObject({ status: 409 });
+    expect(store.getItem(first.id)?.status).toBe('pending');
+
+    const fresh = value(chat.updates.at(-1)?.blocks);
+    expect(fresh).not.toBe(seen);
+    expect(await approvals.tap('tara:approval:0', fresh, 'U1')).toMatchObject({ status: 'approved' });
+  });
+
+  it('marks a field cut in the thread message, so Approve there never hides text', async () => {
+    const { project, chat, approvals } = setup();
+    const origin = { channel: 'web-shop', threadTs: '50.1' };
+    const long = { ...note('a'.repeat(1_190) + 'TAIL'.repeat(50)), maxLength: undefined };
+    await approvals.propose(
+      project,
+      { kind: 'note', key: 'k8', title: 'Long', queue: 'linkedin', fields: [long] },
+      origin,
+    );
+    const text = JSON.stringify(chat.blockPosts[0]?.blocks);
+    expect(text).toContain('cut here: full text on the Approvals page');
+    await approvals.propose(
+      project,
+      { kind: 'note', key: 'k11', title: 'Short', queue: 'linkedin', fields: [note('hi')] },
+      origin,
+    );
+    expect(JSON.stringify(chat.blockPosts[1]?.blocks)).not.toContain('cut here');
+  });
+
   it('checks field rules, replaces a pending draft by key, and seals what was approved', async () => {
     const { project, store, approvals } = setup();
     const first = await approvals.propose(project, {
@@ -295,7 +333,7 @@ describe('proposing and deciding', () => {
     expect(store.getItem(item.id)).toMatchObject({ status: 'pending', title: 'New and different' });
   });
 
-  it('Revise on a draft keeps it waiting and asks Jarvis in its thread; a paused job continues as the job', async () => {
+  it('Revise on a draft keeps it waiting and asks Tara in its thread; a paused job continues as the job', async () => {
     const { project, approvals, chats, jobs, store } = setup();
     const draft = await approvals.propose(
       project,
@@ -827,7 +865,7 @@ describe('queue worker', () => {
 });
 
 describe('decisions over HTTP', () => {
-  it('lets a project server ask outside any run: Approvals page only, one card per key; a decision opens a Run thread for Jarvis', async () => {
+  it('lets a project server ask outside any run: Approvals page only, one card per key; a decision opens a Run thread for Tara', async () => {
     const { project, store, chat, approvals, chats } = setup();
     const server = await startHttpServer({
       bind: '127.0.0.1',
@@ -837,7 +875,7 @@ describe('decisions over HTTP', () => {
       approvals,
       projects: ['shop'],
       log: silent,
-      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const ask = (body: object) =>
@@ -869,7 +907,7 @@ describe('decisions over HTTP', () => {
     expect(chat.posts).toEqual([]);
     expect((await ask({ project: 'shop' })).error).toMatch(/title/);
 
-    // The decision is something for Jarvis to act on: a `Run <Kind>` thread opens for it, with the card's
+    // The decision is something for Tara to act on: a `Run <Kind>` thread opens for it, with the card's
     // title and details as its first reply, and the card keeps that thread.
     await approvals.decide(item.id, { option: 'Done', by: 'U1' });
     await approvals.settled();
@@ -895,7 +933,7 @@ describe('decisions over HTTP', () => {
       approvals,
       projects: ['shop'],
       log: silent,
-      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const post = (p: string, body: object) =>
@@ -947,7 +985,7 @@ describe('decisions over HTTP', () => {
   it('refuses a question with fewer than 2 options', async () => {
     const { project, chat, approvals } = setup();
     await expect(
-      approvals.ask(project, { title: 'Jarvis restarted', details: '', options: ['Seen'], kind: 'notice' }),
+      approvals.ask(project, { title: 'Tara restarted', details: '', options: ['Seen'], kind: 'notice' }),
     ).rejects.toMatchObject({ status: 400 });
     expect(chat.posts).toEqual([]);
   });
@@ -1012,7 +1050,7 @@ describe('decisions over HTTP', () => {
     expect(JSON.stringify(chat.updates.at(-1)?.blocks)).toContain('Reply to 2');
   });
 
-  it('takes a note on a waiting card without deciding it: shown in its thread, sent to Jarvis there', async () => {
+  it('takes a note on a waiting card without deciding it: shown in its thread, sent to Tara there', async () => {
     const { project, store, chat, approvals, chats } = setup();
     const server = await startHttpServer({
       bind: '127.0.0.1',
@@ -1024,7 +1062,7 @@ describe('decisions over HTTP', () => {
       log: silent,
       adminToken: 'key',
       decisionsFromLocal: true,
-      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const item = await approvals.ask(project, {
@@ -1083,7 +1121,7 @@ describe('decisions over HTTP', () => {
       approvals,
       projects: ['shop'],
       log: silent,
-      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
     });
     const reel = await approvals.propose(project, { kind: 'reel', title: 'R', queue: 'content' });
     await approvals.decide(reel.id, { option: 'Approve', by: 'U1' });
@@ -1125,7 +1163,7 @@ describe('decisions over HTTP', () => {
         decisionsFromLocal,
         projects: ['shop'],
         log: silent,
-        dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+        dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
       });
     const local = await start(false);
     const localBase = `http://127.0.0.1:${(local.address() as AddressInfo).port}`;
@@ -1298,7 +1336,7 @@ describe('reordering a queue', () => {
       decisionsFromLocal: true,
       projects: ['shop'],
       log: silent,
-      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const move = (id: string, to: string | number, cookie?: string) =>
@@ -1563,18 +1601,23 @@ describe('closing options and the project hook', () => {
   });
 });
 
-describe('a decision on a card with handoff notes acts in a new session', () => {
-  it('hands a job card to a fresh run of the job with the notes, never resuming; a plain no runs nothing', async () => {
-    const { project, store, approvals, jobs } = setup();
-    const fresh: Array<{ jobId: string; text: string; handoff?: string; from: object; declined: boolean }> =
-      [];
-    approvals.onJobDecision = async (_p, jobId, r) =>
-      void fresh.push({
+describe('a decision always continues the session that raised the card', () => {
+  it('resumes the job run with the card and its notes; a plain no goes back to it too', async () => {
+    const { project, store, approvals } = setup();
+    const resumed: Array<{
+      jobId: string;
+      text: string;
+      threadTs: string;
+      handoff?: string;
+      declined?: boolean;
+    }> = [];
+    approvals.onJob = async (_p, jobId, r) =>
+      void resumed.push({
         jobId,
         text: r.text,
-        handoff: r.card.handoff,
-        from: r.from,
-        declined: r.card.declined,
+        threadTs: r.threadTs,
+        handoff: r.card?.handoff,
+        declined: r.card?.declined,
       });
     const ask = (title: string) =>
       approvals.requestDecision(
@@ -1584,200 +1627,63 @@ describe('a decision on a card with handoff notes acts in a new session', () => 
     const a = await ask('Cut bids');
     expect(store.getItem(a.id)?.handoff).toContain('Campaign 123');
     await approvals.decide(a.id, { option: 'Approve', by: 'U1' });
-    const b = await ask('Pause ads');
-    await approvals.decide(b.id, { option: 'Reject', by: 'U1' });
-    const c = await ask('Stop campaign');
-    await approvals.decide(c.id, {
-      option: 'Reject',
-      by: 'U1',
-      reply: 'Lower it to 0.30 instead',
-    });
+    const b = await ask('Stop campaign');
+    await approvals.decide(b.id, { option: 'Reject', by: 'U1', reply: 'Lower it to 0.30 instead' });
     await approvals.settled();
-    expect(jobs).toHaveLength(0);
-    expect(fresh).toEqual([
+    expect(resumed).toEqual([
       expect.objectContaining({
         jobId: 'sender',
+        threadTs: '90.1',
         handoff: expect.stringContaining('Campaign 123'),
-        from: { channel: 'web-shop', threadTs: '90.1' },
         declined: false,
       }),
       expect.objectContaining({ declined: true, text: expect.stringContaining('Lower it to 0.30') }),
     ]);
   });
 
-  it('says on the Slack card that the decision continues in a new session', async () => {
+  it('shows one button per option on the thread card, with no session choice', async () => {
     const { project, chat, approvals } = setup();
     await approvals.requestDecision(
       { project, channel: 'web-shop', threadTs: '91.1' },
       { title: 'T', details: 'D', handoff: 'notes' },
     );
-    // No session in that thread to continue: a new one is the only way, and the card says why.
     const text = JSON.stringify(chat.blockPosts[0]?.blocks);
-    expect(text).toContain('Upon approval, a new session will be created');
-    expect(text).toContain('no session to continue');
-    expect(text).toContain('tara:approval:0:new');
-    expect(text).not.toContain('same session');
+    expect(text).toContain('tara:approval:0');
+    expect(text).toContain('tara:approval:1');
+    expect(text).not.toContain('new session');
+    expect(text).not.toContain('tara:approval:0:');
   });
 
-  it('acts on a chat card (or one whose job is gone) as a chat in a new Run thread, linking both threads', async () => {
+  it("continues a chat card in the chat's own thread, never a new Run thread", async () => {
     const { project, store, chat, approvals, chats } = setup();
     store.saveSession({
       threadKey: 'web-shop:92.1',
       project: 'shop',
-      sessionId: 'old-sid',
+      sessionId: 'sid',
       model: 'opus',
       started: true,
     });
     const ask = await approvals.requestDecision(
       { project, channel: 'web-shop', threadTs: '92.1' },
-      {
-        title: 'Send the invoice',
-        details: 'Invoice #7 to Acme',
-        handoff: 'PDF at .scratch/inv7.pdf, email ap@acme.test',
-      },
+      { title: 'Send the invoice', details: 'Invoice #7 to Acme', handoff: 'PDF at .scratch/inv7.pdf' },
     );
-    // A small session would continue; the person picked a new one instead.
-    expect(store.getItem(ask.id)?.session).toBe('continue');
-    await approvals.decide(ask.id, { option: 'Approve', by: 'U1', session: 'new' });
+    await approvals.decide(ask.id, { option: 'Approve', by: 'U1' });
     await approvals.settled();
-    expect(store.getItem(ask.id)?.session).toBe('new');
-    const run = chat.posts.find((p) => p.thread === '' && p.text === 'Run Decision');
-    expect(run).toBeDefined();
-    // The new thread shows the card's question and the choice, so it reads without the earlier one.
-    expect(chat.posts).toContainEqual(
-      expect.objectContaining({
-        thread: run?.ts,
-        text: '📝 *Send the invoice*\n\nInvoice #7 to Acme\n\n✅ You chose *Approve*',
-      }),
-    );
-    expect(chat.posts).toContainEqual(
-      expect.objectContaining({
-        thread: '92.1',
-        text: expect.stringContaining('continues in a new session'),
-      }),
-    );
+    expect(chat.posts.some((p) => p.thread === '' && p.text.startsWith('Run '))).toBe(false);
     expect(chats).toHaveLength(1);
-    expect(chats[0]).toMatchObject({ channel: 'web-shop', threadTs: run?.ts });
-    expect(chats[0]?.text).toContain('PDF at .scratch/inv7.pdf');
+    expect(chats[0]).toMatchObject({ channel: 'web-shop', threadTs: '92.1' });
     expect(chats[0]?.text).toContain('USER DECISION on "Send the invoice": Approve');
-    expect(chats[0]?.text).toContain('old-sid');
   });
 
-  it('ends the earlier thread with what the new chat session did', async () => {
-    const { project, store, chat, approvals } = setup();
-    // The chat turn in the new thread: its session and its run, as the session manager records them.
-    approvals.onChat = async (m) => {
-      const threadKey = `${m.channel}:${m.threadTs}`;
-      store.saveSession({ threadKey, project: 'shop', sessionId: 'new-sid', model: 'opus', started: true });
-      store.recordRun({
-        kind: 'chat',
-        project: 'shop',
-        threadKey,
-        sessionId: 'new-sid',
-        startedAt: 1,
-        endedAt: 2,
-        status: 'ok',
-        output: '✅ Invoice #7 sent to Acme\n\n---\n- details',
-      });
-    };
-    const ask = await approvals.requestDecision(
-      { project, channel: 'web-shop', threadTs: '94.1' },
-      { title: 'Send the invoice', details: 'D', handoff: 'notes' },
-    );
-    await approvals.decide(ask.id, { option: 'Approve', by: 'U1', session: 'new' });
-    await approvals.settled();
-    expect(chat.posts.filter((p) => p.thread === '94.1').at(-1)?.text).toBe(
-      '🏁 "Send the invoice" in the new session: ✅ Invoice #7 sent to Acme',
-    );
-  });
-
-  it('keeps a card without notes on its run, as before', async () => {
+  it('still accepts a tap on an older thread card whose button named a session', async () => {
     const { project, approvals, jobs } = setup();
-    approvals.onJobDecision = async () => {
-      throw new Error('not for cards without notes');
-    };
     const ask = await approvals.requestDecision(
       { project, channel: 'web-shop', threadTs: '93.1', jobId: 'sender' },
       { title: 'Enter the OTP', details: 'D', options: ['Done, I entered it', 'Skip'] },
     );
-    await approvals.decide(ask.id, { option: 'Done, I entered it', by: 'U1' });
+    await approvals.tap('tara:approval:0:new', ask.id, 'U1');
     await approvals.settled();
     expect(jobs).toEqual([{ jobId: 'sender', text: expect.stringContaining('Done, I entered it') }]);
-  });
-});
-
-describe('acting on a decision as the job', () => {
-  it('starts a fresh session in a new Run thread with the memory, the card and its notes, keeping the scratch folder', async () => {
-    const project = makeProject();
-    writeFileSync(path.join(project.dir, '.tara', 'memory.md'), '## Ads\n- Bids never above 0.50 (10 Nov)');
-    const store = new Store(':memory:');
-    const chat = new FakeChat('ts');
-    const calls: RunOptions[] = [];
-    let id = 0;
-    const scheduler = new Scheduler({
-      projects: [project],
-      host: testHost(),
-      store,
-      chat,
-      log: silent,
-      env: {},
-      newSessionId: () => `sid${++id}`,
-      threadUrl: (c, ts) => `https://desk.example.ts.net/t/${c}/${ts}`,
-      run: async (o) => {
-        calls.push(o);
-        const sid = o.args[o.args.indexOf('--session-id') + 1] ?? 'x';
-        o.onEvent?.({ kind: 'init', sessionId: sid, model: 'm' });
-        return {
-          status: 'ok',
-          text: 'Done.',
-          sessionId: sid,
-          durationMs: 1,
-          toolCalls: 0,
-          permissionDenials: [],
-        };
-      },
-    });
-    scheduler.start();
-    scheduler.trigger('shop', 'sender', 'api');
-    await scheduler.idle();
-    const first = chat.posts[0]?.ts as string;
-    const status = await scheduler.decided('shop', 'sender', {
-      by: 'U1',
-      text: 'USER DECISION on "Cut bids": Approve',
-      card: { title: 'Cut bids', body: 'Cut 4 bids', declined: false, handoff: 'Campaign 123 → 0.40' },
-      from: { channel: 'web-shop', threadTs: first },
-    });
-    await scheduler.stop();
-    expect(status).toBe('ok');
-    expect(calls).toHaveLength(2);
-    const second = calls[1] as RunOptions;
-    expect(second.args).not.toContain('--resume');
-    expect(second.args).toEqual(expect.arrayContaining(['--session-id', 'sid2']));
-    expect(second.prompt).toContain('Bids never above 0.50');
-    expect(second.prompt).toContain('Campaign 123 → 0.40');
-    expect(second.prompt).toContain('USER DECISION on "Cut bids": Approve');
-    expect(second.prompt).toContain(`https://desk.example.ts.net/t/web-shop/${first}`);
-    expect(second.prompt).toContain('`sid1`');
-    // The earlier run's scratch folder (named after its first session id) carries over.
-    expect(second.env?.TARA_SCRATCH).toBe(calls[0]?.env?.TARA_SCRATCH);
-    const runs = chat.posts.filter((p) => p.thread === '' && p.text === 'Run Sender');
-    expect(runs).toHaveLength(2);
-    const newThread = runs[1]?.ts as string;
-    expect(store.getSession(`web-shop:${newThread}`)).toMatchObject({ sessionId: 'sid2', started: true });
-    expect(chat.posts).toContainEqual(
-      expect.objectContaining({
-        thread: first,
-        text: expect.stringContaining(`/${newThread}|a new session`),
-      }),
-    );
-    expect(chat.posts).toContainEqual(
-      expect.objectContaining({ thread: newThread, text: expect.stringContaining('*Cut bids*') }),
-    );
-    // Once the new run ends, the earlier thread says what happened there.
-    expect(chat.posts.at(-1)).toMatchObject({
-      thread: first,
-      text: `🏁 "Cut bids" in <https://desk.example.ts.net/t/web-shop/${newThread}|the new session>: Done.`,
-    });
   });
 });
 
@@ -1785,7 +1691,6 @@ describe('a run acting on an approved card that does not finish', () => {
   it('turns the card failed and raises a "Not finished" card in the run thread with the handoff', async () => {
     const { project, store, approvals } = setup();
     const cards: Array<{ itemId?: string; kind?: string }> = [];
-    approvals.onJobDecision = async (_p, _j, r) => void cards.push(r.card);
     approvals.onJob = async (_p, _j, r) => void cards.push(r.card ?? {});
     const { id } = await approvals.requestDecision(
       { project, channel: 'web-shop', threadTs: '90.1', jobId: 'sender' },

@@ -14,7 +14,7 @@ import { ADMIN_COOKIE, adminCookieValue, cookie, localAddress, sameSecret } from
 import { DAY_MS, HttpError, str } from './io.js';
 import { MAX_RUNS_PER_DAY, type PlanJob, planDay } from './schedule.js';
 import type { HttpOptions } from './server.js';
-import { firstPromptOf, readTranscript } from './transcript.js';
+import { findTranscript, firstPromptOf, readTranscript, readTranscriptFile } from './transcript.js';
 
 /** Jobs that start this often or more are left out of the home page's "Coming up" list. */
 export const FREQUENT_MS = 30 * 60_000;
@@ -130,13 +130,28 @@ export function serverContext(options: HttpOptions) {
       .sort((a, b) => a.at - b.at)
       .slice(0, 3);
 
-  /** A session's transcript: from its project's folder, or (thread cleared) whichever project has it. */
+  /** Where sessions live: the run user's Claude config, then the chat user's (`claude.chatRunAs`). */
+  const readers = [
+    { configDir: undefined as string | undefined, readAs: options.readAs },
+    ...(options.chatReader ? [options.chatReader] : []),
+  ];
+
+  /**
+   * A session's transcript: from its project's folder, or (thread cleared) whichever project has it,
+   * or (project removed or moved) whichever folder holds its id.
+   * The chat user's copy wins: a session handed to that user goes on there.
+   */
   const transcript = (id: string, dir?: string) => {
     const dirs = dir ? [dir] : projects.map((p) => p.dir);
-    for (const d of dirs) {
-      const own = options.runUserFor?.(d);
-      const entries = readTranscript(d, id, own?.configDir, own?.readAs ?? options.readAs);
-      if (entries) return entries;
+    for (const d of dirs)
+      for (const r of [...readers].reverse()) {
+        const entries = readTranscript(d, id, r.configDir, r.readAs);
+        if (entries) return entries;
+      }
+    // Not in a known project's folder (the project was removed or moved): find it by its id.
+    for (const r of [...readers].reverse()) {
+      const file = findTranscript(id, r.configDir, r.readAs);
+      if (file) return readTranscriptFile(file, r.readAs);
     }
     return undefined;
   };
@@ -147,9 +162,11 @@ export function serverContext(options: HttpOptions) {
     const known = previews.get(sessionId);
     if (known !== undefined) return known;
     const dir = project(projectName)?.dir;
-    const own = dir ? options.runUserFor?.(dir) : undefined;
     const found = dir
-      ? firstPromptOf(dir, sessionId, own?.configDir, own?.readAs ?? options.readAs)
+      ? readers.reduce<string | undefined>(
+          (got, r) => got ?? firstPromptOf(dir, sessionId, r.configDir, r.readAs),
+          undefined,
+        )
       : undefined;
     if (found !== undefined) {
       if (previews.size >= 5000) previews.clear(); // transcripts are kept 14 days: far fewer sessions

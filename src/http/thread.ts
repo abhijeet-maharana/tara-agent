@@ -18,8 +18,11 @@ const textOf = (t: unknown): string =>
       ? (t as { text: string }).text
       : '';
 
-/** A Block Kit card as HTML: its text blocks, then its `tara:` buttons (an approval card's options too). */
-function blocksHtml(m: WebMessage, canTap: boolean): string {
+/**
+ * A Block Kit card as HTML: its text blocks, then its `tara:` buttons (an approval card's options too).
+ * A question answered by typing (`answered`) shows that instead of its buttons.
+ */
+function blocksHtml(m: WebMessage, canTap: boolean, answered = false): string {
   const blocks = Array.isArray(m.data) ? (m.data as Block[]) : [];
   const parts: string[] = [];
   for (const b of blocks) {
@@ -40,6 +43,10 @@ function blocksHtml(m: WebMessage, canTap: boolean): string {
     .filter((b) => b.type === 'actions')
     .flatMap((b) => b.elements ?? [])
     .filter((e) => e.type === 'button' && e.action_id?.startsWith('tara:'));
+  if (answered) {
+    parts.push('<div class="meta">Answered by your reply.</div>');
+    return parts.join('');
+  }
   if (buttons.length)
     parts.push(
       canTap
@@ -65,12 +72,12 @@ function blocksHtml(m: WebMessage, canTap: boolean): string {
 }
 
 /** A message as a card; a live reply (`stream`) is in the transcript, so it is left out. */
-function messageHtml(m: WebMessage, canTap: boolean, now: number): string {
+function messageHtml(m: WebMessage, canTap: boolean, now: number, answered = false): string {
   if (m.kind === 'stream') return '';
   const who = m.user ? 'You' : 'tara-agent';
   const body =
     m.kind === 'blocks'
-      ? blocksHtml(m, canTap)
+      ? blocksHtml(m, canTap, answered)
       : m.kind === 'file'
         ? `<a href="/web-files/${m.id}" download>${esc((m.data as { name?: string })?.name ?? m.text)}</a>`
         : m.user
@@ -135,7 +142,7 @@ export function threadNotes(messages: WebMessage[], canTap: boolean, now: number
   const shown = waiting.map((m) => messageHtml(m, canTap, now)).join('');
   const folded = rest.length
     ? `<details class="spaced"><summary>Posts in this thread (${rest.length})</summary>${rest
-        .map((m) => messageHtml(m, canTap, now))
+        .map((m) => messageHtml(m, canTap, now, isQuestion(m) && waitingButtons(m)))
         .join('')}</details>`
     : '';
   return shown + folded;

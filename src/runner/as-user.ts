@@ -1,4 +1,8 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Running Claude (and pre-run scripts) as another OS user than tara-agent itself (host
@@ -44,11 +48,11 @@ export function resolveRunAs(user: string): RunAs {
 }
 
 /**
- * A project's own run user (host `claude.runAsFor`). Run files (system prompt, MCP config) are shared
+ * A second run user (host `claude.chatRunAs`). Run files (system prompt, MCP config) are shared
  * through one group, `claude.runAs`'s, so this user must be in it: tara-agent can only give files to a
  * group it is in.
  */
-export function resolveProjectRunAs(user: string, main: RunAs | undefined): RunAs {
+export function resolveChatRunAs(user: string, main: RunAs | undefined): RunAs {
   const own = resolveRunAs(user);
   if (!main) return own;
   const groups = execFileSync('/usr/bin/id', ['-G', user], { encoding: 'utf8' })
@@ -105,3 +109,49 @@ export function signalGroup(pid: number, signal: NodeJS.Signals, runAs?: RunAs):
   } catch {}
   if (runAs) execFile('sudo', ['-n', '-u', runAs.user, '/bin/kill', `-${signal}`, '--', `-${pid}`], () => {});
 }
+
+/**
+ * Copies a Claude session's transcript from one user's config folder to another's, so the other user
+ * can resume it (`claude.chatRunAs` taking over a thread). Each side goes through sudo as its owner:
+ * Claude keeps transcripts readable by their owner only.
+ */
+export async function copySession(
+  from: { file: string; user?: RunAs },
+  to: { file: string; user: RunAs },
+): Promise<void> {
+  // Already there (a session that ran as that user before, e.g. under an earlier setup): nothing to copy.
+  const there = await execFileAsync('sudo', ['-n', '-u', to.user.user, '/bin/test', '-f', to.file]).then(
+    () => true,
+    () => false,
+  );
+  if (there) return;
+  const data = from.user
+    ? (
+        await execFileAsync('sudo', ['-n', '-u', from.user.user, '/bin/cat', '--', from.file], {
+          encoding: 'buffer',
+          maxBuffer: 1 << 30,
+        })
+      ).stdout
+    : await readFile(from.file);
+  await new Promise<void>((resolve, reject) => {
+    const child = execFile(
+      'sudo',
+      [
+        '-n',
+        '-u',
+        to.user.user,
+        '/bin/sh',
+        '-c',
+        'umask 077 && mkdir -p "$(dirname "$1")" && cat > "$1"',
+        'sh',
+        to.file,
+      ],
+      (err) => (err ? reject(err) : resolve()),
+    );
+    child.stdin?.end(data);
+  });
+}
+
+/** For a session that runs as the chat user (`claude.chatRunAs`): it may do what needs rights itself. */
+export const ownUserPrompt = (user: string) =>
+  `This conversation runs as the OS user \`${user}\`, with that user's rights (sudo too, if it has it): do what needs them yourself instead of raising \`request_privileged\` or asking a person to run a command.`;

@@ -133,7 +133,7 @@ describe('SiteScanner and projectNeeds', () => {
     expect(shopNeeds?.lockJobs.get('chrome')).toEqual([{ id: 'orders', name: 'Orders', locks: ['chrome'] }]);
     expect(jobNeeds?.sites.map((s) => s.host)).toEqual(['x.com']);
 
-    const ctx: DashboardContext = { projects, timeZone: 'UTC', agentName: 'Jarvis', browsers: true };
+    const ctx: DashboardContext = { projects, timeZone: 'UTC', agentName: 'Tara', browsers: true };
     const html = browsersPage(ctx, {
       browsers: [
         { lock: 'chrome', cdpUrl: 'http://127.0.0.1:9222', up: true, version: 'Chrome/142', tabs: 2 },
@@ -207,7 +207,7 @@ describe('SiteScanner and projectNeeds', () => {
     expect(jobNeeds?.logins?.[0]?.sessions).toBe(1); // *.myworkdayjobs.com
     expect(shopNeeds?.unlisted.map((s) => s.host)).toEqual(['dash.cloudflare.com']);
 
-    const ctx: DashboardContext = { projects, timeZone: 'UTC', agentName: 'Jarvis', browsers: true };
+    const ctx: DashboardContext = { projects, timeZone: 'UTC', agentName: 'Tara', browsers: true };
     const html = browsersPage(ctx, {
       browsers: [],
       needs,

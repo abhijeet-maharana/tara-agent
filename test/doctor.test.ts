@@ -43,9 +43,9 @@ describe('doctor', () => {
       probe: async (u) => u.endsWith('/up'),
       fetch: json({
         checks: [
-          { status: 'ok', group: 'Jarvis', name: 'Slack', detail: 'Connected' },
+          { status: 'ok', group: 'Desk', name: 'Slack', detail: 'Connected' },
           { status: 'warn', group: 'Jobs', name: 'Report', detail: 'Failed its last run' },
-          { status: 'bad', group: 'Jarvis', name: 'Disk', detail: '95% used' },
+          { status: 'bad', group: 'Desk', name: 'Disk', detail: '95% used' },
         ],
       }),
     });
@@ -57,7 +57,7 @@ describe('doctor', () => {
     expect(text).toContain('✓ services: http://x/up answers (shop/report)');
     expect(text).toContain('✗ services: http://x/down NOT answering (shop/report)');
     expect(text).toContain('1 of 3 health checks fine');
-    expect(text.indexOf('✗ Jarvis: Disk')).toBeLessThan(text.indexOf('⚠ Jobs: Report'));
+    expect(text.indexOf('✗ Desk: Disk')).toBeLessThan(text.indexOf('⚠ Jobs: Report'));
     expect(text).toMatch(/4 problems, 1 to look at$/);
   });
 

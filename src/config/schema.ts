@@ -124,20 +124,13 @@ export const hostConfigSchema = z.object({
        */
       runAs: z.string().optional(),
       /**
-       * Project folders (as in `projects`) whose runs go as another OS user instead of `runAs`: e.g. the
-       * owner's own account, for a project with full access to the machine. Lives here, not in the repo,
-       * so a run can't move itself to another user. The user must be in `runAs`'s primary group (run
-       * files are shared through it), and tara-agent needs a sudoers rule for it. Such a project is never
-       * chosen by the Inbox's Auto. See docs/security.md "Projects that run as another user".
+       * Chats a person writes run as this OS user instead of `runAs`: e.g. the owner's own account, so
+       * what you ask on the dashboard runs with full access while jobs and scheduled tasks stay `runAs`.
+       * A session moves to it when a person writes in its thread (a reply in a job's thread too), and
+       * stays with it. The user must be in `runAs`'s primary group (run files are shared through it), and
+       * tara-agent needs a sudoers rule for it. See docs/security.md "Chats that run as another user".
        */
-      runAsFor: z.record(z.string(), z.string().min(1)).optional(),
-      /**
-       * A project (by name) where a "run this yourself" card (`request_privileged` with a `command`) can
-       * carry on: the card gets a "Continue in <project>" option that starts a chat there with the card
-       * and the session that raised it, so a project in `runAsFor` can run the command and finish the
-       * task. See docs/security.md "Projects that run as another user".
-       */
-      continueIn: z.string().optional(),
+      chatRunAs: z.string().min(1).optional(),
     })
     .default({ bin: 'claude', chatTimeoutMinutes: 20 }),
   /**
@@ -949,8 +942,6 @@ export interface Project {
   trusted?: { executorUrls: string[] };
   /** Pinned keys the repo's config set to something else (ignored), for the Health page. */
   pinDrift?: string[];
-  /** The OS user its runs go as instead of `claude.runAs`, from host `claude.runAsFor`. */
-  runAs?: string;
 }
 
 /** A job with its project and fully merged environment. */

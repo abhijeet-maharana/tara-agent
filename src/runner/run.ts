@@ -30,6 +30,11 @@ export interface RunOptions {
   onEvent?: (event: StreamEvent) => void;
   /** Run as another OS user (host `claude.runAs`). */
   runAs?: RunAs;
+  /**
+   * The session's own user (`SessionRow.runAs`): host `claude.chatRunAs`, instead of `runAs`. The
+   * host's runner accepts no other name.
+   */
+  user?: string;
   /** What the run is for, so Command can show it live (src/live/activity.ts). */
   label?: RunLabel;
   /** The CLI to run (default `claude`); `args` must come from that harness's builder. */

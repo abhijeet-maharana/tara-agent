@@ -263,7 +263,10 @@ describe('request_privileged', () => {
     // The command is a read-only field: an edit on the Approvals page can't change what runs.
     await approvals.decide('id1', { option: 'Run as owner', by: 'U1', fields: { command: 'rm -rf /' } });
     expect((privileged as CommandHelper).ran).toEqual(['brew install ffmpeg']);
-    expect(store.getItem('id1')).toMatchObject({ status: 'done', result: 'brew install ffmpeg: exit 0\ndone' });
+    expect(store.getItem('id1')).toMatchObject({
+      status: 'done',
+      result: 'brew install ffmpeg: exit 0\ndone',
+    });
     expect(chats[0]?.text).toContain('USER DECISION on "Run as owner: brew install ffmpeg": Run as owner');
     expect(chats[0]?.text).toContain('Ran `brew install ffmpeg` as owner: exit 0.');
   });

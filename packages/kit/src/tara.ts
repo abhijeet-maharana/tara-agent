@@ -4,12 +4,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  * A project service's client for tara-agent's local API: approval cards (`ask`, `propose`) and the
  * project's jobs. One per service: `taraClient({ project: 'shop' })`.
  *
- * Cards land in the right thread: a service handling a request for a Jarvis run (the run passes its
+ * Cards land in the right thread: a service handling a request for a tara run (the run passes its
  * `TARA_THREAD` as the `x-tara-thread` header) wraps the work in `taraThread.run(thread, …)`, and every
  * card it proposes meanwhile carries that thread, so it shows in the run's thread instead of a day thread.
  */
 
-/** The Jarvis run thread the current request works for (see above). */
+/** The run thread the current request works for (see above). */
 export const taraThread = new AsyncLocalStorage<string>();
 
 /** tara-agent refused or couldn't be reached: `status` is its HTTP status, 0 when it didn't answer. */

@@ -250,8 +250,8 @@ describe('approvals', () => {
       (post as { blocks: unknown[] }).blocks[1] as { elements: Array<Record<string, unknown>> }
     ).elements;
     expect(buttons.map((b) => [b.action_id, b.value, b.style])).toEqual([
-      ['tara:approval:0', 'id1', 'primary'],
-      ['tara:approval:1', 'id1', 'danger'],
+      ['tara:approval:0', expect.stringMatching(/^id1@\d+$/), 'primary'],
+      ['tara:approval:1', expect.stringMatching(/^id1@\d+$/), 'danger'],
     ]);
     expect(store.getItem('id1')).toMatchObject({
       status: 'pending',

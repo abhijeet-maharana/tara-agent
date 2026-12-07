@@ -356,7 +356,7 @@ describe('Trends, Logs and /metrics in the dashboard', () => {
       monitor,
       running: () => 0,
       usage: () => 0.5,
-      agentName: 'Jarvis',
+      agentName: 'Tara',
       timeZone: 'UTC',
       logUnits: ['shop-dashboard'],
       started: Date.now() - 1000,
@@ -377,7 +377,7 @@ describe('Trends, Logs and /metrics in the dashboard', () => {
       log: quiet,
       health: monitor,
       observe,
-      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Jarvis' },
+      dashboard: { projects: [project], timeZone: 'UTC', agentName: 'Tara' },
     });
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const auth = { authorization: 'Bearer tok' };
@@ -404,7 +404,7 @@ describe('Trends, Logs and /metrics in the dashboard', () => {
       const logs = await fetch(`${base}/health/logs`, { headers: { accept: 'text/html', ...auth } }).then(
         (r) => r.text(),
       );
-      expect(logs).toContain('Jarvis (tara-agent)');
+      expect(logs).toContain('Tara (tara-agent)');
       expect(logs).toContain('http GET /x: boom 2');
       expect(logs).toContain('Grouped as: http GET /x: boom #');
       expect(logs).toContain('2×');

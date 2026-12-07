@@ -1,5 +1,8 @@
+import { mkdtempSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { type HostConfig, hostConfigSchema } from '../src/config/schema.js';
 import type { Block, ChatPort } from '../src/sessions/manager.js';
 import type { StreamChunk, StreamPort } from '../src/web/reply.js';
@@ -50,11 +53,17 @@ export class FakeChat implements ChatPort {
   }
 }
 
+/**
+ * The state folder of `testHost`: a fresh temp folder per test file, so scratch and job-data folders
+ * never land in a shared `/tmp` path another user may own.
+ */
+export const TEST_STATE_DIR = mkdtempSync(path.join(tmpdir(), 'tara-test-'));
+
 /** A host config with the schema's defaults, for tests (no HTTP server). */
 export function testHost(overrides: Partial<HostConfig> = {}): HostConfig {
   return {
     ...hostConfigSchema.parse({ projects: ['/repo'], timezone: 'UTC' }),
-    stateDir: '/tmp',
+    stateDir: TEST_STATE_DIR,
     statusIntervalSeconds: 0,
     http: {
       enabled: false,

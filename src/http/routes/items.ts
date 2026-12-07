@@ -183,7 +183,6 @@ export function itemRoutes(c: ServerContext, approvals: Approvals): Route<unknow
           reply: str(body.reply),
           runNow: body.runNow === true,
           seen: typeof body.seen === 'number' ? body.seen : undefined,
-          session: body.session === 'new' || body.session === 'continue' ? body.session : undefined,
           secret: typeof body.secret === 'string' ? body.secret : undefined,
         }),
       };

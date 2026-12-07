@@ -504,18 +504,6 @@ export class Scheduler implements JobControl {
   }
 
   /**
-   * Acts on a decision on a card with handoff notes: a fresh session of the job, in a new `Run` thread,
-   * as that job (its slot, locks and timeout), once any run of it in progress has finished.
-   */
-  async decided(
-    project: string,
-    id: string,
-    r: { by: string; text: string; card: DecidedCard; from: { channel: string; threadTs: string } },
-  ): Promise<JobStatus | 'unknown'> {
-    return this.whenFree(project, id, { kind: 'decision', ...r });
-  }
-
-  /**
    * Runs a queue's executor job on its items. `held`: nothing ran (its CLI is at the usage limit, or the
    * run hit it before any tool call), so the items can wait for the reset instead of failing.
    */

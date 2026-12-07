@@ -6,6 +6,8 @@
 
 tara-agent runs on your own server around the clock. It runs scheduled jobs, answers you in its dashboard, and does real work in your project repos: reports, checks, outreach drafts, fixes. Whenever something needs a person (sending a message, a risky change, a login), it stops and asks. You approve from the dashboard, usually from your phone, and it carries on.
 
+<p align="center"><img src="docs/images/demo.gif" width="320" alt="On the phone: a decision card is opened and approved with one tap, then the same session carries on and does the work"></p>
+
 **Bring your own Claude subscription.** tara-agent drives the [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) CLI that you install and log in to yourself, on your own machine. It runs the official, unmodified `claude` binary with your own login and never shares it with anyone. Runs count against your own Pro or Max plan; you don't need an API key (a project can use one instead with `"billing": "api"`). There is no hosted service and no account with us: your sessions, approvals and logs stay in a SQLite file on your machine.
 
 **Status:** a personal project that runs one person's business and personal jobs every day. It works, but expect rough edges and breaking changes before 1.0.

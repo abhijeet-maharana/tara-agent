@@ -54,7 +54,7 @@ function setup() {
   const prs = new PullRequests({
     repos: [{ project: 'shop', repo: 'o/r' }],
     token: 'secret-token',
-    agentName: 'Jarvis',
+    agentName: 'Tara',
     stateDir: path.join(root, 'state'),
     workRoot: root,
     log: silent,
@@ -66,11 +66,11 @@ function setup() {
 
 describe('branch names and paths', () => {
   it('puts every branch under the agent name', () => {
-    expect(branchName('Jarvis', 'fix-otp')).toBe('jarvis/fix-otp');
-    expect(branchName('Jarvis', 'jarvis/fix-otp')).toBe('jarvis/fix-otp');
-    expect(branchName('Jarvis', 'main')).toBe('jarvis/main');
-    expect(() => branchName('Jarvis', 'a/b')).toThrow();
-    expect(() => branchName('Jarvis', '../x')).toThrow();
+    expect(branchName('Tara', 'fix-otp')).toBe('tara/fix-otp');
+    expect(branchName('Tara', 'tara/fix-otp')).toBe('tara/fix-otp');
+    expect(branchName('Tara', 'main')).toBe('tara/main');
+    expect(() => branchName('Tara', 'a/b')).toThrow();
+    expect(() => branchName('Tara', '../x')).toThrow();
   });
 
   it('refuses secrets and CI files', () => {
@@ -96,7 +96,7 @@ describe('PullRequests', () => {
     const { root, bare, prs, calls } = setup();
     try {
       const ws = await prs.start('shop', 'fix-a');
-      expect(ws).toMatchObject({ branch: 'jarvis/fix-a', base: 'main', existing: false });
+      expect(ws).toMatchObject({ branch: 'tara/fix-a', base: 'main', existing: false });
       expect(readFileSync(path.join(ws.dir, 'src', 'a.ts'), 'utf8')).toBe('export const a = 1;\n');
 
       writeFileSync(path.join(ws.dir, 'src', 'a.ts'), 'export const a = 2;\n');
@@ -105,15 +105,15 @@ describe('PullRequests', () => {
 
       expect(pr).toMatchObject({
         url: 'https://github.com/o/r/pull/7',
-        branch: 'jarvis/fix-a',
+        branch: 'tara/fix-a',
         updated: false,
       });
       expect(pr.files.sort()).toEqual(['src/a.ts', 'src/b.ts']);
-      expect(git(bare, 'show', 'jarvis/fix-a:src/a.ts')).toBe('export const a = 2;');
-      expect(git(bare, 'log', '-1', '--format=%an %s', 'jarvis/fix-a')).toBe('Jarvis fix: bump a');
+      expect(git(bare, 'show', 'tara/fix-a:src/a.ts')).toBe('export const a = 2;');
+      expect(git(bare, 'log', '-1', '--format=%an %s', 'tara/fix-a')).toBe('Tara fix: bump a');
       expect(git(bare, 'show', 'main:src/a.ts')).toBe('export const a = 1;');
       const create = calls.find((c) => c.method === 'POST');
-      expect(create?.body).toMatchObject({ head: 'jarvis/fix-a', base: 'main', title: 'fix: bump a' });
+      expect(create?.body).toMatchObject({ head: 'tara/fix-a', base: 'main', title: 'fix: bump a' });
       expect(existsSync(ws.dir)).toBe(false);
 
       // A follow-up starts from the branch and adds a commit to the same PR.
@@ -123,7 +123,7 @@ describe('PullRequests', () => {
       writeFileSync(path.join(again.dir, 'src', 'b.ts'), 'export const b = 2;\n');
       const second = await prs.open('shop', { branch: 'fix-a', title: 'fix: bump b' });
       expect(second).toMatchObject({ updated: true, files: ['src/b.ts'] });
-      expect(git(bare, 'rev-list', '--count', 'jarvis/fix-a')).toBe('3');
+      expect(git(bare, 'rev-list', '--count', 'tara/fix-a')).toBe('3');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -138,7 +138,7 @@ describe('PullRequests', () => {
       mkdirSync(path.join(ws.dir, '.github', 'workflows'), { recursive: true });
       writeFileSync(path.join(ws.dir, '.github', 'workflows', 'x.yml'), 'on: push\n');
       await expect(prs.open('shop', { branch: 'ci', title: 'add ci' })).rejects.toThrow(/\.github/);
-      expect(() => git(bare, 'rev-parse', '--verify', '--quiet', 'refs/heads/jarvis/ci')).toThrow();
+      expect(() => git(bare, 'rev-parse', '--verify', '--quiet', 'refs/heads/tara/ci')).toThrow();
       await expect(prs.open('shop', { branch: 'never-started', title: 'x' })).rejects.toThrow(
         /start_pull_request/,
       );

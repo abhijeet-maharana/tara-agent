@@ -24,8 +24,7 @@ Every setting tara-agent reads, plus the job conventions, approval tools, queues
 | `claude.chatTimeoutMinutes` | `20` | Time limit per chat turn |
 | `claude.effort` | model's default | `--effort` for every run: `low`, `medium`, `high`, `xhigh` or `max`. A job's own `effort` wins |
 | `claude.runAs` | none | Run Claude and pre-run scripts as this OS user through sudo ([split users](security.md#split-users-approvals)) |
-| `claude.runAsFor` | none | Project folder → OS user its runs go as instead of `claude.runAs`, e.g. a full-access project as the owner's account ([projects that run as another user](security.md#projects-that-run-as-another-user)) |
-| `claude.continueIn` | none | A project (by name, usually one in `claude.runAsFor`) where a "run this yourself" card can carry on: the card gets **Continue in <project>**, which starts a chat there with the card and the session that raised it (read as data, never resumed) and marks the old thread done ([security](security.md#projects-that-run-as-another-user)) |
+| `claude.chatRunAs` | none | OS user that chats a person writes run as instead of `claude.runAs` (jobs and scheduled tasks stay `runAs`); a thread moves to it once a person writes in it, and "run this yourself" cards get **Do it with full access** ([chats that run as another user](security.md#chats-that-run-as-another-user)) |
 | env `TARA_CLAUDE_OAUTH_TOKEN_FILE` | none | A file holding a `claude setup-token` token the runs log in with instead of the run user's login file; needed on macOS, where logins live in a keychain services can't open. Readable by tara-agent's user only; each run gets the token through a pipe on fd 3 (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`; the CLI reads none from an open file), never in its environment. The file's modification time is the token's start: the Health page warns from 30 days before its 1-year end (an urgent push once the check turns red) |
 | `agy.bin` | `agy` | Antigravity CLI path, for [agy jobs](#agy-jobs). Under `claude.runAs` the run user's install, e.g. `/home/tara/.local/bin/agy` (macOS: `/Users/tara/.local/bin/agy`) |
 | `stateDir` | `~/.local/state/tara-agent` | SQLite database, and default home of scratch and job data folders |
@@ -330,7 +329,7 @@ Every run gets tara-agent's own MCP server alongside the repo's `.mcp.json` serv
 
 | Tool | What it does |
 |---|---|
-| `request_approval` | Asks a person: a decision before acting, a suggestion, or something only a person can do (a login, an OTP). Posts buttons (default **Approve / Reject**, up to 5 options) and ends the turn. With `handoff` notes (the usual case), the decision is acted on by a fresh session in a new `Run` thread ([decisions in a new thread](#decisions-in-a-new-thread)); without them (an OTP, a login in an open browser), a tap resumes the session with the choice. Replying in the card's thread in words always goes to the run that raised it. Each card can only be decided once |
+| `request_approval` | Asks a person: a decision before acting, a suggestion, or something only a person can do (a login, an OTP). Posts buttons (default **Approve / Reject**, up to 5 options) and ends the turn. A tap resumes the session that asked, in its own thread, with the choice ([where a decision is acted on](#where-a-decision-is-acted-on)). Optional `handoff` notes keep what acting on it needs with the card. Replying in the card's thread in words always goes to the run that raised it. Each card can only be decided once |
 | `request_privileged` | Asks for an action that needs root, from an allowlist. `auto` actions run at once; others wait for approval. See [privileged actions](security.md#privileged-actions) |
 | `run_with_secrets`, `secret_run_output`, `secret_run_stop` | Chat runs of a project with host `secretRuns` commands only: starts an allowlisted command with secrets the run never sees, after a card that lists the files changed since the last commit; output comes back with every value shown as `[NAME]`. See [secret runs](security.md#secret-runs) |
 | `send_file` | Uploads a file (screenshot, PDF, CSV, image) into the thread. Only files inside the project or temp directory, up to 100 MB |
@@ -345,30 +344,13 @@ Every run gets tara-agent's own MCP server alongside the repo's `.mcp.json` serv
 
 The tools reach tara-agent through the local API with a per-run token, so `http.enabled` must stay on.
 
-### Where a decision is acted on: a new session or the same one
+### Where a decision is acted on
 
-Every waiting card says where its decision will be acted on, on the Approvals page: `Upon approval, a new session will be created · large context (140k tokens)` or `Upon approval, this will continue in the existing session · follow-up in the same session (30k tokens, 2 turns)`. The advice comes from the session that raised the card (`src/approvals/session-choice.ts`):
+A decision always **continues the session that asked, in its own thread**: a job's card resumes as the job (its slot, locks and timeout), a chat's card as the chat. One topic stays in one thread. A large session is not restarted: Claude Code compacts its conversation by itself when it nears the limit.
 
-| The session | Advice |
-|---|---|
-| Context at or over 150k tokens (its last model call's input and cache tokens) | New session |
-| Otherwise, however many turns or days idle | Continue it |
-| No handoff notes (an OTP, a login in its open browser), or a root action | Continue only |
-| No session to continue (never started, or no thread) | New only |
-
-- **Override it** on the card: on the Approvals page pick *use a new session* / *continue the existing session* before an option.
-- **The advice updates** after each run or turn in the card's thread (its context grew), and when the Approvals page finds it changed: the card's message in its thread is edited too. The decision records the mode it used (`items.session_mode`).
-- **Continuing** resumes the session that asked, in its own thread: a job's card resumes as the job (its slot, locks and timeout), a chat's card as the chat.
-
-A card raised with `handoff` notes is a complete brief: the card says what is proposed, the notes say how to carry it out (every id, URL, file path, number and command), for a session that never saw the run. In a **new session**:
-
-- **On a decision**, tara opens a new `Run <Job>` thread (a chat's card: `Run <Kind>`, e.g. `Run Decision`) and starts a **fresh session** there with the project memory, the card, its notes and the decision. A job's card runs as the job (its slot, locks, timeout, effort, and its [handoff](#handoff) harness when approved); a chat's card, or one whose job is gone, runs as a chat.
-- **A run that doesn't finish** (it times out, fails, ends ❌, hits its budget or the usage limit) while acting on an approved card: that card turns `failed` (`Not finished: <why>`) instead of staying `done`, and a new card **`Not finished: <title>`** (options *Continue it* / *Skip*, same kind) goes in that run's thread and waits on the Approvals page. *Continue it* resumes that run's session, which knows how far it got; in a new session its handoff notes are the original ones plus what happened, with the rule to check the current state and do only what is left. A run a person stopped raises nothing (`Approvals.unfinished`, `raiseUnfinished` in src/scheduler/job-runner.ts).
-- **Both threads link to each other**: the old one gets `➡️ Your decision on "<title>" continues in a new thread`, the new one starts with `📝 <title> · earlier thread`. When the new session ends, the old thread gets one more line with what happened there: `🏁 "<title>" in the new session: <first line of its reply>`. You still mark the old thread Done yourself.
-- **If the notes leave something out**, the new session is told where the earlier thread and its session transcript are, to read only the part it needs. A job's new session keeps the earlier run's scratch folder, so screenshots and downloads are still at the paths in the notes.
-- **A plain no** (Reject, Skip, … with no note) starts nothing: the card shows it, and later runs see it under recent decisions in the project memory. A no with a note starts a run that does what the note asks.
-- **Cards without notes** always resume the session that asked. Runs leave the notes out only when the answer must reach that very session (an OTP, a login in a browser it has open). Privileged cards always resume.
-- The Approvals page shows the notes folded under the card.
+- **`handoff` notes** (optional): what acting on the decision needs (every id, URL, file path, number and command). They stay with the card, folded under it on the Approvals page, so nothing is lost if the conversation is compacted before the answer comes. A job with a [handoff](#handoff) to another CLI gets them too, since that session starts fresh.
+- **A run that doesn't finish** (it times out, fails, ends ❌, hits its budget or the usage limit) while acting on an approved card: that card turns `failed` (`Not finished: <why>`) instead of staying `done`, and a new card **`Not finished: <title>`** (options *Continue it* / *Skip*, same kind) goes in that run's thread and waits on the Approvals page. *Continue it* resumes that run's session, which knows how far it got; its notes are the original ones plus what happened, with the rule to check the current state and do only what is left. A run a person stopped raises nothing (`Approvals.unfinished`, `raiseUnfinished` in src/scheduler/job-runner.ts).
+- **A card no run raised** (a project server's `ask`) has no session yet: its decision starts the agent in a new `Run <Kind>` thread for that card.
 
 **Writing in a session.** The session page's reply box (an unlocked browser) adds your message to the session's thread and continues the session; the answer streams in on the same page.
 
@@ -379,7 +361,7 @@ A card raised with `handoff` notes is a complete brief: the card says what is pr
 `.tara/memory.md` in the project holds what runs need to know that no skill or file says: what was decided or done and when, the person's preferences, the state of work in progress. Commit it with the repo like the skills.
 
 - **Written by learning turns** ([self-improvement](#self-improvement)) after each run of a main session: one short line per fact under a `## ` heading per topic, dated when it changes, replaced when it is no longer true, under about 150 lines.
-- **Read by every fresh session** in its first prompt, as `## Project memory`: a job run, a run acting on a decision, a [handoff](#handoff) session, and the first message of a chat. Continued sessions already have it. Over 12,000 characters, the rest is left for the session to read.
+- **Read by every fresh session** in its first prompt, as `## Project memory`: a job run, a [handoff](#handoff) session, and the first message of a chat. Continued sessions already have it. Over 12,000 characters, the rest is left for the session to read.
 - **Health warns** (quietly, row "Project memory") when the file is over 150 lines or 12,000 characters: the part past the limit never reaches a session. Move what it says into skills or docs where it belongs, drop facts no longer true, and keep an archive file next to it if old detail matters.
 - **Recent decisions** come with it, straight from the store: what people chose on the project's cards in the last 14 days (up to 15, newest first, with their notes), without notices or auto-approvals. So a turned-down idea isn't raised again.
 
